@@ -296,6 +296,12 @@ def test_a_missing_workspace_is_refused(tmp_path: Path) -> None:
         ("setup.py", "setup(**{'install_requires': ['requests>=2']})\n", False, "unpinned"),
         ("setup.py", "setup(**{'install_requires': ['requests==2.32.3']})\n", False, None),
         ("setup.py", "setup(**meta)\n", False, "unpinned"),
+        # syft reads source lines, not Python's joined value
+        ("setup.py", "setup(install_requires=['req' 'uests==2.32.3'])\n", False, "unpinned"),
+        ("setup.py", "setup(install_requires=['requests' '==2'])\n", False, "unpinned"),
+        ("setup.py", "setup(install_requires=[\n    'requests'\n    '==2.32.3',\n])\n", False,
+         "unpinned"),
+        ("setup.py", "setup(install_requires=[\n    'requests==2.32.3',\n])\n", False, None),
         ("setup.cfg", "[options]\ninstall_requires =\n    requests==2.32.3\n", False,
          "unsupported-manifest"),  # syft catalogs setup.cfg not at all
         ("setup.cfg", "[metadata]\nname = x\n", False, None),
@@ -304,6 +310,7 @@ def test_a_missing_workspace_is_refused(tmp_path: Path) -> None:
          "hyphenated name", "dotted name", "extras name", "local version",
          "unrelated call", "module setup", "literal dict expansion", "pinned dict expansion",
          "opaque expansion",
+         "joined literals", "joined operator", "split across lines", "one per line",
          "setup.cfg requirements", "setup.cfg metadata only"],
 )  # fmt: skip
 def test_setup_py_and_setup_cfg_requirements_syft_cant_read_are_unresolved(

@@ -236,17 +236,21 @@ _SETUP_KEYS = ("install_requires", "extras_require", "setup_requires", "tests_re
 _SYFT_PINNED = re.compile(r"""['"]\W?(\w+\W?==\W?[\w.]*)""", re.ASCII)
 
 
-def _syft_reads(requirement: str) -> bool:
+def _syft_reads(requirement: str, source: str | None) -> bool:
     """Whether syft catalogs this literal requirement as itself: the exact name and the whole
-    pinned version, as written. A pin syft skips or truncates is a dependency the SBOM lacks."""
+    pinned version. syft scans the file's physical lines, not Python's value, so the regex runs
+    over the literal's own source text: adjacent literals Python joins (`'req' 'uests==1'`), a
+    literal split across lines or one with escapes don't read whole. A pin syft skips or
+    truncates is a dependency the SBOM lacks."""
     name, sep, version = requirement.split(";", 1)[0].strip().partition("==")
-    if not sep or version.startswith("="):  # not an exact pin, or `===`
+    if not sep or version.startswith("=") or source is None:  # not an exact pin, or `===`
         return False
     name, version = name.strip(), version.strip()
-    for match in _SYFT_PINNED.finditer(f'"{requirement}"'):
-        parts = match.group(1).split("==")
-        if len(parts) == 2 and (parts[0].strip(), parts[1].strip()) == (name, version):
-            return True
+    for line in source.splitlines():
+        for match in _SYFT_PINNED.finditer(line):
+            parts = match.group(1).split("==")
+            if len(parts) == 2 and (parts[0].strip(), parts[1].strip()) == (name, version):
+                return True
     return False
 
 
@@ -259,8 +263,9 @@ def _is_setup_call(node: ast.Call) -> bool:
     )
 
 
-def _requirements_unread(value: ast.expr) -> bool:
-    """One requirement argument's value: True when syft can't read every requirement in it."""
+def _requirements_unread(value: ast.expr, text: str) -> bool:
+    """One requirement argument's value: True when syft can't read every requirement in it
+    from the source `text` it scans."""
     groups = value.values if isinstance(value, ast.Dict) else [value]
     for group in groups:
         if not isinstance(group, (ast.List, ast.Tuple)):
@@ -268,7 +273,9 @@ def _requirements_unread(value: ast.expr) -> bool:
         for item in group.elts:
             if not (isinstance(item, ast.Constant) and isinstance(item.value, str)):
                 return True
-            if _unpinned_requirements(item.value) or not _syft_reads(item.value):
+            if _unpinned_requirements(item.value) or not _syft_reads(
+                item.value, ast.get_source_segment(text, item)
+            ):
                 return True
     return False
 
@@ -293,9 +300,9 @@ def _setup_py_unpinned(text: str) -> bool:
                 for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
                     if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
                         return True  # a nested `**` or a computed key
-                    if key.value in _SETUP_KEYS and _requirements_unread(value):
+                    if key.value in _SETUP_KEYS and _requirements_unread(value, text):
                         return True
-            elif keyword.arg in _SETUP_KEYS and _requirements_unread(keyword.value):
+            elif keyword.arg in _SETUP_KEYS and _requirements_unread(keyword.value, text):
                 return True
     return False
 
