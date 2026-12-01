@@ -694,3 +694,11 @@ def test_validity_spellings_are_every_stored_value_that_reads_as_it(
     validity: Validity, spellings: set[str]
 ) -> None:
     assert set(validity_spellings(validity)) == spellings
+
+
+def test_tied_people_refuting_take_the_later_statement() -> None:
+    h = History()
+    h.report(1, CONFIRMED, evidence_grade="E0")
+    h.by(ALICE, 2, FP, evidence_grade="E0")
+    h.by(BOB, 2, "not_affected", evidence_grade="E0")  # same occurrence time, stated later
+    assert h.fold().validity == "not_affected"

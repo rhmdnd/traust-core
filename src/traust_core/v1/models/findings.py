@@ -287,9 +287,10 @@ class FindingSetFilter(Model):
     The keep rule mirrors the classification SCI's worklist derived per row before the
     push-down (its coreExposureClass, the same policy the SDK's current_finding_detail
     view states): false_positive and hardening are validity states, closed is an
-    affirmative resolution, everything else is open. A severity set matches the view's
-    effective severity — a finding without one matches no severity cut, exactly as a
-    consumer mapping the view onto a row with no effective severity kept it out."""
+    affirmative resolution or a not_affected judgement, everything else is open. A
+    severity set matches the view's effective severity — a finding without one matches no
+    severity cut, exactly as a consumer mapping the view onto a row with no effective
+    severity kept it out."""
 
     repository_ids: tuple[UUID, ...]
     as_of: datetime | None = None
@@ -309,8 +310,9 @@ class FindingSetFilter(Model):
 class FindingExposure(StrEnum):
     """The census classification a cross-repository worklist cuts by (see
     `FindingSetFilter`): the worklist's exposure vocabulary, which is narrower than
-    `FindingState` — the worklist's "closed" merges resolved and risk_accepted, and its
-    "open" keeps everything not affirmatively closed, including `not_affected`."""
+    `FindingState` — the worklist's "closed" merges resolved, risk_accepted and
+    `not_affected` (a real issue that does not apply: nothing to work), and its "open"
+    keeps everything not closed by a judgement."""
 
     OPEN = "open"
     HARDENING = "hardening"
@@ -349,8 +351,9 @@ class FindingRollup(Model):
     hardening: int
     accepted: int
     resolved: int
-    false_positives: int
+    false_positives: int  # the claim was wrong
     open_by_severity: Mapping[ScannerSeverity, int]
+    not_affected: int = 0  # a real issue judged inapplicable here (contracts: rollup category)
 
 
 class VerifiedFixMtta(Model):
@@ -1261,7 +1264,9 @@ class Disposition(Model):
             later = [s for s in human_fp if s.at > proof.at and s.strength == 0]
             if len({s.decision.actor for s in later}) >= 2:
                 # the latest refutation's own validity: false_positive or not_affected
-                validity, overridden = max(later, key=lambda s: s.at).decision.validity, False
+                # ties on occurrence time go to the later statement (history order)
+                latest = max(enumerate(later), key=lambda e: (e[1].at, e[0]))[1]
+                validity, overridden = latest.decision.validity, False
             else:
                 validity = confirmed
                 blocked = bool(later)
@@ -1456,6 +1461,11 @@ class FindingView(Model):
     def state(self) -> FindingState:
         """The workflow state (`finding_state`): kind alone never decides."""
         return finding_state(self.finding.kind, self.disposition)
+
+    def is_not_affected(self) -> bool:
+        """Closed (state false_positive) as a real issue that does not apply here, not as a
+        wrong claim: counts that report false positives leave it out."""
+        return self.disposition is not None and self.disposition.validity == Validity.NOT_AFFECTED
 
 
 class FindingClock(Model):

@@ -63,6 +63,7 @@ from traust_core.v1.models.detection_quality import (
     Scorecard,
 )
 from traust_core.v1.models.findings import (
+    REFUTED_VALIDITY,
     FindingClock,
     FindingDimension,
     FindingFilter,
@@ -1769,7 +1770,9 @@ class _Counted:
                             hardening=counting.states[_HARDENING],
                             accepted=counting.states[FindingState.ACCEPTED],
                             resolved=counting.states[FindingState.RESOLVED],
-                            false_positives=counting.states[FindingState.FALSE_POSITIVE],
+                            false_positives=counting.states[FindingState.FALSE_POSITIVE]
+                            - counting.not_affected,
+                            not_affected=counting.not_affected,
                             open_by_severity=_by_severity(counting.opened),
                         )
                         for key, counting in self.categories.items()
@@ -5347,7 +5350,10 @@ class CensusView:
             state, severity = v.state(), str(v.effective_severity)
             layer = next((k for k in _CENSUS_LAYERS if kinds == {k}), None)
             if layer is not None:
-                layers[f"{layer}.{'fp' if state is _FALSE_POSITIVE else severity}"] += 1
+                fp = state is _FALSE_POSITIVE and not v.is_not_affected()
+                if state is _FALSE_POSITIVE and not fp:
+                    continue  # not affected: closed, and never a census false positive
+                layers[f"{layer}.{'fp' if fp else severity}"] += 1
                 continue
             head = sum(a.repository_ref_id in line for a in found)
             if not found or (not head and state in _NOT_VULNERABILITY):
@@ -5355,7 +5361,8 @@ class CensusView:
             if not head:
                 counted["branch_only"] += 1
             elif state is _FALSE_POSITIVE:
-                counted["false_positives"] += 1
+                if not v.is_not_affected():  # not affected: closed, but no false positive
+                    counted["false_positives"] += 1
             elif state is _HARDENING:
                 counted["hardening"] += 1
             else:
@@ -5583,7 +5590,7 @@ class ReviewCardView:
                         (
                             d
                             for d in reversed(self._findings.history(c.finding_id))
-                            if d.validity == Validity.FALSE_POSITIVE
+                            if d.validity in REFUTED_VALIDITY
                         ),
                         None,
                     ),
@@ -5601,7 +5608,8 @@ class ReviewCardView:
             f"{len(groups['signoff'])} awaiting human sign-off, {len(groups['review'])} "
             f"needs-review item(s), {len(groups['attention'])} attention item(s) (overrides / "
             "second-signer / conflicts).\n\nMark ONE box per card ([x]) and add a rationale "
-            "where required. Signing records a false positive attributed to you; `keep_open` "
+            "where required. Signing records the card's refutation (false positive or not "
+            "affected, as the card names) attributed to you; `keep_open` "
             "records a human `confirmed` (your rationale required); `defer` leaves it pending. "
             "Every decision remains overridable by execution evidence."
         )
@@ -5656,15 +5664,22 @@ _ATTENTION = {
         "(rationale in your own words required either way for a conflict).",
     ),
 }
-_DECISION_FORM = (
-    "DECISION: [ ] false_positive   [ ] keep_open   [ ] defer\n"
-    "RATIONALE: (required for keep_open; blank adopts the machine rationale for false_positive)"
-)
-_IF_YOU_SIGN = (
-    "**IF YOU SIGN:** validity → false_positive, attributed to you (identity-verified). The "
-    "finding stays in the refuted register — a reproducing exploit from fuzzing or live "
-    "validation can still override your signature (`fp_overridden`)."
-)
+
+
+def _decision_form(refuted: str = "false_positive") -> str:
+    """The card's answer form: signing states the card's own refutation, never a different one."""
+    return (
+        f"DECISION: [ ] {refuted}   [ ] keep_open   [ ] defer\n"
+        f"RATIONALE: (required for keep_open; blank adopts the machine rationale for {refuted})"
+    )
+
+
+def _if_you_sign(refuted: str = "false_positive") -> str:
+    return (
+        f"**IF YOU SIGN:** validity → {refuted}, attributed to you (identity-verified). The "
+        "finding stays in the refuted register — a reproducing exploit from fuzzing or live "
+        "validation can still override your signature (`fp_overridden`)."
+    )
 
 
 def _card(card: ReviewCard, idx: int, total: int) -> str:
@@ -5681,7 +5696,8 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
                 "Resolve by confirming or rejecting the review item with a resolution note.",
             )
         )
-    last = "" if ref is None else "> Last FP rationale: " + _clip(ref.rationale, 400)
+    said = str(ref.validity) if ref is not None and ref.validity else "false_positive"
+    last = "" if ref is None else f"> Last {said} rationale: " + _clip(ref.rationale, 400)
     if case.kind in _ATTENTION:
         header, why = _ATTENTION[case.kind]
         form = case.kind != ReviewCaseKind.FP_OVERRIDDEN
@@ -5690,7 +5706,7 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
             f"### {idx}/{total} — {header} — {title}",
             why,
             last,
-            _DECISION_FORM if form else "",
+            _decision_form(said) if form else "",
         )
         return "\n\n".join(p for p in parts if p)
     loc = view.locations[0] if view.locations else None
@@ -5702,7 +5718,7 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
     refuted = (
         "**THE REFUTATION**: none recorded"
         if ref is None
-        else f"**THE REFUTATION** ({_clip(ref.actor or 'machine', 120)} · "
+        else f"**THE REFUTATION** ({said}; {_clip(ref.actor or 'machine', 120)} · "
         f"{ref.occurred_at.date().isoformat()})\n\n> {_clip(ref.rationale, 700)}"
     )
     claim = (
@@ -5710,7 +5726,14 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
         f"`{where.replace('`', '')}`"
     )
     return "\n\n".join(
-        (marker, f"### {idx}/{total} — {title}", claim, refuted, _IF_YOU_SIGN, _DECISION_FORM)
+        (
+            marker,
+            f"### {idx}/{total} — {title}",
+            claim,
+            refuted,
+            _if_you_sign(said),
+            _decision_form(said),
+        )
     )
 
 
@@ -5756,7 +5779,14 @@ class TriageView:
         findings = doc.findings
         by: dict[str, list[Any]] = {
             v: []
-            for v in ("true_positive", "hardening", "undetermined", "false_positive", "duplicate")
+            for v in (
+                "true_positive",
+                "hardening",
+                "undetermined",
+                "false_positive",
+                "not_affected",
+                "duplicate",
+            )
         }
         for finding in findings:
             verdict = (
@@ -5811,16 +5841,26 @@ class TriageView:
                     ),
                 )
             )
-        dropped = [
-            (
-                f.id,
-                f.title,
-                _where(f),
-                (", ".join(f.refute_reasons) or "refuted")
-                + (f" (rule {f.exclusion_rule})" if f.exclusion_rule is not None else ""),
-            )
-            for f in by["false_positive"]
-        ] + [(f.id, f.title, _where(f), f"duplicate of {f.duplicate_of}") for f in by["duplicate"]]
+        dropped = (
+            [
+                (
+                    f.id,
+                    f.title,
+                    _where(f),
+                    (", ".join(f.refute_reasons) or "refuted")
+                    + (f" (rule {f.exclusion_rule})" if f.exclusion_rule is not None else ""),
+                )
+                for f in by["false_positive"]
+            ]
+            + [
+                (f.id, f.title, _where(f), f"not affected: {_first_sentence(f.rationale)}")
+                for f in by["not_affected"]
+            ]
+            + [
+                (f.id, f.title, _where(f), f"duplicate of {f.duplicate_of}")
+                for f in by["duplicate"]
+            ]
+        )
         sections.append(
             Section(
                 heading="Dropped",
@@ -5842,7 +5882,8 @@ class TriageView:
         counts = (
             f"{s.input_count} in: {s.true_positives} confirmed ({severities}), "
             f"{s.hardening} hardening, {s.undetermined} undetermined, {s.duplicates} duplicates, "
-            f"{s.false_positives} false positives"
+            f"{s.false_positives} false positives, "
+            f"{getattr(s, 'not_affected', 0) or 0} not affected"
         )
         context = (
             f"Context: {inline(ctx.mode)}; environment = {inline(ctx.environment)}; "
@@ -5906,7 +5947,8 @@ def _where(f: Any) -> str:
 def _votes(v: Any) -> str:
     if v is None:
         return "-"
-    return f"{v.true_positive}T/{v.hardening}H/{v.false_positive}F/{v.cannot_verify}C"
+    na = getattr(v, "not_affected", 0) or 0
+    return f"{v.true_positive}T/{v.hardening}H/{v.false_positive}F/{na}N/{v.cannot_verify}C"
 
 
 def _first_sentence(text: str | None, limit: int = 220) -> str:
@@ -6334,7 +6376,7 @@ def _report_result(finding: dict[str, Any], categories: list[str]) -> dict[str, 
         "properties": properties,
     }
     if suppressions := _suppressions(
-        disposition.get("validity") == "false_positive",
+        disposition.get("validity"),
         disposition.get("resolution") == "risk_accepted",
     ):
         result["suppressions"] = suppressions
@@ -6351,11 +6393,13 @@ def _message(title: str, *parts: str | None) -> str:
     return "\n\n".join([title, *(p for p in parts if p)])
 
 
-def _suppressions(false_positive: bool, risk_accepted: bool) -> list[dict[str, str]]:
+def _suppressions(validity: str | None, risk_accepted: bool) -> list[dict[str, str]]:
+    """A refuted finding (false_positive or not_affected) or an accepted risk is suppressed,
+    with the disposition that closed it as the justification."""
     return [
         {"kind": "external", "status": "accepted", "justification": f"traust disposition: {why}"}
         for said, why in (
-            (false_positive, "validity=false_positive"),
+            (validity in REFUTED_VALIDITY, f"validity={validity}"),
             (risk_accepted, "resolution=risk_accepted"),
         )
         if said
@@ -6516,7 +6560,7 @@ def _sarif_result(view: FindingView, rule_index: int) -> dict[str, Any]:
         "properties": properties,
     }
     suppressions = _suppressions(
-        bool(disposition and disposition.validity == "false_positive"),
+        str(disposition.validity) if disposition and disposition.validity else None,
         bool(disposition and disposition.resolution == "risk_accepted"),
     )
     if suppressions:
