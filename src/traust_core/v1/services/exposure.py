@@ -1907,6 +1907,7 @@ class ExposureService:
         repository_ref_id: UUID,
         matches: Sequence[ScannerMatch],
         leads: Sequence[MatchLead] = (),
+        unanalysed: Collection[AdvisoryIdentifier] = (),
     ) -> MatchAdjudications:
         """A commit's scanner matches joined to its impact rows and filed by the CVSS plan's D8
         table, deterministically: what the audit used to join by hand. Matches with the same
@@ -1916,8 +1917,9 @@ class ExposureService:
         is `not_affected` only on a recorded impact analysis that says so (version_not_in_range,
         or not_imported) for a commit whose coverage holds, with no source's range disagreeing;
         everything else is a finding at the published score, unverified unless the recorded
-        verdict is `affected`. Severity is never set here (D5), and no reachability is judged
-        beyond what the recorded analysis states (D8a)."""
+        verdict is `affected`. An `unanalysed` advisory (its analysis failed this run) is never
+        eliminated: what it recorded may be partial. Severity is never set here (D5), and no
+        reachability is judged beyond what the recorded analysis states (D8a)."""
         ref = self._inventory.get_ref(repository_ref_id)
         records: dict[str, AdvisoryRecord | None] = {}
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
@@ -1942,8 +1944,22 @@ class ExposureService:
                 groups[joined][1].append(match)
         answered: dict[str, tuple[_Answer, dict[_Member, _Recorded]]] = {}
         results = []
+        failed = set(unanalysed)
         for record, members in groups:
-            results.append(self._adjudicated(ref, record, members, answered))
+            result = self._adjudicated(ref, record, members, answered)
+            if result.outcome is MatchOutcome.NOT_AFFECTED and failed & {
+                m.advisory for m in members
+            }:
+                result = result.model_copy(
+                    update={
+                        "outcome": MatchOutcome.FINDING,
+                        "unverified": True,
+                        "gap": ImpactState.UNDETERMINED,
+                        "rationale": "its impact analysis failed this run, so what it recorded "
+                        f"may be partial: never an elimination ({result.rationale})",
+                    }
+                )
+            results.append(result)
         return MatchAdjudications(
             repository_ref_id=repository_ref_id, results=tuple(results), leads=tuple(leads)
         )

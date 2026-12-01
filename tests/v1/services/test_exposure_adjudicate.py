@@ -332,3 +332,38 @@ def test_one_commits_adjudication_reads_only_that_commits_analyses(
     monkeypatch.setattr(ExposureService, "_recorded", spy)
     service.adjudicate(head, [match()])
     assert asked == [head]
+
+
+def test_another_commits_elimination_never_files_this_commits_match(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        head, other = default_ref(uow, seed), default_ref(uow, seed)
+    for ref, root in ((head, "a"), (other, "b")):
+        ingest(engine, tool, objects, ref, FIXED, tmp_path / root, locked=True)
+    service = exposure(engine, tool, objects, findings=True)
+    artifact = record(service, other, "4.17.21")
+    [mine] = service.adjudicate(head, [match("4.17.21")]).results
+    assert (mine.outcome, mine.dependency.impact_artifact) == (MatchOutcome.FINDING, None)
+    assert "impact analyze" in mine.rationale
+    [theirs] = service.adjudicate(other, [match("4.17.21")]).results
+    assert theirs.dependency.impact_artifact == str(artifact)
+
+
+def test_an_advisory_whose_analysis_failed_is_never_eliminated(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # a run that failed part-way may have recorded only some packages
+    service, head = scanned(engine, tmp_path, FIXED)
+    record(service, head, "4.17.21")
+    [result] = service.adjudicate(head, [match("4.17.21")], unanalysed=[CVE]).results
+    assert (result.outcome, result.unverified, result.gap) == (
+        MatchOutcome.FINDING,
+        True,
+        ImpactState.UNDETERMINED,
+    )
+    assert "failed this run" in result.rationale
+    [other] = service.adjudicate(head, [match("4.17.21")], unanalysed=[GHSA]).results
+    assert other.outcome is MatchOutcome.NOT_AFFECTED
