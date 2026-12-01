@@ -5,6 +5,7 @@ eliminates the match; never dropped, never re-rated (D5, D7, D8, D8a)."""
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -382,4 +383,24 @@ def test_a_failed_advisory_is_never_eliminated_under_its_alias(
     [cleared] = service.adjudicate(head, by_alias).results
     assert cleared.outcome is MatchOutcome.NOT_AFFECTED
     [result] = service.adjudicate(head, by_alias, unanalysed=[CVE]).results
+    assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
+
+
+def test_a_failed_advisory_is_never_looked_up_again(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the analysis may have failed on that very lookup: adjudication still files every match
+    service, head = scanned(engine, tmp_path, FIXED, ALIASED, ALIAS)
+    record(service, head, "4.17.21")
+    find = service.find_advisory
+    broken = AdvisoryIdentifier("GHSA-dead-dead-dead")
+
+    def lookup(identifier: AdvisoryIdentifier) -> Any:
+        if identifier == broken:
+            raise OSError("the advisory source is down")
+        return find(identifier)
+
+    monkeypatch.setattr(service, "find_advisory", lookup)
+    by_alias = [match("4.17.21", advisory=GHSA)]
+    [result] = service.adjudicate(head, by_alias, unanalysed=[broken, CVE]).results
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)

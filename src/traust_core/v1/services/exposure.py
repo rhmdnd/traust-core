@@ -1944,12 +1944,11 @@ class ExposureService:
                 groups[joined][1].append(match)
         answered: dict[str, tuple[_Answer, dict[_Member, _Recorded]]] = {}
         results = []
-        # a failed advisory is known by every name it goes by, as the matches are correlated
+        # a failed advisory goes by every name its matches' records give it, as they correlate;
+        # never looked up again (that lookup may be what failed)
         failed: set[str] = set()
         for advisory in unanalysed:
-            if advisory not in records:
-                records[advisory] = self.find_advisory(advisory)
-            failed |= _names(records[advisory], advisory)
+            failed |= _names(records.get(advisory), advisory)
         for record, members in groups:
             result = self._adjudicated(ref, record, members, answered)
             names = set().union(*(_names(record, m.advisory) for m in members))
