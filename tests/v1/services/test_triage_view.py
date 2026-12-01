@@ -41,7 +41,7 @@ def test_sections_in_order() -> None:
 def test_confirmed_entry() -> None:
     md = render()
     assert "### [HIGH] Heap overflow in parse_alpha (f001)" in md
-    assert "votes 3T/0H/0F/0N/0C" in md
+    assert "votes 3T/0H/0F/0C" in md  # a tally without a not_affected count shows none
     assert "`entry.c:25` | memory-safety | claimed HIGH | confidence 9.0/10" in md
 
 
@@ -193,3 +193,9 @@ def test_a_not_affected_verdict_is_dropped_with_its_evidence_not_as_a_false_posi
     assert "f010" in dropped
     assert "not affected: Vendor statement: this release is not affected." in dropped
     assert "1 not affected" in md.split("## Act on these")[0]
+
+
+def test_a_triage_written_before_the_verdict_shows_no_not_affected_count() -> None:
+    md = render()  # the fixture's summary and tallies state no not_affected count
+    assert "not affected" not in md.split("## Act on these")[0]
+    assert "N/" not in md

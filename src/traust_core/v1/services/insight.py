@@ -75,6 +75,7 @@ from traust_core.v1.models.findings import (
     Occurrence,
     ReviewCaseKind,
     ReviewFilter,
+    effective_decisions,
 )
 from traust_core.v1.models.insight import (
     AcceptedRisk,
@@ -5589,7 +5590,10 @@ class ReviewCardView:
                     else next(
                         (
                             d
-                            for d in reversed(self._findings.history(c.finding_id))
+                            # restated (superseded) decisions don't count, as in the fold
+                            for d in reversed(
+                                effective_decisions(self._findings.history(c.finding_id))
+                            )
                             if d.validity in REFUTED_VALIDITY
                         ),
                         None,
@@ -5644,39 +5648,46 @@ _CARD_GROUPS = {
 _ATTENTION = {
     ReviewCaseKind.FP_OVERRIDDEN: (
         "FP OVERRIDDEN BY EXECUTION EVIDENCE",
-        "A reproducing exploit/crash confirmed this finding over a prior human false-positive "
-        "assertion (both events remain in the ledger with attribution). No action is required — "
-        "validity is `confirmed`. Re-asserting false positive now requires TWO independent "
-        "identity-verified humans addressing the PoC.",
+        "A reproducing exploit/crash confirmed this finding over a prior human refutation "
+        "({refutation}; both events remain in the ledger with attribution). No action is "
+        "required — validity is `confirmed`. Re-asserting {refutation} now requires TWO "
+        "independent identity-verified humans addressing the PoC.",
     ),
     ReviewCaseKind.FP_REASSERTION_BLOCKED: (
         "SECOND SIGNER NEEDED (two-person rule)",
-        "One human re-asserted false positive AFTER execution-verified confirmation. The "
-        "two-person rule holds validity at `confirmed` until a SECOND independent "
-        "identity-verified human concurs. If you are that second reviewer and you concur, mark "
-        "false_positive below WITH your own rationale addressing the PoC; keep_open leaves the "
-        "confirmation standing.",
+        "One human re-asserted a refutation ({refutation}) AFTER execution-verified "
+        "confirmation. The two-person rule holds validity at `confirmed` until a SECOND "
+        "independent identity-verified human concurs. If you are that second reviewer and you "
+        "concur, mark {refutation} below WITH your own rationale addressing the PoC; keep_open "
+        "leaves the confirmation standing.",
     ),
     ReviewCaseKind.CONFLICT: (
         "CONFLICTING DETERMINATIONS — adjudicate",
-        "The ledger carries both `confirmed` and `false_positive` determinations for this "
+        "The ledger carries both `confirmed` and `{refutation}` determinations for this "
         "finding. Adjudicate: your decision below records a fresh human determination "
         "(rationale in your own words required either way for a conflict).",
     ),
 }
 
 
-def _decision_form(refuted: str = "false_positive") -> str:
+def _refutation(validity: Validity | str | None) -> Validity:
+    """The card's refutation: one of the two refuting validities, false_positive otherwise."""
+    return Validity(validity) if validity in REFUTED_VALIDITY else Validity.FALSE_POSITIVE
+
+
+def _decision_form(refuted: Validity = Validity.FALSE_POSITIVE) -> str:
     """The card's answer form: signing states the card's own refutation, never a different one."""
+    said = _refutation(refuted).value
     return (
-        f"DECISION: [ ] {refuted}   [ ] keep_open   [ ] defer\n"
-        f"RATIONALE: (required for keep_open; blank adopts the machine rationale for {refuted})"
+        f"DECISION: [ ] {said}   [ ] keep_open   [ ] defer\n"
+        f"RATIONALE: (required for keep_open; blank adopts the machine rationale for {said})"
     )
 
 
-def _if_you_sign(refuted: str = "false_positive") -> str:
+def _if_you_sign(refuted: Validity = Validity.FALSE_POSITIVE) -> str:
+    refuted = _refutation(refuted)
     return (
-        f"**IF YOU SIGN:** validity → {refuted}, attributed to you (identity-verified). The "
+        f"**IF YOU SIGN:** validity → {refuted.value}, attributed to you (identity-verified). The "
         "finding stays in the refuted register — a reproducing exploit from fuzzing or live "
         "validation can still override your signature (`fp_overridden`)."
     )
@@ -5696,17 +5707,19 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
                 "Resolve by confirming or rejecting the review item with a resolution note.",
             )
         )
-    said = str(ref.validity) if ref is not None and ref.validity else "false_positive"
+    refuting = _refutation(ref.validity if ref is not None else None)
+    said = refuting.value
     last = "" if ref is None else f"> Last {said} rationale: " + _clip(ref.rationale, 400)
     if case.kind in _ATTENTION:
         header, why = _ATTENTION[case.kind]
+        why = why.replace("{refutation}", said)
         form = case.kind != ReviewCaseKind.FP_OVERRIDDEN
         parts = (
             marker if form else "",
             f"### {idx}/{total} — {header} — {title}",
             why,
             last,
-            _decision_form(said) if form else "",
+            _decision_form(refuting) if form else "",
         )
         return "\n\n".join(p for p in parts if p)
     loc = view.locations[0] if view.locations else None
@@ -5731,8 +5744,8 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
             f"### {idx}/{total} — {title}",
             claim,
             refuted,
-            _if_you_sign(said),
-            _decision_form(said),
+            _if_you_sign(refuting),
+            _decision_form(refuting),
         )
     )
 
@@ -5882,8 +5895,12 @@ class TriageView:
         counts = (
             f"{s.input_count} in: {s.true_positives} confirmed ({severities}), "
             f"{s.hardening} hardening, {s.undetermined} undetermined, {s.duplicates} duplicates, "
-            f"{s.false_positives} false positives, "
-            f"{getattr(s, 'not_affected', 0) or 0} not affected"
+            f"{s.false_positives} false positives"
+            + (
+                f", {s.not_affected} not affected"
+                if getattr(s, "not_affected", None) is not None
+                else ""  # a summary written before the verdict states no count: none shown
+            )
         )
         context = (
             f"Context: {inline(ctx.mode)}; environment = {inline(ctx.environment)}; "
@@ -5947,8 +5964,9 @@ def _where(f: Any) -> str:
 def _votes(v: Any) -> str:
     if v is None:
         return "-"
-    na = getattr(v, "not_affected", 0) or 0
-    return f"{v.true_positive}T/{v.hardening}H/{v.false_positive}F/{na}N/{v.cannot_verify}C"
+    na = getattr(v, "not_affected", None)  # absent in tallies written before the verdict
+    counted = "" if na is None else f"{na}N/"
+    return f"{v.true_positive}T/{v.hardening}H/{v.false_positive}F/{counted}{v.cannot_verify}C"
 
 
 def _first_sentence(text: str | None, limit: int = 220) -> str:

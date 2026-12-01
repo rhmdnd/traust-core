@@ -1022,6 +1022,49 @@ def test_hostile_text_can_neither_forge_a_marker_nor_a_decision(where: str) -> N
     assert "[x] false_positive" not in text and "<\\!-- countersign finding=x --\\>" in text
 
 
+def test_a_not_affected_card_names_and_offers_that_refutation() -> None:
+    finding = view(repository_id=A, title="Advisory in a bundled parser")
+    history = [
+        decision(finding, "false_positive", "old call", 0),
+        decision(finding, "not_affected", "vendor statement covers this release", 1),
+    ]
+    view_ = cards([case(ReviewCaseKind.AWAITING_SIGNOFF, finding)], [finding],
+                  {finding.finding.id: history})  # fmt: skip
+    assert view_.build(ViewFilter()).cards[0].refutation == history[1]
+    text = md(view_)
+    assert "DECISION: [ ] not_affected   [ ] keep_open   [ ] defer" in text
+    assert "validity → not_affected" in text and "[ ] false_positive" not in text
+
+
+def test_a_restated_refutation_is_not_the_cards_refutation() -> None:
+    finding = view(repository_id=A)
+    earlier = decision(finding, "false_positive", "input is an enum", 0)
+    replaced = decision(finding, "not_affected", "wrong call", 1).model_copy(update={"id": uuid4()})
+    correction = Decision(
+        finding_id=finding.finding.id,
+        statement_key=uuid4().hex,
+        validity="confirmed",
+        actor="human:reviewer",
+        rationale="the advisory does apply: the parser runs on every request",
+        reason="baseline_rewrite",
+        ticket="REVIEW-1",
+        restates_id=replaced.id,
+        occurred_at=T0 + timedelta(days=2),
+    )
+    view_ = cards([case(ReviewCaseKind.CONFLICT, finding)], [finding],
+                  {finding.finding.id: [earlier, replaced, correction]})  # fmt: skip
+    assert view_.build(ViewFilter()).cards[0].refutation.validity == "false_positive"
+
+
+def test_attention_cards_name_the_refutation_they_offer() -> None:
+    finding = view(repository_id=A)
+    history = [decision(finding, "not_affected", "vendor statement", 0)]
+    text = md(cards([case(ReviewCaseKind.FP_REASSERTION_BLOCKED, finding)], [finding],
+                    {finding.finding.id: history}))  # fmt: skip
+    assert "mark not_affected below" in text and "[ ] not_affected" in text
+    assert "false_positive" not in text.split("SECOND SIGNER NEEDED")[1]
+
+
 def test_the_queue_is_cut_to_the_scope_and_grouped() -> None:
     a, b = view(repository_id=A), view(repository_id=B)
     team = uuid4()
