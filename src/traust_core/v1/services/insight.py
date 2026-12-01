@@ -5632,13 +5632,14 @@ def _card_refutation(kind: ReviewCaseKind, history: Sequence[Decision]) -> Decis
     """The refutation a card puts in front of a reviewer, read like the fold reads it
     (restated decisions excluded): a sign-off card shows the machine refutation awaiting a
     person; a second-signer or override card the latest human refutation; a conflict card the
-    latest one the fold accepts (a person's, or an auto-accepted machine one)."""
+    latest one the fold accepts (a person's, or an auto-accepted machine one), else the latest
+    refutation, so a conflict between two machine calls still shows the refuting rationale."""
     refutations = [d for d in effective_decisions(history) if d.validity in REFUTED_VALIDITY]
     human = [d for d in refutations if (d.actor or "").startswith(f"{ActorKind.HUMAN}:")]
     if kind in (ReviewCaseKind.FP_REASSERTION_BLOCKED, ReviewCaseKind.FP_OVERRIDDEN):
         chosen = human
     elif kind == ReviewCaseKind.CONFLICT:
-        chosen = [d for d in refutations if d in human or d.auto_accept_tier]
+        chosen = [d for d in refutations if d in human or d.auto_accept_tier] or refutations
     else:
         chosen = refutations
     return chosen[-1] if chosen else None

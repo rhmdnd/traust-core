@@ -1042,6 +1042,20 @@ def test_an_attention_card_shows_the_refutation_its_case_is_about(kind: ReviewCa
     assert "[ ] false_positive" in md(view_)
 
 
+def test_a_machine_only_conflict_card_keeps_the_machine_refutation() -> None:
+    # no refutation the fold accepts: the card still shows the machine's refuting rationale
+    finding = view(repository_id=A)
+    history = [
+        decision(finding, "confirmed", "reached in staging", 0),
+        decision(finding, "false_positive", "input is an enum", 1),
+    ]
+    view_ = cards(
+        [case(ReviewCaseKind.CONFLICT, finding)], [finding], {finding.finding.id: history}
+    )
+    assert view_.build(ViewFilter()).cards[0].refutation == history[1]
+    assert "> Last false_positive rationale: input is an enum" in md(view_)
+
+
 def test_a_not_affected_card_names_and_offers_that_refutation() -> None:
     finding = view(repository_id=A, title="Advisory in a bundled parser")
     history = [
