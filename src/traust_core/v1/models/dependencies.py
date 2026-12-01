@@ -1115,6 +1115,61 @@ class MatchLead(Model):
     scanner: MatchScanner
 
 
+def scanner_candidate(
+    scanner: MatchScanner,
+    advisory: str | None,
+    ecosystem: Ecosystem | None,
+    module: str | None,
+    version: str | None,
+    *,
+    installed: bool = True,
+    identified: bool = True,
+    basis: str | None = None,
+) -> ScannerMatch | MatchLead:
+    """One scanner candidate as a match when its advisory id, package and installed version are
+    readable (`installed`: the tool read the version off a lockfile or SBOM), else a lead
+    naming the first thing missing."""
+    found = AdvisoryIdentifier(advisory) if advisory and is_advisory_identifier(advisory) else None
+    reason = (
+        LeadReason.ADVISORY_ID_UNMODELLED
+        if found is None
+        else LeadReason.PACKAGE_UNIDENTIFIED
+        if module is None or not identified
+        else LeadReason.ECOSYSTEM_UNMODELLED
+        if ecosystem is None
+        else LeadReason.NO_INSTALLED_VERSION
+        if version is None or not installed
+        else None
+    )
+    if reason is None:
+        assert found is not None and ecosystem is not None and module and version
+        return ScannerMatch(
+            advisory=found,
+            ecosystem=ecosystem,
+            module=module,
+            installed_version=Version(version),
+            scanner=scanner,
+        )
+    return MatchLead(
+        advisory=advisory,
+        ecosystem=ecosystem,
+        module=module,
+        declared_version=version,
+        version_basis=basis,
+        reason=reason,
+        scanner=scanner,
+    )
+
+
+def split_candidates(
+    found: Sequence[ScannerMatch | MatchLead],
+) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    return (
+        [c for c in found if isinstance(c, ScannerMatch)],
+        [c for c in found if isinstance(c, MatchLead)],
+    )
+
+
 class MatchOutcome(StrEnum):
     """What the D8 table files a match as: a finding at the published score, or a `not_affected`
     report entry. Severity never changes here (D5)."""

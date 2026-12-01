@@ -15,7 +15,6 @@ from pydantic import JsonValue
 from traust_core.v1.errors import ServiceError, TraustError, ValidationError
 from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.common import ToolRequest, ToolTarget
-from traust_core.v1.models.dependencies import AdvisoryIdentifier, is_advisory_identifier
 from traust_core.v1.providers.base import Acquisition, Readiness, Result, argv_digest, on_path
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.tools import DatabaseStatus, NoDatabase
@@ -198,8 +197,3 @@ def text(value: object) -> str | None:
     """A scanner field as text; anything else (missing, an object) is None."""
     found = str(value).strip() if isinstance(value, (str, int, float)) else ""
     return found or None
-
-
-def advisory_id(raw: str | None) -> AdvisoryIdentifier | None:
-    """A scanner's advisory id, when it is a form Core models."""
-    return AdvisoryIdentifier(raw) if raw and is_advisory_identifier(raw) else None

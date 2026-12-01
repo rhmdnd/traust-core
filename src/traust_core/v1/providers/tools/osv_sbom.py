@@ -12,18 +12,19 @@ from typing import Any
 
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.dependencies import (
-    LeadReason,
     MatchLead,
     MatchScanner,
     ScannerMatch,
-    Version,
+    is_advisory_identifier,
+    scanner_candidate,
+    split_candidates,
 )
 from traust_core.v1.models.purl import Purl
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
-from traust_core.v1.providers.tools.adapter import ScanOutput, advisory_id, listed, text
+from traust_core.v1.providers.tools.adapter import ScanOutput, listed, text
 from traust_core.v1.providers.tools.grype import match_parts
 from traust_core.v1.providers.tools.osv import ECOSYSTEM_OF, Doc, Key, fixed_version, lookup
 from traust_core.v1.providers.tools.toolchain import freeze_flags
@@ -348,42 +349,25 @@ def grype_scanner_matches(grype_doc: ScanOutput) -> tuple[list[ScannerMatch], li
     """grype's matches as scanner matches, each package read from its artifact's purl as
     `mark_grype_duplicates` keys it (`parse_purl`), an OS package (rpm, deb, apk) by its distro
     type. One whose purl, version or advisory id can't be read is a lead, never guessed."""
-    matches: list[ScannerMatch] = []
-    leads: list[MatchLead] = []
+    found: list[ScannerMatch | MatchLead] = []
     for match in listed(grype_doc, "matches", "grype"):
         art, vuln = match_parts(match)
-        raw_id = text(vuln.get("id"))
-        advisory = advisory_id(raw_id)
-        purl = text(art.get("purl"))
+        raw_id, purl = text(vuln.get("id")), text(art.get("purl"))
         key = _grype_package(purl) if purl else None
-        if advisory is None or key is None or not key[2]:
-            leads.append(
-                MatchLead(
-                    advisory=raw_id,
-                    ecosystem=key[0] if key else None,
-                    module=key[1] if key else text(art.get("name")) or purl,
-                    declared_version=text(art.get("version")),
-                    version_basis=None,
-                    reason=(
-                        LeadReason.ADVISORY_ID_UNMODELLED
-                        if advisory is None
-                        else LeadReason.PACKAGE_UNIDENTIFIED
-                    ),
-                    scanner=MatchScanner.GRYPE,
-                )
-            )
-            continue
-        eco, name, version = key
-        matches.append(
-            ScannerMatch(
-                advisory=advisory,
-                ecosystem=eco,
-                module=name,
-                installed_version=Version(version),
-                scanner=MatchScanner.GRYPE,
+        identified = key is not None and bool(key[2])
+        # a match takes the purl's version; a lead keeps the artifact's own text
+        matched = identified and bool(raw_id) and is_advisory_identifier(raw_id or "")
+        found.append(
+            scanner_candidate(
+                MatchScanner.GRYPE,
+                raw_id,
+                key[0] if key else None,
+                key[1] if key else text(art.get("name")) or purl,
+                key[2] if key and matched else text(art.get("version")),
+                identified=identified,
             )
         )
-    return matches, leads
+    return split_candidates(found)
 
 
 def _grype_package(purl: str) -> tuple[Ecosystem, str, str] | None:

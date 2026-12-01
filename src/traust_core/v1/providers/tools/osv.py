@@ -19,7 +19,6 @@ from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
     AdvisoryRecord,
-    LeadReason,
     MatchLead,
     MatchScanner,
     Package,
@@ -27,6 +26,8 @@ from traust_core.v1.models.dependencies import (
     ScannerMatch,
     Version,
     package_name,
+    scanner_candidate,
+    split_candidates,
 )
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.depsdev import ATTRIBUTION, LICENSE, SYSTEMS, DepsDevResolver
@@ -36,7 +37,6 @@ from traust_core.v1.providers.process import ProcessResult, ProcessRunner
 from traust_core.v1.providers.tools.adapter import (
     ScanOutput,
     adapter_result,
-    advisory_id,
     listed,
     text,
 )
@@ -801,47 +801,17 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
     """The candidates this module writes (`scan_api`, `parse_output`, and `osv_sbom`'s alike)
     as scanner matches: a locked or SBOM-read version is a match; a declared floor, a deps.dev
     resolution or an unreadable candidate is a `dependency_audit` lead, never dropped (D7)."""
-    matches: list[ScannerMatch] = []
-    leads: list[MatchLead] = []
-    for cand in listed(doc, "candidates", "OSV pre-scan"):
-        raw_id = text(cand.get("osv_id"))
-        eco = ECOSYSTEM_OF.get(text(cand.get("ecosystem")) or "")
-        name = text(cand.get("package"))
-        version = text(cand.get("found_version"))
-        basis = text(cand.get("version_basis"))
-        advisory = advisory_id(raw_id)
-        reason = (
-            LeadReason.ADVISORY_ID_UNMODELLED
-            if advisory is None
-            else LeadReason.PACKAGE_UNIDENTIFIED
-            if name is None
-            else LeadReason.ECOSYSTEM_UNMODELLED
-            if eco is None
-            else LeadReason.NO_INSTALLED_VERSION
-            if version is None or basis not in INSTALLED_BASES
-            else None
-        )
-        if reason is None:
-            assert advisory is not None and eco is not None and name and version
-            matches.append(
-                ScannerMatch(
-                    advisory=advisory,
-                    ecosystem=eco,
-                    module=name,
-                    installed_version=Version(version),
-                    scanner=MatchScanner.OSV,
-                )
+    return split_candidates(
+        [
+            scanner_candidate(
+                MatchScanner.OSV,
+                text(c.get("osv_id")),
+                ECOSYSTEM_OF.get(text(c.get("ecosystem")) or ""),
+                text(c.get("package")),
+                text(c.get("found_version")),
+                installed=text(c.get("version_basis")) in INSTALLED_BASES,
+                basis=text(c.get("version_basis")),
             )
-            continue
-        leads.append(
-            MatchLead(
-                advisory=raw_id,
-                ecosystem=eco,
-                module=name,
-                declared_version=version,
-                version_basis=basis,
-                reason=reason,
-                scanner=MatchScanner.OSV,
-            )
-        )
-    return matches, leads
+            for c in listed(doc, "candidates", "OSV pre-scan")
+        ]
+    )
