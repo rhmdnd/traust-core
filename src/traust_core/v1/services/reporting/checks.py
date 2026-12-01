@@ -80,6 +80,7 @@ _DOWNGRADE_RATIONALE = re.compile(
 
 # Families with their own schema whose findings carry no authored audit-report identity.
 _NON_AUDIT = (
+    "backport-report",
     "validation",
     "remediation",
     "verification",
@@ -1037,6 +1038,48 @@ def cross_validate_vuln_findings(report: Report, result: ReportValidation) -> No
             result.error("metadata.baseline_findings > 0 but metadata.baseline is null")
 
 
+_BACKPORT_STATUSES = ("succeeded", "failed", "skipped")
+
+
+def cross_validate_backport_report(report: Report, result: ReportValidation) -> None:
+    """The backport-report arithmetic and cross-references JSON Schema cannot express (the
+    contract's own model enforces the same): one row per branch, a summary derived from the
+    rows, and a verification hint that names only landed backports of this repository."""
+    rows = [b for b in report.get("target_branches", []) if isinstance(b, dict)]
+    for branch, runs in sorted(Counter(r.get("branch") for r in rows).items()):
+        if runs > 1:
+            result.error(f"target_branches repeats a branch: {branch}")
+    counted = Counter(r.get("status") for r in rows)
+    summary = report.get("summary", {})
+    expected = {"total": len(rows)} | {s: counted[s] for s in _BACKPORT_STATUSES}
+    for name, count in expected.items():
+        declared = summary.get(name, 0)
+        if declared != count:
+            result.error(f"summary.{name} is {declared}, but target_branches has {count}")
+    hint = report.get("verification_hint")
+    if not isinstance(hint, dict):
+        return
+    by_branch = {r.get("branch"): r for r in rows}
+    for target in hint.get("branches", []):
+        name = target.get("target_branch")
+        row = by_branch.get(name)
+        if row is None or row.get("status") != "succeeded":
+            result.error(f"verification_hint names a branch that did not succeed: {name}")
+            continue
+        for key in ("backport_commit", "backport_branch"):
+            if target.get(key) and target.get(key) != row.get(key):
+                result.error(f"verification_hint {key} for {name} is not the landed backport")
+    repository = hint.get("repository")
+    if repository is not None:
+        allowed = {report.get("metadata", {}).get("repository")}
+        allowed.add(report.get("source_fix", {}).get("fork_url"))
+        if repository not in allowed - {None}:
+            # not echoed: a clone URL can carry credentials
+            result.error(
+                "verification_hint.repository must be metadata.repository or source_fix.fork_url"
+            )
+
+
 def cross_validate_verification(report: Report, result: ReportValidation) -> None:
     """The verify-remediation consistency checklist: verdict counts, coverage, commit
     attribution, timeline order and regression id hygiene."""
@@ -1425,7 +1468,9 @@ def validate_report(
 
     sid = contracts.schema(schema.partition("#")[0]).get("$id", "")
     if result.passed:
-        if "verification" in sid:
+        if "backport-report" in sid:
+            cross_validate_backport_report(report, result)
+        elif "verification" in sid:
             cross_validate_verification(report, result)
         elif "remediation" in sid:
             cross_validate_remediation(report, result, context.files)
@@ -1478,6 +1523,8 @@ def detect_schema(path: PurePath, text: str, files: ReportFiles) -> str:
         return "threat-model"
     if name.endswith("-impact-analysis.json"):
         return "impact-analysis"
+    if name.endswith("-backport-report.json"):
+        return "backport-report"
     if name == "verification.json" or name.endswith("-verification.json"):
         return "verification"
     if name.endswith("-refuted-register.json"):
