@@ -1999,7 +1999,8 @@ class ExposureService:
                 dependency=dependency.model_copy(
                     update={
                         "classification": classification,
-                        # a document's stated level arrives as its text; the block is the enum
+                        # the impact artifact's stated level is read off its JSON as text
+                        # (`doc.repos[0].evidence.evidence_level`); the block carries the enum
                         "evidence_level": (
                             DependencyEvidenceLevel(evidence) if evidence is not None else None
                         ),

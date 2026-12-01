@@ -166,3 +166,11 @@ def test_a_malformed_nested_field_is_a_lead_and_a_non_object_entry_is_refused() 
     assert lead.reason is LeadReason.ADVISORY_ID_UNMODELLED
     with pytest.raises(ValidationError, match="JSON object"):
         read_matches(osv={"candidates": ["GHSA-a"]})
+
+
+@pytest.mark.parametrize("doc", [{}, {"candidates": None}, {"metadata": {}}])
+def test_an_output_without_its_list_is_refused_never_read_as_clean(doc: dict) -> None:
+    with pytest.raises(ValidationError, match="no candidates list"):
+        read_matches(osv=doc)
+    with pytest.raises(ValidationError, match="no matches list"):
+        read_matches(grype={k: v for k, v in doc.items() if k != "candidates"})

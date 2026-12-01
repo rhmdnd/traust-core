@@ -226,7 +226,8 @@ def _items(doc: ScanOutput, key: str, tool: str) -> Sequence[Mapping[str, JsonVa
         raise ValidationError(f"{tool} output: expected a JSON object")
     items = doc.get(key)
     if items is None:
-        return ()
+        # a supplied output without its list is the wrong document, never an empty scan
+        raise ValidationError(f"{tool} output: no {key} list (is this the {tool} output?)")
     if not isinstance(items, list):
         raise ValidationError(f"{tool} output: {key} is not a list")
     if any(not isinstance(i, Mapping) for i in items):
