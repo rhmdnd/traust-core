@@ -5,7 +5,6 @@ eliminates the match; never dropped, never re-rated (D5, D7, D8, D8a)."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 from uuid import UUID
 
 import pytest
@@ -42,7 +41,7 @@ from traust_core.v1.models.dependencies import (
 from traust_core.v1.models.vocabulary import Ecosystem, ImpactClassification, ImpactGovulncheck
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
-from traust_core.v1.services.exposure import ExposureService
+from traust_core.v1.services.exposure import ExposureService, _Recorded
 
 __all__ = ["engine"]
 
@@ -326,7 +325,7 @@ def test_one_commits_adjudication_reads_only_that_commits_analyses(
     asked: list[UUID | None] = []
     recorded = ExposureService._recorded
 
-    def spy(self: ExposureService, filter: ImpactFilter) -> Any:
+    def spy(self: ExposureService, filter: ImpactFilter) -> list[_Recorded]:
         asked.append(filter.repository_ref_id)
         return recorded(self, filter)
 
