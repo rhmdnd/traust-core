@@ -367,3 +367,19 @@ def test_an_advisory_whose_analysis_failed_is_never_eliminated(
     assert "failed this run" in result.rationale
     [other] = service.adjudicate(head, [match("4.17.21")], unanalysed=[GHSA]).results
     assert other.outcome is MatchOutcome.NOT_AFFECTED
+
+
+ALIASED = LODASH.model_copy(update={"aliases": (GHSA,)})
+ALIAS = LODASH.model_copy(update={"identifier": GHSA, "aliases": (CVE,)})
+
+
+def test_a_failed_advisory_is_never_eliminated_under_its_alias(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head = scanned(engine, tmp_path, FIXED, ALIASED, ALIAS)
+    record(service, head, "4.17.21")
+    by_alias = [match("4.17.21", advisory=GHSA)]
+    [cleared] = service.adjudicate(head, by_alias).results
+    assert cleared.outcome is MatchOutcome.NOT_AFFECTED
+    [result] = service.adjudicate(head, by_alias, unanalysed=[CVE]).results
+    assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
