@@ -19,8 +19,12 @@ from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
     AdvisoryRecord,
+    LeadReason,
+    MatchLead,
+    MatchScanner,
     Package,
     PackageVersion,
+    ScannerMatch,
     Version,
     package_name,
 )
@@ -29,7 +33,13 @@ from traust_core.v1.providers.depsdev import ATTRIBUTION, LICENSE, SYSTEMS, Deps
 from traust_core.v1.providers.http import failure_status
 from traust_core.v1.providers.osv import OSV_NAMES, OsvAdvisoryLookup
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
-from traust_core.v1.providers.tools.adapter import adapter_result
+from traust_core.v1.providers.tools.adapter import (
+    ScanOutput,
+    adapter_result,
+    advisory_id,
+    listed,
+    text,
+)
 from traust_core.v1.providers.tools.osv_manifests import Parser, parse_gomod, parser_for_path
 from traust_core.v1.providers.tools.toolchain import freeze_flags
 
@@ -39,7 +49,10 @@ Doc = dict[str, Any]
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 DETAIL_WORKERS = 4
 VERSION_SECONDS = 15.0
-_ECOSYSTEM_OF = {name: eco for eco, name in OSV_NAMES.items()}
+# OSV ecosystem name -> ours
+ECOSYSTEM_OF = {name: eco for eco, name in OSV_NAMES.items()}
+# How a candidate knew its version: only these establish what is installed.
+INSTALLED_BASES = frozenset({"locked", "sbom"})
 
 # Reader ecosystem -> OSV ecosystem; docker and helm have none.
 OSV_ECOSYSTEM = {
@@ -577,7 +590,7 @@ def resolve_transitive(
 def _query(key: Key) -> PackageVersion:
     eco, name, version = key
     return PackageVersion(
-        package=Package(ecosystem=_ECOSYSTEM_OF[eco].value, name=name), version=Version(version)
+        package=Package(ecosystem=ECOSYSTEM_OF[eco].value, name=name), version=Version(version)
     )
 
 
@@ -612,7 +625,7 @@ def _severity_of(record: AdvisoryRecord) -> str | None:
 
 
 def _fixed_in(record: AdvisoryRecord, ecosystem: str, name: str) -> str | None:
-    eco = _ECOSYSTEM_OF[ecosystem]
+    eco = ECOSYSTEM_OF[ecosystem]
     affected = record.package(eco, package_name(eco, name))
     return next((s.fixed for s in affected.spans if s.fixed), None) if affected else None
 
@@ -782,3 +795,53 @@ def scan(repo: Path, advisories: OsvAdvisoryLookup, clock: Clock) -> AdapterResu
         scanned_at=datetime.strptime(prov["queried_at"], STAMP).replace(tzinfo=UTC),
         scanner_version="osv-api",
     )
+
+
+def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """The candidates this module writes (`scan_api`, `parse_output`, and `osv_sbom`'s alike)
+    as scanner matches: a locked or SBOM-read version is a match; a declared floor, a deps.dev
+    resolution or an unreadable candidate is a `dependency_audit` lead, never dropped (D7)."""
+    matches: list[ScannerMatch] = []
+    leads: list[MatchLead] = []
+    for cand in listed(doc, "candidates", "OSV pre-scan"):
+        raw_id = text(cand.get("osv_id"))
+        eco = ECOSYSTEM_OF.get(text(cand.get("ecosystem")) or "")
+        name = text(cand.get("package"))
+        version = text(cand.get("found_version"))
+        basis = text(cand.get("version_basis"))
+        advisory = advisory_id(raw_id)
+        reason = (
+            LeadReason.ADVISORY_ID_UNMODELLED
+            if advisory is None
+            else LeadReason.PACKAGE_UNIDENTIFIED
+            if name is None
+            else LeadReason.ECOSYSTEM_UNMODELLED
+            if eco is None
+            else LeadReason.NO_INSTALLED_VERSION
+            if version is None or basis not in INSTALLED_BASES
+            else None
+        )
+        if reason is None:
+            assert advisory is not None and eco is not None and name and version
+            matches.append(
+                ScannerMatch(
+                    advisory=advisory,
+                    ecosystem=eco,
+                    module=name,
+                    installed_version=Version(version),
+                    scanner=MatchScanner.OSV,
+                )
+            )
+            continue
+        leads.append(
+            MatchLead(
+                advisory=raw_id,
+                ecosystem=eco,
+                module=name,
+                declared_version=version,
+                version_basis=basis,
+                reason=reason,
+                scanner=MatchScanner.OSV,
+            )
+        )
+    return matches, leads

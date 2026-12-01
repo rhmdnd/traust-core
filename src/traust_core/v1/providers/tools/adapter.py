@@ -10,9 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
+from pydantic import JsonValue
+
 from traust_core.v1.errors import ServiceError, TraustError, ValidationError
 from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.common import ToolRequest, ToolTarget
+from traust_core.v1.models.dependencies import AdvisoryIdentifier, is_advisory_identifier
 from traust_core.v1.providers.base import Acquisition, Readiness, Result, argv_digest, on_path
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.tools import DatabaseStatus, NoDatabase
@@ -170,3 +173,33 @@ def _scanner_version(result: object) -> str | None:
     if isinstance(result, AdapterResultArtifact):
         return result.metadata.scanner_version or None
     return None
+
+
+# A scanner document as read off its file: a tool's JSON or a `traust adapters` report.
+ScanOutput = Mapping[str, JsonValue]
+
+
+def listed(doc: ScanOutput, key: str, tool: str) -> list[Mapping[str, JsonValue]]:
+    """A supplied scanner document's entries; the wrong document (no list, or entries that
+    aren't objects) is refused, never read as an empty scan."""
+    if not isinstance(doc, Mapping):
+        raise ValidationError(f"{tool} output: expected a JSON object")
+    items = doc.get(key)
+    if items is None:
+        raise ValidationError(f"{tool} output: no {key} list (is this the {tool} output?)")
+    if not isinstance(items, list):
+        raise ValidationError(f"{tool} output: {key} is not a list")
+    if any(not isinstance(i, Mapping) for i in items):
+        raise ValidationError(f"{tool} output: every {key} entry must be a JSON object")
+    return [i for i in items if isinstance(i, Mapping)]
+
+
+def text(value: object) -> str | None:
+    """A scanner field as text; anything else (missing, an object) is None."""
+    found = str(value).strip() if isinstance(value, (str, int, float)) else ""
+    return found or None
+
+
+def advisory_id(raw: str | None) -> AdvisoryIdentifier | None:
+    """A scanner's advisory id, when it is a form Core models."""
+    return AdvisoryIdentifier(raw) if raw and is_advisory_identifier(raw) else None

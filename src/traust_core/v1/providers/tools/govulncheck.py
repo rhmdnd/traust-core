@@ -9,9 +9,22 @@ from typing import Any
 
 from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.candidate_formats import govulncheck_records
-from traust_core.v1.models.vocabulary import ImpactGovulncheck
+from traust_core.v1.models.dependencies import (
+    LeadReason,
+    MatchLead,
+    MatchScanner,
+    ScannerMatch,
+    Version,
+)
+from traust_core.v1.models.vocabulary import Ecosystem, ImpactGovulncheck
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.providers.tools.adapter import adapter_result
+from traust_core.v1.providers.tools.adapter import (
+    ScanOutput,
+    adapter_result,
+    advisory_id,
+    listed,
+    text,
+)
 from traust_core.v1.providers.tools.safe_exec import SafeExec
 from traust_core.v1.providers.tools.toolchain import freeze_env
 
@@ -215,3 +228,45 @@ def scan(
         scanned_at=clock.now(),
         scanner_version=tool.get("version") or "",
     )
+
+
+def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """`parse_stream`'s candidates (the `adapters govulncheck` report) as scanner matches: the
+    module and version of the vulnerable frame, the standard library kept as `stdlib`; a frame
+    missing its module or version is a lead."""
+    matches: list[ScannerMatch] = []
+    leads: list[MatchLead] = []
+    for cand in listed(doc, "candidates", "govulncheck"):
+        raw_id = text(cand.get("osv_id"))
+        advisory = advisory_id(raw_id)
+        module = text(cand.get("module"))
+        version = text(cand.get("found_version"))
+        if advisory is None or module is None or version is None:
+            leads.append(
+                MatchLead(
+                    advisory=raw_id,
+                    ecosystem=Ecosystem.GO,
+                    module=module,
+                    declared_version=version,
+                    version_basis=None,
+                    reason=(
+                        LeadReason.ADVISORY_ID_UNMODELLED
+                        if advisory is None
+                        else LeadReason.PACKAGE_UNIDENTIFIED
+                        if module is None
+                        else LeadReason.NO_INSTALLED_VERSION
+                    ),
+                    scanner=MatchScanner.GOVULNCHECK,
+                )
+            )
+            continue
+        matches.append(
+            ScannerMatch(
+                advisory=advisory,
+                ecosystem=Ecosystem.GO,
+                module=module,
+                installed_version=Version(version),
+                scanner=MatchScanner.GOVULNCHECK,
+            )
+        )
+    return matches, leads

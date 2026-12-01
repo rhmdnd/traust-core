@@ -181,7 +181,10 @@ from traust_core.v1.providers.package_source import (
 )
 from traust_core.v1.providers.sources import CheckoutRequest, SourceError, SourceProvider
 from traust_core.v1.providers.syft import MANIFESTS, PROTECTED_ECOSYSTEMS, unresolved_manifests
-from traust_core.v1.providers.tools import ToolProvider, ToolRequest, advisory_matches
+from traust_core.v1.providers.tools import ToolProvider, ToolRequest, osv_sbom
+from traust_core.v1.providers.tools import govulncheck as govulncheck_tool
+from traust_core.v1.providers.tools import osv as osv_tool
+from traust_core.v1.providers.tools.adapter import ScanOutput
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import (
@@ -1893,14 +1896,27 @@ class ExposureService:
 
     @staticmethod
     def scanner_matches(
-        osv: advisory_matches.ScanOutput | None = None,
-        grype: advisory_matches.ScanOutput | None = None,
-        govulncheck: advisory_matches.ScanOutput | None = None,
+        osv: ScanOutput | None = None,
+        grype: ScanOutput | None = None,
+        govulncheck: ScanOutput | None = None,
     ) -> tuple[list[ScannerMatch], list[MatchLead]]:
-        """The scanners' advisory matches, read off their own outputs (the OSV pre-scan's
-        candidates, grype's JSON, govulncheck's candidates), and the leads that aren't matches
-        yet. The input to `adjudicate`."""
-        return advisory_matches.read_matches(osv=osv, grype=grype, govulncheck=govulncheck)
+        """The scanners' advisory matches and the leads that aren't matches yet, each read by
+        the module that already reads that output: the OSV pre-scan's candidates
+        (`osv.candidate_matches`), grype's JSON (`osv_sbom.grype_scanner_matches`) and
+        govulncheck's candidates (`govulncheck.candidate_matches`). The input to `adjudicate`."""
+        matches: list[ScannerMatch] = []
+        leads: list[MatchLead] = []
+        readers = (
+            (osv, osv_tool.candidate_matches),
+            (grype, osv_sbom.grype_scanner_matches),
+            (govulncheck, govulncheck_tool.candidate_matches),
+        )
+        for doc, reader in readers:
+            if doc is not None:
+                found, held = reader(doc)
+                matches += found
+                leads += held
+        return matches, leads
 
     def adjudicate(
         self,

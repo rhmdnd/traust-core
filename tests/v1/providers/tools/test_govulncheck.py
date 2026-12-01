@@ -252,3 +252,14 @@ def test_no_scan_output_is_a_tool_failure(repo: Path) -> None:
     fake = FakeSafeExec("", rc=126, err="[safe_exec blocked: not in profile]")
     with pytest.raises(RuntimeError, match=r"no scan output \(exit 126\): \[safe_exec blocked"):
         G.scan(repo, safe_exec=safe_exec(fake), clock=FixedClock(NOW))
+
+
+def test_parsed_candidates_feed_the_adjudicators_matches() -> None:
+    _, cands = G.parse_stream(_pretty_stream(CONFIG, OSV, MODULE_FINDING, SYMBOL_FINDING))
+    [match], leads = G.candidate_matches({"candidates": cands})
+    assert (match.advisory, match.module, match.installed_version) == (
+        "GO-2026-0001",
+        "example.com/dep",
+        "v1.2.0",
+    )
+    assert leads == []

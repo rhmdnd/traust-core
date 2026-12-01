@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +24,22 @@ def command(target: str, grype_bin: str = "grype", output_format: str = "json") 
     return [grype_bin, target, "-o", output_format]
 
 
+def match_parts(match: object) -> tuple[dict[str, Any], dict[str, Any]]:
+    """One grype match's artifact and vulnerability; a missing or malformed part reads as empty."""
+    if not isinstance(match, Mapping):
+        return {}, {}
+    artifact, vuln = match.get("artifact"), match.get("vulnerability")
+    return (
+        artifact if isinstance(artifact, dict) else {},
+        vuln if isinstance(vuln, dict) else {},
+    )
+
+
 def parse_matches(doc: dict[str, Any]) -> list[dict[str, Any]]:
     """grype JSON's matches as adapter findings."""
     findings: list[dict[str, Any]] = []
     for match in doc.get("matches", []):
-        vuln = match.get("vulnerability", {})
-        artifact = match.get("artifact", {})
+        artifact, vuln = match_parts(match)
         related = match.get("relatedVulnerabilities", [])
         vuln_id = vuln.get("id", "UNKNOWN")
         description = vuln.get("description", "")

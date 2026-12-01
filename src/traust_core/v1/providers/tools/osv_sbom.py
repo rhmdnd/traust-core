@@ -11,11 +11,21 @@ from pathlib import Path
 from typing import Any
 
 from traust_core.v1.errors import ValidationError
+from traust_core.v1.models.dependencies import (
+    LeadReason,
+    MatchLead,
+    MatchScanner,
+    ScannerMatch,
+    Version,
+)
 from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
-from traust_core.v1.providers.tools.osv import Doc, Key, fixed_version, lookup
+from traust_core.v1.providers.tools.adapter import ScanOutput, advisory_id, listed, text
+from traust_core.v1.providers.tools.grype import match_parts
+from traust_core.v1.providers.tools.osv import ECOSYSTEM_OF, Doc, Key, fixed_version, lookup
 from traust_core.v1.providers.tools.toolchain import freeze_flags
 
 # purl type -> OSV ecosystem
@@ -169,7 +179,7 @@ def mark_grype_duplicates(candidates: list[Doc], grype_doc: Doc) -> dict[str, in
     advisory (id, alias or upstream id); return the counts."""
     seen: dict[Key, set[str]] = {}
     for m in grype_doc.get("matches") or []:
-        art, vuln = m.get("artifact") or {}, m.get("vulnerability") or {}
+        art, vuln = match_parts(m)
         if (key := parse_purl(art.get("purl") or "")) is None:
             continue
         ids = seen.setdefault(key, set())
@@ -221,7 +231,7 @@ def grype_os_installed_matches(grype_doc: Doc, doc: Doc) -> list[Doc]:
     by_id, by_purl = _ownership(doc)
     out = []
     for m in grype_doc.get("matches") or []:
-        art, vuln = m.get("artifact") or {}, m.get("vulnerability") or {}
+        art, vuln = match_parts(m)
         if art.get("type") in OS_PACKAGE_TYPES:
             continue
         paths = [loc.get("path") for loc in art.get("locations") or [] if loc.get("path")]
@@ -328,3 +338,64 @@ def parse_offline(doc: Doc, packages: dict[Key, Doc]) -> list[Doc]:
                     }
                 )
     return sorted(out, key=lambda c: (c["ecosystem"], c["package"], c["osv_id"]))
+
+
+# The OS package purl types grype matches with distro data.
+_OS_ECOSYSTEM = {"rpm": Ecosystem.RPM, "deb": Ecosystem.DEB, "apk": Ecosystem.APK}
+
+
+def grype_scanner_matches(grype_doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """grype's matches as scanner matches, each package read from its artifact's purl as
+    `mark_grype_duplicates` keys it (`parse_purl`), an OS package (rpm, deb, apk) by its distro
+    type. One whose purl, version or advisory id can't be read is a lead, never guessed."""
+    matches: list[ScannerMatch] = []
+    leads: list[MatchLead] = []
+    for match in listed(grype_doc, "matches", "grype"):
+        art, vuln = match_parts(match)
+        raw_id = text(vuln.get("id"))
+        advisory = advisory_id(raw_id)
+        purl = text(art.get("purl"))
+        key = _grype_package(purl) if purl else None
+        if advisory is None or key is None or not key[2]:
+            leads.append(
+                MatchLead(
+                    advisory=raw_id,
+                    ecosystem=key[0] if key else None,
+                    module=key[1] if key else text(art.get("name")) or purl,
+                    declared_version=text(art.get("version")),
+                    version_basis=None,
+                    reason=(
+                        LeadReason.ADVISORY_ID_UNMODELLED
+                        if advisory is None
+                        else LeadReason.PACKAGE_UNIDENTIFIED
+                    ),
+                    scanner=MatchScanner.GRYPE,
+                )
+            )
+            continue
+        eco, name, version = key
+        matches.append(
+            ScannerMatch(
+                advisory=advisory,
+                ecosystem=eco,
+                module=name,
+                installed_version=Version(version),
+                scanner=MatchScanner.GRYPE,
+            )
+        )
+    return matches, leads
+
+
+def _grype_package(purl: str) -> tuple[Ecosystem, str, str] | None:
+    language = parse_purl(purl)
+    if language is not None:
+        osv_eco, name, version = language
+        eco = ECOSYSTEM_OF.get(osv_eco)
+        if eco == Ecosystem.GO and version and version[0].isdigit():
+            # parse_purl strips Go's `v` for OSV queries; the SBOM rows we join keep it
+            version = f"v{version}"
+        return (eco, name, version) if eco is not None else None
+    parsed = Purl.try_parse(purl)
+    if parsed is None or parsed.type not in _OS_ECOSYSTEM:
+        return None
+    return _OS_ECOSYSTEM[parsed.type], parsed.name, parsed.version or ""

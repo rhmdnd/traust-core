@@ -11,6 +11,7 @@ import pytest
 
 from tests.v1.providers.tools.osv_support import CLOCK, FakeLookup, Key
 from traust_core.v1.models.dependencies import AdvisoryHits
+from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.tools import osv_sbom as m
 
@@ -402,3 +403,54 @@ def test_parse_offline_skips_entries_without_an_id_and_maps_go_versions() -> Non
     (c,) = m.parse_offline(scanner, packages)
     assert (c["osv_id"], c["found_version"], c["sources"]) == ("GO-1", "1.21.3", ["/usr/bin/app"])
     assert c["summary"] == "d" and c["max_severity"] is None
+
+
+def test_offline_candidates_feed_the_adjudicators_matches() -> None:
+    from traust_core.v1.providers.tools.osv import candidate_matches
+
+    packages, _ = m.collect_sbom_packages(SYFT)
+    scanner = {
+        "results": [
+            {
+                "packages": [
+                    {
+                        "package": {"name": "requests", "ecosystem": "PyPI", "version": "2.19.0"},
+                        "vulnerabilities": [REQ],
+                    }
+                ]
+            }
+        ]
+    }
+    [match], leads = candidate_matches({"candidates": m.parse_offline(scanner, packages)})
+    assert (match.advisory, match.ecosystem, match.module, match.installed_version) == (
+        "GHSA-x84v",
+        Ecosystem.PYPI,
+        "requests",
+        "2.19.0",
+    )
+    assert leads == []
+
+
+def test_grype_matches_are_keyed_as_the_dedupe_keys_them() -> None:
+    grype = {
+        "matches": [
+            {
+                "artifact": {"purl": "pkg:pypi/requests@2.19.0"},
+                "vulnerability": {"id": "CVE-2018-18074"},
+            },
+            {
+                "artifact": {"purl": "pkg:golang/golang.org/x/net@v0.18.0"},
+                "vulnerability": {"id": "GHSA-4374-p667-p6c8"},
+            },
+        ]
+    }
+    matches, _ = m.grype_scanner_matches(grype)
+    # parse_purl's key, Go's `v` restored for the SBOM rows the adjudicator joins
+    assert [(x.ecosystem, x.module, x.installed_version) for x in matches] == [
+        (Ecosystem.PYPI, "requests", "2.19.0"),
+        (Ecosystem.GO, "golang.org/x/net", "v0.18.0"),
+    ]
+    assert [m.parse_purl(a["artifact"]["purl"])[:2] for a in grype["matches"]] == [
+        ("PyPI", "requests"),
+        ("Go", "golang.org/x/net"),
+    ]

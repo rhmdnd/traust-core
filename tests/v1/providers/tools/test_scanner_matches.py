@@ -1,5 +1,5 @@
-"""The scanners' advisory matches read off their own outputs: copied, never inferred, and a
-candidate with no installed version is a lead (CVSS plan step 3)."""
+"""The scanners' advisory matches, each read by the module that already reads that output:
+copied, never inferred, and a candidate with no installed version is a lead (CVSS plan step 3)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ import pytest
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.dependencies import LeadReason, MatchScanner
 from traust_core.v1.models.vocabulary import Ecosystem
-from traust_core.v1.providers.tools.advisory_matches import (
-    from_govulncheck,
-    from_grype,
-    from_osv,
-    read_matches,
-)
+from traust_core.v1.providers.tools.govulncheck import candidate_matches as from_govulncheck
+from traust_core.v1.providers.tools.osv import candidate_matches as from_osv
+from traust_core.v1.providers.tools.osv_sbom import grype_scanner_matches as from_grype
+from traust_core.v1.services.exposure import ExposureService
+
+read_matches = ExposureService.scanner_matches
 
 
 def test_osv_locked_and_sbom_versions_are_matches_floors_and_resolutions_are_leads() -> None:
