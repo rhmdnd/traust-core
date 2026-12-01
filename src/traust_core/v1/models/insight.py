@@ -206,7 +206,8 @@ class FindingTally(Model):
     hardening: int = 0
     resolved: int = 0
     risk_accepted: int = 0
-    false_positive: int = 0
+    false_positive: int = 0  # the claim was wrong
+    not_affected: int = 0  # a real issue judged inapplicable here (contracts: tally)
     execution_proven: int = 0
     unverified: int = 0
     decided: int = 0  # findings with at least one decision
@@ -215,7 +216,7 @@ class FindingTally(Model):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def tracked(self) -> int:
-        """The findings that aren't false positives."""
+        """The findings that are neither false positives nor not affected."""
         return self.open.total + self.hardening + self.resolved + self.risk_accepted
 
 

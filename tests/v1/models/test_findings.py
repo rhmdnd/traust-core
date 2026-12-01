@@ -166,16 +166,23 @@ def test_reasserting_a_false_positive_after_proof_takes_two_people(
     assert (d.validity, d.fp_reassertion_blocked, d.fp_overridden) == (validity, blocked, False)
 
 
-def test_execution_proof_of_another_answer_decides_without_override() -> None:
+@pytest.mark.parametrize("refutation", [FP, "not_affected"])
+def test_a_machine_refutation_needs_a_person_or_the_auto_accept_tier(refutation: str) -> None:
+    # not_affected takes false_positive's gate (CVSS plan D10): a machine statement of either
+    # refutation, even at execution grade, doesn't stand on its own over a human answer
     h = History()
-    h.by(ALICE, 1, FP, evidence_grade="E1")
-    h.report(2, "not_affected", evidence_grade="E0")
+    h.by(ALICE, 1, CONFIRMED, evidence_grade="E1")
+    h.report(2, refutation, evidence_grade="E0")
+    assert h.fold().validity == CONFIRMED
+
+
+def test_two_later_people_refuting_with_not_affected_keep_that_validity() -> None:
+    h = History()
+    h.report(1, CONFIRMED, evidence_grade="E0")
+    h.by(ALICE, 2, "not_affected", evidence_grade="E0")
+    h.by(BOB, 3, "not_affected", evidence_grade="E0")
     d = h.fold()
-    assert (d.validity, d.fp_overridden, d.fp_reassertion_blocked) == (
-        "not_affected",
-        False,
-        False,
-    )
+    assert (d.validity, d.fp_overridden) == ("not_affected", False)
 
 
 def test_an_execution_false_positive_is_not_decisive() -> None:

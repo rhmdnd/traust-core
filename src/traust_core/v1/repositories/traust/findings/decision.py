@@ -281,7 +281,9 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
         stmt = (
             sa.select(c.finding_id)
             .where(
-                c.validity == str(Validity.FALSE_POSITIVE),
+                # either refutation: a machine not_affected never auto-accepts, so a person
+                # always reviews it
+                c.validity.in_((str(Validity.FALSE_POSITIVE), str(Validity.NOT_AFFECTED))),
                 sa.or_(machine, c.finding_id.in_(confirmed)),
             )
             .distinct()

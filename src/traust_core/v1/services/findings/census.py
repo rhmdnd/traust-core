@@ -32,7 +32,7 @@ from traust_core.v1.models.findings import (
     newest_first_key,
     normalize_classifiers,
 )
-from traust_core.v1.models.vocabulary import DispositionAssurance, Severity
+from traust_core.v1.models.vocabulary import DispositionAssurance, Severity, Validity
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
@@ -73,6 +73,8 @@ class FindingCensusRow:
     cvss_score: Decimal | None
     sla_due: datetime | None
     cvss_source: CvssSource | None = None
+    # closed as false_positive state, judged not_affected: the rollup counts it apart
+    not_affected: bool = False
 
 
 class CensusOccurrence(NamedTuple):
@@ -317,6 +319,7 @@ class FindingCensus:
             proven=disposition is not None
             and disposition.assurance == DispositionAssurance.EXECUTION_PROVEN,
             unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
+            not_affected=disposition is not None and disposition.validity == Validity.NOT_AFFECTED,
             title=folded.title if folded is not None else title,
             cvss_score=score,
             sla_due=due,

@@ -1306,7 +1306,8 @@ class FindingsRollupView:
         summary = (
             f"{t.open.total} open: {_severities(t.open)}. "
             f"{t.execution_proven} execution-proven, {t.unverified} unverified (no verdict yet). "
-            f"Not counted as open: {t.false_positive} false positives, {t.resolved} resolved, "
+            f"Not counted as open: {t.false_positive} false positives, "
+            f"{t.not_affected} not affected, {t.resolved} resolved, "
             f"{t.risk_accepted} risk accepted, {t.hardening} hardening."
         )
         if model.as_of is not None:
@@ -1620,11 +1621,14 @@ class _Counting:
     proven: int = 0
     unverified: int = 0
     decided: int = 0
+    not_affected: int = 0  # of the false_positive state: real issues judged inapplicable
 
     def add(self, row: FindingCensusRow) -> None:
         bucket = row.state
         self.states[bucket] += 1
         self.decided += row.decided
+        if bucket == FindingState.FALSE_POSITIVE and row.not_affected:
+            self.not_affected += 1
         if bucket == FindingState.RESOLVED:
             # the open branch guards a missing severity; the resolved branch must too —
             # an unrated finding resolved without a severity statement is the common
@@ -1649,7 +1653,8 @@ class _Counting:
             hardening=self.states[_HARDENING],
             resolved=self.states[FindingState.RESOLVED],
             risk_accepted=self.states[FindingState.ACCEPTED],
-            false_positive=self.states[FindingState.FALSE_POSITIVE],
+            false_positive=self.states[FindingState.FALSE_POSITIVE] - self.not_affected,
+            not_affected=self.not_affected,
             execution_proven=self.proven,
             unverified=self.unverified,
             decided=self.decided,
@@ -1897,6 +1902,8 @@ def _census_row(view: FindingView) -> FindingCensusRow:
         proven=_proven(view),
         unverified=view.disposition is None
         or view.disposition.assurance == DispositionAssurance.CLAIMED,
+        not_affected=view.disposition is not None
+        and view.disposition.validity == Validity.NOT_AFFECTED,
         title=view.finding.title,
         cvss_score=view.cvss_score,
         sla_due=view.sla_due,
@@ -4617,7 +4624,8 @@ class ExecutiveSummaryView:
             f"{len(rollup.repositories)} repositories: {t.open.total} open findings "
             f"({_severities(t.open)}); {with_critical} repositories with at least one critical. "
             f"{len(model.credential_leaks)} open credential or secret leaks. "
-            f"Not counted as open: {t.false_positive} false positives, {t.resolved} resolved, "
+            f"Not counted as open: {t.false_positive} false positives, "
+            f"{t.not_affected} not affected, {t.resolved} resolved, "
             f"{t.risk_accepted} risk accepted, {t.hardening} hardening."
         )
         if rollup.as_of is not None:
@@ -4899,7 +4907,7 @@ _THEMES = {
 
 
 def _reported(tally: FindingTally) -> bool:
-    return bool(tally.tracked or tally.false_positive)
+    return bool(tally.tracked or tally.false_positive or tally.not_affected)
 
 
 def _credential(view: FindingView) -> bool:
