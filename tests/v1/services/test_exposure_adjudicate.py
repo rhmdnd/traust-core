@@ -5,8 +5,10 @@ eliminates the match; never dropped, never re-rated (D5, D7, D8, D8a)."""
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
+import pytest
 from sqlalchemy.engine import Engine
 
 from tests.v1.repositories.tables.conftest import Seed
@@ -30,6 +32,7 @@ from traust_core.v1.models.dependencies import (
     AffectedSpan,
     DependencyEvidenceLevel,
     ImpactEvidence,
+    ImpactFilter,
     ImpactState,
     MatchOutcome,
     MatchScanner,
@@ -268,3 +271,65 @@ def test_one_pins_undecided_verdict_never_spreads_to_another_pin(
     assert undecided.dependency.classification is ImpactClassification.INCONCLUSIVE
     # the document states its level as text; the block carries the enum, so it serializes clean
     assert undecided.dependency.evidence_level is DependencyEvidenceLevel.NONE
+
+
+MIXED = AdvisoryRecord(
+    identifier=CVE,
+    source="osv",
+    affected=(
+        LODASH.affected[0],
+        AffectedPackage(
+            ecosystem=Ecosystem.GO,
+            name="google.golang.org/grpc",
+            spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.58.3")),),
+        ),
+    ),
+)
+
+
+def test_an_uncovered_other_ecosystem_keeps_an_out_of_range_pin_a_finding(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # npm-and-Go advisory, Go without a coverage rule: the fixed npm pin can't eliminate
+    service, head = scanned(engine, tmp_path, FIXED, MIXED)
+    known = service.find_advisory(CVE)
+    assert known is not None and known.advisory_id is not None
+    for item in service.prepare(known.advisory_id, head):
+        service.record(head, item.document("1.0.0"), provenance())
+    [result] = service.adjudicate(head, [match("4.17.21")]).results
+    assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
+    assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
+    assert "go" in result.rationale
+
+
+def test_releases_of_one_version_never_correlate(engine: Engine, tmp_path: Path) -> None:
+    # an OS package's release suffix names a different build
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    rpm = [
+        ScannerMatch(
+            advisory=AdvisoryIdentifier("CVE-2026-9998"),
+            ecosystem=Ecosystem.RPM,
+            module="openssl",
+            installed_version=Version(release),
+            scanner=MatchScanner.GRYPE,
+        )
+        for release in ("3.0.7-1.el9", "3.0.7-2.el9")
+    ]
+    results = service.adjudicate(head, rpm).results
+    assert [r.dependency.installed_version for r in results] == ["3.0.7-1.el9", "3.0.7-2.el9"]
+
+
+def test_one_commits_adjudication_reads_only_that_commits_analyses(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    asked: list[UUID | None] = []
+    recorded = ExposureService._recorded
+
+    def spy(self: ExposureService, filter: ImpactFilter) -> Any:
+        asked.append(filter.repository_ref_id)
+        return recorded(self, filter)
+
+    monkeypatch.setattr(ExposureService, "_recorded", spy)
+    service.adjudicate(head, [match()])
+    assert asked == [head]

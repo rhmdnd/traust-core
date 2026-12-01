@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from traust_core.v1.errors import ValidationError
-from traust_core.v1.models.dependencies import MatchScanner
+from traust_core.v1.models.dependencies import LeadReason, MatchScanner
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.tools.advisory_matches import (
     from_govulncheck,
@@ -63,12 +63,13 @@ def test_osv_locked_and_sbom_versions_are_matches_floors_and_resolutions_are_lea
         ("GO-2023-1", Ecosystem.GO, "golang.org/x/net", "v0.17.0"),
     ]
     assert {m.scanner for m in matches} == {MatchScanner.OSV}
-    # a missing basis is not an installed version: a lead, never a guess
-    assert [(lead.advisory, lead.version_basis) for lead in leads] == [
-        ("PYSEC-1", "manifest-floor"),
-        ("GHSA-b", "resolved"),
-        ("GHSA-c", "unknown"),
-        ("RHSA-2026:0001", "advisory-id-unmodelled"),
+    # a missing basis is not an installed version: a lead, never a guess; the tool's own
+    # basis is kept as stated (None when it gave none)
+    assert [(lead.advisory, lead.version_basis, lead.reason) for lead in leads] == [
+        ("PYSEC-1", "manifest-floor", LeadReason.NO_INSTALLED_VERSION),
+        ("GHSA-b", "resolved", LeadReason.NO_INSTALLED_VERSION),
+        ("GHSA-c", None, LeadReason.NO_INSTALLED_VERSION),
+        ("RHSA-2026:0001", "locked", LeadReason.ADVISORY_ID_UNMODELLED),
     ]
 
 
@@ -102,9 +103,9 @@ def test_grype_matches_take_the_package_from_the_purl() -> None:
     ]
     assert {m.scanner for m in matches} == {MatchScanner.GRYPE}
     # an unreadable package is recorded as a lead, never dropped or guessed (D7)
-    assert [(lead.advisory, lead.version_basis) for lead in leads] == [
-        ("CVE-2026-1", "package-unidentified"),
-        ("CVE-2026-2", "package-unidentified"),
+    assert [(lead.advisory, lead.reason) for lead in leads] == [
+        ("CVE-2026-1", LeadReason.PACKAGE_UNIDENTIFIED),
+        ("CVE-2026-2", LeadReason.PACKAGE_UNIDENTIFIED),
     ]
 
 
@@ -121,12 +122,15 @@ def test_govulncheck_candidates_name_the_vulnerable_module() -> None:
             {"osv_id": "GO-2024-3", "module": "", "found_version": "v1"},
         ]
     }
-    matches = from_govulncheck(doc)
+    matches, leads = from_govulncheck(doc)
     assert [(m.advisory, m.module, m.installed_version) for m in matches] == [
         ("GO-2024-1", "golang.org/x/net", "v0.17.0"),
         ("GO-2024-2", "stdlib", "v1.21.0"),
     ]
     assert {m.ecosystem for m in matches} == {Ecosystem.GO}
+    # a frame missing its module never disappears: it is a lead
+    [lead] = leads
+    assert (lead.advisory, lead.reason) == ("GO-2024-3", LeadReason.PACKAGE_UNIDENTIFIED)
 
 
 def test_read_matches_joins_every_given_output_and_refuses_a_malformed_one() -> None:
@@ -151,3 +155,14 @@ def test_read_matches_joins_every_given_output_and_refuses_a_malformed_one() -> 
     assert leads == []
     with pytest.raises(ValidationError, match="not a list"):
         read_matches(grype={"matches": {"oops": 1}})
+
+
+def test_a_malformed_nested_field_is_a_lead_and_a_non_object_entry_is_refused() -> None:
+    matches, leads = from_grype(
+        {"matches": [{"vulnerability": ["CVE-2026-3"], "artifact": "pkg:npm/x@1"}]}
+    )
+    assert matches == []
+    [lead] = leads
+    assert lead.reason is LeadReason.ADVISORY_ID_UNMODELLED
+    with pytest.raises(ValidationError, match="JSON object"):
+        read_matches(osv={"candidates": ["GHSA-a"]})

@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter, computed_field
@@ -1893,9 +1893,9 @@ class ExposureService:
 
     @staticmethod
     def scanner_matches(
-        osv: Mapping[str, Any] | None = None,
-        grype: Mapping[str, Any] | None = None,
-        govulncheck: Mapping[str, Any] | None = None,
+        osv: advisory_matches.ScanOutput | None = None,
+        grype: advisory_matches.ScanOutput | None = None,
+        govulncheck: advisory_matches.ScanOutput | None = None,
     ) -> tuple[list[ScannerMatch], list[MatchLead]]:
         """The scanners' advisory matches, read off their own outputs (the OSV pre-scan's
         candidates, grype's JSON, govulncheck's candidates), and the leads that aren't matches
@@ -1921,26 +1921,25 @@ class ExposureService:
         ref = self._inventory.get_ref(repository_ref_id)
         records: dict[str, AdvisoryRecord | None] = {}
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
+        # one bucket per package pin; within it, a match joins the group sharing an advisory name
+        buckets: dict[tuple[Ecosystem, str, str], list[tuple[set[str], int]]] = {}
         for match in matches:
             if match.advisory not in records:
                 records[match.advisory] = self.find_advisory(match.advisory)
             record = records[match.advisory]
             names = _names(record, match.advisory)
-            for grouped, members in groups:
-                first = members[0]
-                if (
-                    _names(grouped, first.advisory) & names
-                    and first.ecosystem == match.ecosystem
-                    and package_name(first.ecosystem, first.module)
-                    == package_name(match.ecosystem, match.module)
-                    and _same_version(
-                        first.installed_version, match.installed_version, match.ecosystem
-                    )
-                ):
-                    members.append(match)
-                    break
-            else:
+            key = (
+                match.ecosystem,
+                package_name(match.ecosystem, match.module),
+                _version_token(match.installed_version, match.ecosystem),
+            )
+            bucket = buckets.setdefault(key, [])
+            joined = next((index for seen, index in bucket if seen & names), None)
+            if joined is None:
+                bucket.append((names, len(groups)))
                 groups.append((record, [match]))
+            else:
+                groups[joined][1].append(match)
         answered: dict[str, tuple[_Answer, dict[_Member, _Recorded]]] = {}
         results = []
         for record, members in groups:
@@ -2065,6 +2064,12 @@ class ExposureService:
                 found=found,
             )
         pin = next((h for h in held if _same_version(h.version, version, eco)), None)
+        # Another of the advisory's ecosystems without a coverage rule, and not held here: its
+        # absence is unproven, so the commit's answer isn't safe and nothing here eliminates.
+        held_ecosystems = {h.ecosystem for h in (answer.row.held if answer.row else ())}
+        unproven = sorted(
+            str(e) for e in set(ecosystems) - PROTECTED_ECOSYSTEMS - held_ecosystems - {eco}
+        )
         if pin is None:
             if held:
                 versions = ", ".join(sorted(str(h.version) for h in held))
@@ -2118,6 +2123,16 @@ class ExposureService:
                     found=found,
                     classification=found.analysis.classification if found else None,
                     evidence=DependencyEvidenceLevel.MANIFEST if found else None,
+                )
+            if unproven:
+                return finding(
+                    f"{version} is outside the stated range, but the advisory's other "
+                    f"ecosystems ({', '.join(unproven)}) have no coverage rule: absence unproven, "
+                    "so nothing is eliminated",
+                    gap=ImpactState.UNDETERMINED,
+                    found=found,
+                    classification=ImpactClassification.VERSION_NOT_IN_RANGE,
+                    evidence=DependencyEvidenceLevel.MANIFEST,
                 )
             if conflict:
                 return finding(
@@ -2286,8 +2301,13 @@ class ExposureService:
         # keyed so, it is applied only to that held pin (never to another package's, nor to a
         # version a rescan has since replaced).
         recorded: defaultdict[UUID, dict[_Member, _Recorded]] = defaultdict(dict)
+        # one commit's answer reads only that commit's recorded analyses, not the fleet's
+        only = refs[0].id if len(refs) == 1 else None
         for row in _latest(
-            _scoped(self._recorded(ImpactFilter(advisory_id=record.advisory_id))), None
+            _scoped(
+                self._recorded(ImpactFilter(advisory_id=record.advisory_id, repository_ref_id=only))
+            ),
+            None,
         ):
             by_member = recorded[row.analysis.repository_ref_id]
             member = _verdict_member(row)
@@ -3399,13 +3419,16 @@ def _names(record: AdvisoryRecord | None, advisory: AdvisoryIdentifier) -> set[s
     return {advisory, record.identifier, *record.aliases}
 
 
+def _version_token(version: str, ecosystem: Ecosystem) -> str:
+    """An installed version as one release: its exact text, but for Go's optional `v` (the
+    SBOM keeps it, OSV drops it). Never an ordering key: that drops an OS package's release
+    suffix, which names a different build."""
+    return version.removeprefix("v") if ecosystem == Ecosystem.GO else version
+
+
 def _same_version(a: Version, b: Version, ecosystem: Ecosystem) -> bool:
-    """The same installed version, spelled either way (Go's `v`, say): by the ecosystem's
-    ordering when both order, else by their text without a leading `v`."""
-    ka, kb = version_key(a, ecosystem), version_key(b, ecosystem)
-    if ka is not None and kb is not None:
-        return ka == kb
-    return a.removeprefix("v") == b.removeprefix("v")
+    """The same installed release (Go's `v` either way)."""
+    return _version_token(a, ecosystem) == _version_token(b, ecosystem)
 
 
 def _statement(record: AdvisoryRecord, ecosystem: Ecosystem, name: str) -> AffectedPackage | None:

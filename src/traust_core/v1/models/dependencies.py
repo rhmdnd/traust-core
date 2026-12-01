@@ -1091,16 +1091,27 @@ class ScannerMatch(Model):
     scanner: MatchScanner
 
 
-class MatchLead(Model):
-    """A candidate with no installed version (a declared range or a deps.dev resolution): a
-    `dependency_audit` lead with a coverage gap, never a match until a lockfile, SBOM or build
-    establishes the version (plan step 3)."""
+class LeadReason(StrEnum):
+    """Why a scanner's candidate is a `dependency_audit` lead rather than a match."""
 
-    advisory: AdvisoryIdentifier
+    NO_INSTALLED_VERSION = "no_installed_version"  # a declared range, a deps.dev resolution
+    ADVISORY_ID_UNMODELLED = "advisory_id_unmodelled"  # missing, or a form Core doesn't model
+    ECOSYSTEM_UNMODELLED = "ecosystem_unmodelled"
+    PACKAGE_UNIDENTIFIED = "package_unidentified"  # no readable name, purl or version
+
+
+class MatchLead(Model):
+    """A scanner's candidate that isn't a match yet: a `dependency_audit` lead with a coverage
+    gap, never dropped (D7) and never a match until a lockfile, SBOM or build establishes the
+    installed version and the advisory and package are readable (plan step 3). `advisory`,
+    `module` and `version_basis` are the tool's own text, None when it gave none."""
+
+    advisory: str | None
     ecosystem: Ecosystem | None
-    module: str
+    module: str | None
     declared_version: str | None
-    version_basis: str
+    version_basis: str | None
+    reason: LeadReason
     scanner: MatchScanner
 
 
