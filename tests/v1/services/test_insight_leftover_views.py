@@ -1056,6 +1056,25 @@ def test_a_machine_only_conflict_card_keeps_the_machine_refutation() -> None:
     assert "> Last false_positive rationale: input is an enum" in md(view_)
 
 
+def test_a_conflict_card_shows_the_refutation_the_fold_weighs() -> None:
+    # evidence grade outranks recency: a person's E1 refutation beats a later auto-accepted
+    # machine E3 one, as in the fold
+    finding = view(repository_id=A)
+    human_na = person(decision(finding, "not_affected", "vendor statement covers it", 0))
+    history = [
+        human_na.model_copy(update={"evidence_grade": "E1"}),
+        decision(finding, "confirmed", "reached in staging", 1),
+        decision(finding, "false_positive", "pattern match only", 2).model_copy(
+            update={"evidence_grade": "E3", "auto_accept_tier": True}
+        ),
+    ]
+    view_ = cards(
+        [case(ReviewCaseKind.CONFLICT, finding)], [finding], {finding.finding.id: history}
+    )
+    assert view_.build(ViewFilter()).cards[0].refutation == history[0]
+    assert "> Last not_affected rationale: vendor statement covers it" in md(view_)
+
+
 def test_a_not_affected_card_names_and_offers_that_refutation() -> None:
     finding = view(repository_id=A, title="Advisory in a bundled parser")
     history = [

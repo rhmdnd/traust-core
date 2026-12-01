@@ -1183,6 +1183,16 @@ def _strongest(statements: Sequence[_Statement], field: str) -> _Statement | Non
     return next(s for s in reversed(candidates) if s.strength == strength)
 
 
+def weighed_refutation(decisions: Sequence[Any]) -> Any | None:
+    """The refutation `Disposition.fold` weighs: among the ones it accepts (a person's, or an
+    auto-accepted machine one) the strongest evidence grade, latest within it; with none
+    accepted, the strongest of all refutations, so a machine-only refutation still has one."""
+    refutations = [s for s in _statements(decisions) if s.decision.validity in REFUTED_VALIDITY]
+    accepted = [s for s in refutations if s.human or s.decision.auto_accept_tier]
+    chosen = _strongest(accepted or refutations, "validity")
+    return chosen.decision if chosen else None
+
+
 def _on_line(said: Sequence[_Statement], lines: Mapping[UUID | None, bool]) -> list[_Statement]:
     resolving = [s for s in said if s.decision.resolution in _JUDGEMENTS["resolution"]]
     default = [s for s in resolving if lines.get(s.decision.id)]
