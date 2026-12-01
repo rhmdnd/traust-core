@@ -306,6 +306,15 @@ _ROW_RANK = {
     ImpactState.LIKELY_AFFECTED: 3,
     ImpactState.AFFECTED: 4,
 }
+# The commit-level gaps about coverage, not one pin's verdict: they speak for every match.
+_COVERAGE_GAPS = frozenset(
+    {
+        ImpactState.NO_SBOM,
+        ImpactState.STALE,
+        ImpactState.COVERAGE_UNKNOWN,
+        ImpactState.UNRESOLVED_MANIFEST,
+    }
+)
 _UNCHECKED = "coverage unknown: the manifest scan predates a rule for this ecosystem"
 _TICK = timedelta(microseconds=1)
 # The evidence ladder's order: symbol > symbol-usage > binary > manifest > none.
@@ -2036,7 +2045,14 @@ class ExposureService:
             ),
             None,
         )
-        if answer.state not in _JUDGED:
+        held = [
+            h
+            for h in (answer.row.held if answer.row is not None else ())
+            if (h.ecosystem, h.name) == (eco, name)
+        ]
+        # The commit's answer is its worst pin (the fleet read's rule). A coverage gap speaks
+        # for every match; a pin's own undecided verdict speaks only for that pin, judged below.
+        if answer.state in _COVERAGE_GAPS or (answer.state not in _JUDGED and not held):
             reason = answer.row.reason if answer.row is not None else None
             return finding(
                 f"the commit's impact answer is {answer.state.value}"
@@ -2045,11 +2061,6 @@ class ExposureService:
                 gap=answer.state,
                 found=found,
             )
-        held = [
-            h
-            for h in (answer.row.held if answer.row is not None else ())
-            if (h.ecosystem, h.name) == (eco, name)
-        ]
         pin = next((h for h in held if _same_version(h.version, version, eco)), None)
         if pin is None:
             if held:
@@ -2140,6 +2151,13 @@ class ExposureService:
                 classification=classification,
                 evidence=_recorded_evidence(found, ImpactState.AFFECTED),
                 unverified=False,
+            )
+        if classification == ImpactClassification.INCONCLUSIVE:
+            return finding(
+                "the recorded impact analysis is inconclusive",
+                found=found,
+                classification=classification,
+                evidence=_recorded_evidence(found, ImpactState.LIKELY_AFFECTED),
             )
         if state is None or state in _SAFE - {ImpactState.NOT_OBSERVED}:
             return finding(

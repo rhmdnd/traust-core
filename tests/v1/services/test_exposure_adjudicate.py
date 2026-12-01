@@ -29,6 +29,7 @@ from traust_core.v1.models.dependencies import (
     AffectedPackage,
     AffectedSpan,
     DependencyEvidenceLevel,
+    ImpactEvidence,
     ImpactState,
     MatchOutcome,
     MatchScanner,
@@ -217,3 +218,47 @@ def test_an_advisory_its_source_does_not_know_is_a_finding(engine: Engine, tmp_p
     [result] = service.adjudicate(head, [match(advisory=unknown)]).results
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
     assert result.dependency.advisory == unknown
+
+
+TWO = AdvisoryRecord(
+    identifier=CVE,
+    source="osv",
+    affected=(
+        *LODASH.affected,
+        AffectedPackage(
+            ecosystem=Ecosystem.NPM,
+            name="left-pad",
+            spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.3.0")),),
+        ),
+    ),
+)
+BOTH = (
+    b'{"bomFormat": "CycloneDX", "components": ['
+    b'{"purl": "pkg:npm/lodash@4.17.20"}, {"purl": "pkg:npm/left-pad@1.3.0"}]}'
+)
+
+
+def test_one_pins_undecided_verdict_never_spreads_to_another_pin(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # the commit's row is its worst pin; each match is judged on its own pin
+    service, head = scanned(engine, tmp_path, BOTH, TWO)
+    known = service.find_advisory(CVE)
+    assert known is not None and known.advisory_id is not None
+    artifacts = {}
+    for item in service.prepare(known.advisory_id, head):
+        # no tier observed anything: the rubric's inconclusive
+        evidence = ImpactEvidence() if item.package.name == "lodash" else item.evidence
+        doc = item.model_copy(update={"evidence": evidence}).document("1.0.0")
+        artifacts[item.package.name] = service.record(head, doc, provenance())
+    assert artifacts["lodash"].classification is ImpactClassification.INCONCLUSIVE
+    left_pad = match("1.3.0").model_copy(update={"module": "left-pad"})
+    eliminated, undecided = service.adjudicate(head, [left_pad, match()]).results
+    assert eliminated.outcome is MatchOutcome.NOT_AFFECTED
+    assert eliminated.dependency.impact_artifact == str(artifacts["left-pad"].artifact_id)
+    assert (undecided.outcome, undecided.unverified, undecided.gap) == (
+        MatchOutcome.FINDING,
+        True,
+        None,
+    )
+    assert undecided.dependency.classification is ImpactClassification.INCONCLUSIVE
