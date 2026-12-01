@@ -1022,6 +1022,26 @@ def test_hostile_text_can_neither_forge_a_marker_nor_a_decision(where: str) -> N
     assert "[x] false_positive" not in text and "<\\!-- countersign finding=x --\\>" in text
 
 
+def person(d: Decision) -> Decision:
+    return d.model_copy(update={"actor": "human:reviewer"})
+
+
+@pytest.mark.parametrize("kind", [ReviewCaseKind.FP_REASSERTION_BLOCKED, ReviewCaseKind.CONFLICT])
+def test_an_attention_card_shows_the_refutation_its_case_is_about(kind: ReviewCaseKind) -> None:
+    # a later machine not_affected (no auto-accept) is not the prior person's position, and
+    # the fold doesn't accept it, so the card keeps the human false positive
+    finding = view(repository_id=A)
+    human_fp = person(decision(finding, "false_positive", "input is an enum", 0))
+    history = [
+        human_fp,
+        decision(finding, "confirmed", "reached in staging", 1),
+        decision(finding, "not_affected", "machine call", 2),
+    ]
+    view_ = cards([case(kind, finding)], [finding], {finding.finding.id: history})
+    assert view_.build(ViewFilter()).cards[0].refutation == human_fp
+    assert "[ ] false_positive" in md(view_)
+
+
 def test_a_not_affected_card_names_and_offers_that_refutation() -> None:
     finding = view(repository_id=A, title="Advisory in a bundled parser")
     history = [
@@ -1038,8 +1058,10 @@ def test_a_not_affected_card_names_and_offers_that_refutation() -> None:
 
 def test_a_restated_refutation_is_not_the_cards_refutation() -> None:
     finding = view(repository_id=A)
-    earlier = decision(finding, "false_positive", "input is an enum", 0)
-    replaced = decision(finding, "not_affected", "wrong call", 1).model_copy(update={"id": uuid4()})
+    earlier = person(decision(finding, "false_positive", "input is an enum", 0))
+    replaced = person(decision(finding, "not_affected", "wrong call", 1)).model_copy(
+        update={"id": uuid4()}
+    )
     correction = Decision(
         finding_id=finding.finding.id,
         statement_key=uuid4().hex,
@@ -1058,7 +1080,7 @@ def test_a_restated_refutation_is_not_the_cards_refutation() -> None:
 
 def test_attention_cards_name_the_refutation_they_offer() -> None:
     finding = view(repository_id=A)
-    history = [decision(finding, "not_affected", "vendor statement", 0)]
+    history = [person(decision(finding, "not_affected", "vendor statement", 0))]
     text = md(cards([case(ReviewCaseKind.FP_REASSERTION_BLOCKED, finding)], [finding],
                     {finding.finding.id: history}))  # fmt: skip
     assert "mark not_affected below" in text and "[ ] not_affected" in text

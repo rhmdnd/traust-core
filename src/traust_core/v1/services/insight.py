@@ -64,6 +64,7 @@ from traust_core.v1.models.detection_quality import (
 )
 from traust_core.v1.models.findings import (
     REFUTED_VALIDITY,
+    Decision,
     FindingClock,
     FindingDimension,
     FindingFilter,
@@ -199,6 +200,7 @@ from traust_core.v1.models.pqc import (
 from traust_core.v1.models.remediation import WorkItem
 from traust_core.v1.models.validation import ValidationDimension, ValidationFilter
 from traust_core.v1.models.vocabulary import (
+    ActorKind,
     DispositionAssurance,
     DispositionResolution,
     Ecosystem,
@@ -5587,17 +5589,7 @@ class ReviewCardView:
                     finding=views[c.finding_id],
                     refutation=None
                     if c.kind == ReviewCaseKind.NEEDS_REVIEW
-                    else next(
-                        (
-                            d
-                            # restated (superseded) decisions don't count, as in the fold
-                            for d in reversed(
-                                effective_decisions(self._findings.history(c.finding_id))
-                            )
-                            if d.validity in REFUTED_VALIDITY
-                        ),
-                        None,
-                    ),
+                    else _card_refutation(c.kind, self._findings.history(c.finding_id)),
                 )
                 for c in cases
             )
@@ -5634,6 +5626,22 @@ class ReviewCardView:
         return Report(
             title="Countersign queue", generated_at=generated_at, sections=tuple(sections)
         )
+
+
+def _card_refutation(kind: ReviewCaseKind, history: Sequence[Decision]) -> Decision | None:
+    """The refutation a card puts in front of a reviewer, read like the fold reads it
+    (restated decisions excluded): a sign-off card shows the machine refutation awaiting a
+    person; a second-signer or override card the latest human refutation; a conflict card the
+    latest one the fold accepts (a person's, or an auto-accepted machine one)."""
+    refutations = [d for d in effective_decisions(history) if d.validity in REFUTED_VALIDITY]
+    human = [d for d in refutations if (d.actor or "").startswith(f"{ActorKind.HUMAN}:")]
+    if kind in (ReviewCaseKind.FP_REASSERTION_BLOCKED, ReviewCaseKind.FP_OVERRIDDEN):
+        chosen = human
+    elif kind == ReviewCaseKind.CONFLICT:
+        chosen = [d for d in refutations if d in human or d.auto_accept_tier]
+    else:
+        chosen = refutations
+    return chosen[-1] if chosen else None
 
 
 _CARD_GROUPS = {
