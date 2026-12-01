@@ -248,7 +248,11 @@ def test_one_pins_undecided_verdict_never_spreads_to_another_pin(
     artifacts = {}
     for item in service.prepare(known.advisory_id, head):
         # no tier observed anything: the rubric's inconclusive
-        evidence = ImpactEvidence() if item.package.name == "lodash" else item.evidence
+        evidence = (
+            ImpactEvidence(evidence_level=DependencyEvidenceLevel.NONE)
+            if item.package.name == "lodash"
+            else item.evidence
+        )
         doc = item.model_copy(update={"evidence": evidence}).document("1.0.0")
         artifacts[item.package.name] = service.record(head, doc, provenance())
     assert artifacts["lodash"].classification is ImpactClassification.INCONCLUSIVE
@@ -262,3 +266,5 @@ def test_one_pins_undecided_verdict_never_spreads_to_another_pin(
         None,
     )
     assert undecided.dependency.classification is ImpactClassification.INCONCLUSIVE
+    # the document states its level as text; the block carries the enum, so it serializes clean
+    assert undecided.dependency.evidence_level is DependencyEvidenceLevel.NONE
