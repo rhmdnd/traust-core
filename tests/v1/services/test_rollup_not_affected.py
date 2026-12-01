@@ -65,3 +65,14 @@ def test_a_countersign_card_names_and_signs_the_refutation_it_shows() -> None:
     assert "[ ] not_affected" in _decision_form("not_affected")
     assert "false_positive" not in _decision_form("not_affected")
     assert "validity → not_affected" in _if_you_sign("not_affected")
+
+
+def test_the_worklist_files_not_affected_with_the_refutations_as_sci_does() -> None:
+    from traust_core.v1.models.findings import Disposition, FindingView
+
+    view = FindingView.model_construct(
+        finding=None,
+        disposition=Disposition.model_construct(validity="not_affected", resolution=None),
+    )
+    assert view.exposure() == "false_positive"
+    assert view.is_not_affected()

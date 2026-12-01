@@ -286,8 +286,8 @@ class FindingSetFilter(Model):
 
     The keep rule mirrors the classification SCI's worklist derived per row before the
     push-down (its coreExposureClass, the same policy the SDK's current_finding_detail
-    view states): false_positive and hardening are validity states, closed is an
-    affirmative resolution or a not_affected judgement, everything else is open. A
+    view states): false_positive (either refutation) and hardening are validity states,
+    closed is an affirmative resolution, everything else is open. A
     severity set matches the view's effective severity — a finding without one matches no
     severity cut, exactly as a consumer mapping the view onto a row with no effective
     severity kept it out."""
@@ -310,9 +310,10 @@ class FindingSetFilter(Model):
 class FindingExposure(StrEnum):
     """The census classification a cross-repository worklist cuts by (see
     `FindingSetFilter`): the worklist's exposure vocabulary, which is narrower than
-    `FindingState` — the worklist's "closed" merges resolved, risk_accepted and
-    `not_affected` (a real issue that does not apply: nothing to work), and its "open"
-    keeps everything not closed by a judgement."""
+    `FindingState` — the worklist's "closed" merges resolved and risk_accepted, its
+    "false_positive" holds both refutations (false_positive and not_affected, whose
+    validities stay distinct), and its "open" keeps everything not closed by a
+    judgement."""
 
     OPEN = "open"
     HARDENING = "hardening"
@@ -1438,19 +1439,19 @@ class FindingView(Model):
 
     def exposure(self) -> str:
         """The census classification a cross-repository worklist cuts by: false_positive
-        and hardening are validity states, closed is an affirmative resolution
-        (resolved or risk accepted) or a finding judged not_affected (a real issue that does
-        not apply: nothing to work, yet not a false claim), everything else is open —
-        including a finding no decision has touched. This is the worklist's own
+        (with not_affected, the other refutation, in the same refuted bucket) and hardening
+        are validity states, closed is an affirmative resolution (resolved or risk accepted),
+        everything else is open — including a finding no decision has touched. This is the
+        worklist's own
         vocabulary (narrower than `state`, which separates accepted from resolved and
         folds weaknesses into hardening); `FindingSetFilter.keeps` narrows by it."""
         if self.disposition is not None:
-            if self.disposition.validity == Validity.FALSE_POSITIVE:
+            if self.disposition.validity in REFUTED_VALIDITY:
+                # the worklist's refuted bucket, as SCI's coreExposureClass and the state
+                # fold group them; the validity itself stays distinct
                 return "false_positive"
             if self.disposition.validity == Validity.HARDENING:
                 return "hardening"
-            if self.disposition.validity == Validity.NOT_AFFECTED:
-                return "closed"
             if self.disposition.resolution in (
                 DispositionResolution.RESOLVED,
                 DispositionResolution.RISK_ACCEPTED,
