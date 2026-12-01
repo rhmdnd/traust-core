@@ -136,3 +136,38 @@ def test_a_fix_listed_as_grype_prints_it_still_fails_as_in_the_engine() -> None:
     raw = {"matches": [{"vulnerability": {"id": "X", "fix": {"versions": ["1.1"]}}}]}
     with pytest.raises(AttributeError):
         grype.parse_matches(raw)
+
+
+def test_the_dedupes_grype_input_feeds_the_adjudicators_matches() -> None:
+    from traust_core.v1.models.vocabulary import Ecosystem
+    from traust_core.v1.providers.tools import osv_sbom
+
+    doc = {
+        "matches": [
+            {
+                "artifact": {"purl": "pkg:pypi/requests@2.19.0"},
+                "vulnerability": {"id": "CVE-2018-18074"},
+            },
+            {
+                "artifact": {"purl": "pkg:golang/golang.org/x/net@v0.18.0"},
+                "vulnerability": {"id": "GHSA-4374-p667-p6c8"},
+            },
+            {
+                "artifact": {"purl": "pkg:rpm/redhat/openssl@3.0.7-1.el9?arch=x86_64"},
+                "vulnerability": {"id": "CVE-2026-9998"},
+            },
+        ]
+    }
+    matches, leads = grype.scanner_matches(doc)
+    # Purl's identity, the version as the SBOM rows the adjudicator joins state it
+    assert [(m.ecosystem, m.module, m.installed_version) for m in matches] == [
+        (Ecosystem.PYPI, "requests", "2.19.0"),
+        (Ecosystem.GO, "golang.org/x/net", "v0.18.0"),
+        (Ecosystem.RPM, "openssl", "3.0.7-1.el9"),
+    ]
+    assert leads == []
+    # the same packages the OSV dedupe keys (one reader of grype's matches, `match_parts`)
+    assert [osv_sbom.parse_purl(m["artifact"]["purl"])[:2] for m in doc["matches"][:2]] == [
+        ("PyPI", "requests"),
+        ("Go", "golang.org/x/net"),
+    ]

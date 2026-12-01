@@ -38,6 +38,7 @@ from traust_core.v1.models.assessment import (
     AssessmentKind,
 )
 from traust_core.v1.models.base import Model
+from traust_core.v1.models.below_range import advisory_ids
 from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBucket
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
@@ -181,8 +182,9 @@ from traust_core.v1.providers.package_source import (
 )
 from traust_core.v1.providers.sources import CheckoutRequest, SourceError, SourceProvider
 from traust_core.v1.providers.syft import MANIFESTS, PROTECTED_ECOSYSTEMS, unresolved_manifests
-from traust_core.v1.providers.tools import ToolProvider, ToolRequest, osv_sbom
+from traust_core.v1.providers.tools import ToolProvider, ToolRequest
 from traust_core.v1.providers.tools import govulncheck as govulncheck_tool
+from traust_core.v1.providers.tools import grype as grype_tool
 from traust_core.v1.providers.tools import osv as osv_tool
 from traust_core.v1.providers.tools.adapter import ScanOutput
 from traust_core.v1.repositories.contract import TraustUnitOfWork
@@ -1474,7 +1476,10 @@ class ExposureService:
             uow.commit()
         return record.model_copy(update={"advisory_id": advisory.id})
 
-    def _with_alias_packages(self, record: AdvisoryRecord) -> AdvisoryRecord:
+    def _source_records(self, record: AdvisoryRecord) -> list[AdvisoryRecord]:
+        """The record and every source record of the advisory (those its source relates, and
+        its stored alias group's), each as its source states it; two differing copies of one
+        record raise."""
         lookup = self._require_lookup()
         records = [record, *lookup.related(record).data]
         with self._uow as uow:
@@ -1512,6 +1517,10 @@ class ExposureService:
                     continue
                 records.append(candidate)
                 seen[candidate.identifier] = candidate
+        return records
+
+    def _with_alias_packages(self, record: AdvisoryRecord) -> AdvisoryRecord:
+        records = self._source_records(record)
         named = [r for r in records if r.affected and not r.withdrawn]
         packages: dict[tuple[Ecosystem, str], AffectedPackage] = {}
         for alias in named:
@@ -1902,13 +1911,13 @@ class ExposureService:
     ) -> tuple[list[ScannerMatch], list[MatchLead]]:
         """The scanners' advisory matches and the leads that aren't matches yet, each read by
         the module that already reads that output: the OSV pre-scan's candidates
-        (`osv.candidate_matches`), grype's JSON (`osv_sbom.grype_scanner_matches`) and
+        (`osv.candidate_matches`), grype's JSON (`grype.scanner_matches`) and
         govulncheck's candidates (`govulncheck.candidate_matches`). The input to `adjudicate`."""
         matches: list[ScannerMatch] = []
         leads: list[MatchLead] = []
         readers = (
             (osv, osv_tool.candidate_matches),
-            (grype, osv_sbom.grype_scanner_matches),
+            (grype, grype_tool.scanner_matches),
             (govulncheck, govulncheck_tool.candidate_matches),
         )
         for doc, reader in readers:
@@ -1996,7 +2005,7 @@ class ExposureService:
         version = first.installed_version
         scanners = tuple(dict.fromkeys(m.scanner for m in members))
         cited = ", ".join(str(s) for s in scanners)
-        statement = _statement(record, eco, name) if record is not None else None
+        statement = _statements(record).get((eco, name)) if record is not None else None
         dependency = MatchDependency(
             advisory=record.display_id if record is not None else first.advisory,
             module=first.module,
@@ -2034,11 +2043,7 @@ class ExposureService:
                 dependency=dependency.model_copy(
                     update={
                         "classification": classification,
-                        # the impact artifact's stated level is read off its JSON as text
-                        # (`doc.repos[0].evidence.evidence_level`); the block carries the enum
-                        "evidence_level": (
-                            DependencyEvidenceLevel(evidence) if evidence is not None else None
-                        ),
+                        "evidence_level": evidence,
                         "impact_artifact": str(found.analysis.artifact_id) if found else None,
                     }
                 ),
@@ -2103,9 +2108,7 @@ class ExposureService:
         # Another of the advisory's ecosystems without a coverage rule, and not held here: its
         # absence is unproven, so the commit's answer isn't safe and nothing here eliminates.
         held_ecosystems = {h.ecosystem for h in (answer.row.held if answer.row else ())}
-        unproven = sorted(
-            str(e) for e in set(ecosystems) - PROTECTED_ECOSYSTEMS - held_ecosystems - {eco}
-        )
+        unproven = _unproven(set(ecosystems) - PROTECTED_ECOSYSTEMS, held_ecosystems | {eco})
         if pin is None:
             if held:
                 versions = ", ".join(sorted(str(h.version) for h in held))
@@ -2141,6 +2144,9 @@ class ExposureService:
         statements = self._range_statements(record, eco, name, version)
         conflict = statements if {True, False} <= {s.in_range for s in statements} else ()
         disagreeing[0] = conflict
+        # the pin's own answer, by the fleet read's rule; D8's gates are added on top of it
+        state, _, evidence = self._pin_outcome(eco, name, pin.version, pin.in_range, recorded)
+        found = _pin_record(eco, name, pin.version, recorded)
         if pin.in_range is None:
             return finding(
                 f"{version} can't be ordered against {record.identifier}'s ranges: undecided, "
@@ -2148,7 +2154,7 @@ class ExposureService:
                 gap=ImpactState.UNDETERMINED,
                 found=found,
             )
-        if pin.in_range is False:
+        if state == ImpactState.VERSION_NOT_IN_RANGE:
             if (
                 found is None
                 or found.analysis.classification != ImpactClassification.VERSION_NOT_IN_RANGE
@@ -2194,16 +2200,15 @@ class ExposureService:
                 f"{version} is in the stated range and no impact analysis of this commit is "
                 "recorded: the manifest's likely_affected ceiling",
                 classification=ImpactClassification.LIKELY_AFFECTED,
-                evidence=DependencyEvidenceLevel.MANIFEST,
+                evidence=evidence,
             )
         classification = found.analysis.classification
-        state = _RECORDED_STATE.get(classification)
         if classification == ImpactClassification.AFFECTED:
             return finding(
                 "the recorded impact analysis reaches the vulnerable code",
                 found=found,
                 classification=classification,
-                evidence=_recorded_evidence(found, ImpactState.AFFECTED),
+                evidence=evidence,
                 unverified=False,
             )
         if classification == ImpactClassification.INCONCLUSIVE:
@@ -2213,7 +2218,8 @@ class ExposureService:
                 classification=classification,
                 evidence=_recorded_evidence(found, ImpactState.LIKELY_AFFECTED),
             )
-        if state is None or state in _SAFE - {ImpactState.NOT_OBSERVED}:
+        # a recorded safe verdict on an in-range pin is undecided (the fleet read accepts it)
+        if state == ImpactState.UNDETERMINED or state in _SAFE - {ImpactState.NOT_OBSERVED}:
             return finding(
                 f"the recorded impact analysis says {classification.value}, but the "
                 f"manifest holds {version} in range: undecided",
@@ -2230,7 +2236,7 @@ class ExposureService:
             ),
             found=found,
             classification=classification,
-            evidence=_recorded_evidence(found, state),
+            evidence=evidence,
         )
 
     @staticmethod
@@ -2262,18 +2268,11 @@ class ExposureService:
     ) -> tuple[RangeStatement, ...]:
         """Each source record's range for the package and whether it holds the version: the
         advisory and every alias its source relates, read as each states it."""
-        lookup = self._require_lookup()
         # `record` joins every alias's packages; each source is read as it states itself
-        own = lookup.record(record.identifier).data or record
-        sources = [own, *lookup.related(own).data]
-        for alias in record.aliases:
-            if all(alias != s.identifier for s in sources) and is_advisory_identifier(alias):
-                found = lookup.record(AdvisoryIdentifier(alias)).data
-                if found is not None:
-                    sources.append(found)
+        own = self._require_lookup().record(record.identifier).data or record
         statements = []
-        for source in sources:
-            package = _statement(source, ecosystem, name)
+        for source in self._source_records(own):
+            package = _statements(source).get((ecosystem, name))
             if package is not None:
                 statements.append(
                     RangeStatement(
@@ -2302,10 +2301,7 @@ class ExposureService:
             packages_by_id = {p.id: p for p in uow.packages.list_by_ids({pid for _, pid in pairs})}
             # What the advisory says, matched to the stored packages the tracked SBOMs hold
             # (a package nothing tracked holds has no row to classify).
-            wanted: dict[tuple[Ecosystem, str], AffectedPackage] = {}
-            for p in record.affected:
-                key = (p.ecosystem, package_name(p.ecosystem, p.name))
-                wanted[key] = p if key not in wanted else _joined(wanted[key], p)
+            wanted = _statements(record)
             named: dict[UUID, AffectedPackage] = {
                 pid: wanted[(row.ecosystem, row.name)]
                 for pid, row in packages_by_id.items()
@@ -2544,20 +2540,25 @@ class ExposureService:
             # Every held pin answers for itself, and the row is the worst of them: a verdict
             # for one package never clears another, an unorderable version is never safe.
             outcomes = [
-                self._pin_outcome(packages[d.package_id], d, in_range, recorded)
+                self._pin_outcome(
+                    Ecosystem(packages[d.package_id].ecosystem),
+                    packages[d.package_id].name,
+                    d.version,
+                    in_range,
+                    recorded,
+                )
                 for (d, _), in_range in zip(held, verdicts, strict=True)
             ]
             state, reason, evidence = max(outcomes, key=lambda o: _ROW_RANK[o[0]])
-            unheld = set(unprotected) - {
-                Ecosystem(packages[d.package_id].ecosystem) for d, _ in held
-            }
+            unheld = _unproven(
+                unprotected, {Ecosystem(packages[d.package_id].ecosystem) for d, _ in held}
+            )
             if state in _SAFE and unheld:
                 # the held pins are safe, but another of the advisory's ecosystems has no
                 # coverage rule: its absence is unproven, so the answer isn't safe either
                 state, reason, evidence = (
                     ImpactState.UNDETERMINED,
-                    "absence unproven: no manifest coverage rule for "
-                    + ", ".join(sorted(str(e) for e in unheld)),
+                    "absence unproven: no manifest coverage rule for " + ", ".join(unheld),
                     None,
                 )
         return RefImpact(
@@ -2582,8 +2583,9 @@ class ExposureService:
 
     @staticmethod
     def _pin_outcome(
-        package: Package,
-        pin: Dependency,
+        ecosystem: Ecosystem,
+        name: str,
+        version: str,
         in_range: bool | None,
         recorded: Mapping[_Member, _Recorded],
     ) -> tuple[ImpactState, str | None, DependencyEvidenceLevel | None]:
@@ -2594,13 +2596,7 @@ class ExposureService:
             return ImpactState.UNDETERMINED, _UNORDERABLE, None
         if in_range is False:
             return ImpactState.VERSION_NOT_IN_RANGE, None, DependencyEvidenceLevel.MANIFEST
-        found = recorded.get(
-            (
-                str(package.ecosystem),
-                package_name(Ecosystem(package.ecosystem), package.name),
-                pin.version,
-            )
-        )
+        found = _pin_record(ecosystem, name, version, recorded)
         if found is None:
             return ImpactState.LIKELY_AFFECTED, None, DependencyEvidenceLevel.MANIFEST
         state = _RECORDED_STATE.get(found.analysis.classification)
@@ -3450,9 +3446,7 @@ def _joined(a: AffectedPackage, b: AffectedPackage) -> AffectedPackage:
 
 def _names(record: AdvisoryRecord | None, advisory: AdvisoryIdentifier) -> set[str]:
     """Every name one match's advisory goes by: the record's identifier and aliases."""
-    if record is None:
-        return {advisory}
-    return {advisory, record.identifier, *record.aliases}
+    return {advisory} | (advisory_ids(record) if record is not None else set())
 
 
 def _version_token(version: str, ecosystem: Ecosystem) -> str:
@@ -3467,19 +3461,26 @@ def _same_version(a: Version, b: Version, ecosystem: Ecosystem) -> bool:
     return _version_token(a, ecosystem) == _version_token(b, ecosystem)
 
 
-def _statement(record: AdvisoryRecord, ecosystem: Ecosystem, name: str) -> AffectedPackage | None:
-    """What the record says about the package, every statement of it joined."""
-    found = [
-        p
-        for p in record.affected
-        if p.ecosystem == ecosystem and package_name(p.ecosystem, p.name) == name
-    ]
-    if not found:
-        return None
-    joined = found[0]
-    for p in found[1:]:
-        joined = _joined(joined, p)
-    return joined
+def _statements(record: AdvisoryRecord) -> dict[tuple[Ecosystem, str], AffectedPackage]:
+    """What the record says about each package it names, every statement of one joined."""
+    wanted: dict[tuple[Ecosystem, str], AffectedPackage] = {}
+    for p in record.affected:
+        key = (p.ecosystem, package_name(p.ecosystem, p.name))
+        wanted[key] = p if key not in wanted else _joined(wanted[key], p)
+    return wanted
+
+
+def _pin_record(
+    ecosystem: Ecosystem, name: str, version: str, recorded: Mapping[_Member, _Recorded]
+) -> _Recorded | None:
+    """The verdict recorded for exactly this package and version at the ref."""
+    return recorded.get((str(ecosystem), package_name(ecosystem, name), version))
+
+
+def _unproven(ecosystems: Collection[Ecosystem], held: Collection[Ecosystem]) -> list[str]:
+    """The advisory's ecosystems without a coverage rule (`ecosystems`) that the ref doesn't
+    hold: their absence is unproven, so no safe answer stands."""
+    return sorted(str(e) for e in set(ecosystems) - set(held))
 
 
 def _observed(found: _Recorded | None) -> ImpactEvidence | None:
@@ -3497,12 +3498,9 @@ def _recorded_evidence(recorded: _Recorded, state: ImpactState) -> DependencyEvi
     level a range match implies. A reachability verdict whose document states no level stays
     ungraded (None): a symbol grade is never guessed, and even a stated one is evidence for
     triage, never an elimination on its own (CVSS plan D8a)."""
-    try:
-        level = recorded.doc.repos[0].evidence.evidence_level
-    except (IndexError, AttributeError):
-        level = None
-    if level is not None:
-        return level
+    observed = _observed(recorded)
+    if observed is not None and observed.evidence_level is not None:
+        return observed.evidence_level
     if state in (ImpactState.AFFECTED, ImpactState.NOT_OBSERVED):
         return None
     return DependencyEvidenceLevel.MANIFEST

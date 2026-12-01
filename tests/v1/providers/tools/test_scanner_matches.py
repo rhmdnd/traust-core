@@ -9,8 +9,8 @@ from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.dependencies import LeadReason, MatchScanner
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.tools.govulncheck import candidate_matches as from_govulncheck
+from traust_core.v1.providers.tools.grype import scanner_matches as from_grype
 from traust_core.v1.providers.tools.osv import candidate_matches as from_osv
-from traust_core.v1.providers.tools.osv_sbom import grype_scanner_matches as from_grype
 from traust_core.v1.services.exposure import ExposureService
 
 read_matches = ExposureService.scanner_matches

@@ -11,22 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from traust_core.v1.errors import ValidationError
-from traust_core.v1.models.dependencies import (
-    MatchLead,
-    MatchScanner,
-    ScannerMatch,
-    is_advisory_identifier,
-    scanner_candidate,
-    split_candidates,
-)
 from traust_core.v1.models.purl import Purl
-from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
-from traust_core.v1.providers.tools.adapter import ScanOutput, listed, text
 from traust_core.v1.providers.tools.grype import match_parts
-from traust_core.v1.providers.tools.osv import ECOSYSTEM_OF, Doc, Key, fixed_version, lookup
+from traust_core.v1.providers.tools.osv import Doc, Key, fixed_version, lookup
 from traust_core.v1.providers.tools.toolchain import freeze_flags
 
 # purl type -> OSV ecosystem
@@ -339,47 +329,3 @@ def parse_offline(doc: Doc, packages: dict[Key, Doc]) -> list[Doc]:
                     }
                 )
     return sorted(out, key=lambda c: (c["ecosystem"], c["package"], c["osv_id"]))
-
-
-# The OS package purl types grype matches with distro data.
-_OS_ECOSYSTEM = {"rpm": Ecosystem.RPM, "deb": Ecosystem.DEB, "apk": Ecosystem.APK}
-
-
-def grype_scanner_matches(grype_doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
-    """grype's matches as scanner matches, each package read from its artifact's purl as
-    `mark_grype_duplicates` keys it (`parse_purl`), an OS package (rpm, deb, apk) by its distro
-    type. One whose purl, version or advisory id can't be read is a lead, never guessed."""
-    found: list[ScannerMatch | MatchLead] = []
-    for match in listed(grype_doc, "matches", "grype"):
-        art, vuln = match_parts(match)
-        raw_id, purl = text(vuln.get("id")), text(art.get("purl"))
-        key = _grype_package(purl) if purl else None
-        identified = key is not None and bool(key[2])
-        # a match takes the purl's version; a lead keeps the artifact's own text
-        matched = identified and bool(raw_id) and is_advisory_identifier(raw_id or "")
-        found.append(
-            scanner_candidate(
-                MatchScanner.GRYPE,
-                raw_id,
-                key[0] if key else None,
-                key[1] if key else text(art.get("name")) or purl,
-                key[2] if key and matched else text(art.get("version")),
-                identified=identified,
-            )
-        )
-    return split_candidates(found)
-
-
-def _grype_package(purl: str) -> tuple[Ecosystem, str, str] | None:
-    language = parse_purl(purl)
-    if language is not None:
-        osv_eco, name, version = language
-        eco = ECOSYSTEM_OF.get(osv_eco)
-        if eco == Ecosystem.GO and version and version[0].isdigit():
-            # parse_purl strips Go's `v` for OSV queries; the SBOM rows we join keep it
-            version = f"v{version}"
-        return (eco, name, version) if eco is not None else None
-    parsed = Purl.try_parse(purl)
-    if parsed is None or parsed.type not in _OS_ECOSYSTEM:
-        return None
-    return _OS_ECOSYSTEM[parsed.type], parsed.name, parsed.version or ""

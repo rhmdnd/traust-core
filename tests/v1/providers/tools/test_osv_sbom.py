@@ -429,28 +429,3 @@ def test_offline_candidates_feed_the_adjudicators_matches() -> None:
         "2.19.0",
     )
     assert leads == []
-
-
-def test_grype_matches_are_keyed_as_the_dedupe_keys_them() -> None:
-    grype = {
-        "matches": [
-            {
-                "artifact": {"purl": "pkg:pypi/requests@2.19.0"},
-                "vulnerability": {"id": "CVE-2018-18074"},
-            },
-            {
-                "artifact": {"purl": "pkg:golang/golang.org/x/net@v0.18.0"},
-                "vulnerability": {"id": "GHSA-4374-p667-p6c8"},
-            },
-        ]
-    }
-    matches, _ = m.grype_scanner_matches(grype)
-    # parse_purl's key, Go's `v` restored for the SBOM rows the adjudicator joins
-    assert [(x.ecosystem, x.module, x.installed_version) for x in matches] == [
-        (Ecosystem.PYPI, "requests", "2.19.0"),
-        (Ecosystem.GO, "golang.org/x/net", "v0.18.0"),
-    ]
-    assert [m.parse_purl(a["artifact"]["purl"])[:2] for a in grype["matches"]] == [
-        ("PyPI", "requests"),
-        ("Go", "golang.org/x/net"),
-    ]

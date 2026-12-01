@@ -10,9 +10,19 @@ from pathlib import Path
 from typing import Any
 
 from traust_core.v1.models.artifacts import AdapterResultArtifact
+from traust_core.v1.models.dependencies import (
+    MatchLead,
+    MatchScanner,
+    ScannerMatch,
+    is_advisory_identifier,
+    scanner_candidate,
+    split_candidates,
+)
+from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.process import ProcessRunner
-from traust_core.v1.providers.tools.adapter import adapter_result
+from traust_core.v1.providers.tools.adapter import ScanOutput, adapter_result, listed, text
 from traust_core.v1.providers.tools.toolchain import freeze_env
 
 SCAN_SECONDS = 600.0
@@ -69,6 +79,36 @@ def parse_matches(doc: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return findings
+
+
+def scanner_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """grype's matches as the adjudicator's scanner matches, each package read from its
+    artifact's purl (`Purl`: its ecosystem, canonical name and stated version). One whose purl,
+    version or advisory id can't be read is a lead, never guessed from its name."""
+    found: list[ScannerMatch | MatchLead] = []
+    for match in listed(doc, "matches", "grype"):
+        artifact, vuln = match_parts(match)
+        raw_id, purl = text(vuln.get("id")), text(artifact.get("purl"))
+        parsed = Purl.try_parse(purl or "")
+        # a Maven purl without its group names no artifact
+        identified = (
+            parsed is not None
+            and parsed.ecosystem is not None
+            and bool(parsed.version)
+            and (parsed.ecosystem != Ecosystem.MAVEN or bool(parsed.namespace))
+        )
+        matched = identified and bool(raw_id) and is_advisory_identifier(raw_id or "")
+        found.append(
+            scanner_candidate(
+                MatchScanner.GRYPE,
+                raw_id,
+                parsed.ecosystem if parsed else None,
+                parsed.package_id if parsed else text(artifact.get("name")) or purl,
+                parsed.version if parsed and matched else text(artifact.get("version")),
+                identified=identified,
+            )
+        )
+    return split_candidates(found)
 
 
 def scan(
