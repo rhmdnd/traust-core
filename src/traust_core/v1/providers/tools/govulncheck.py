@@ -179,16 +179,17 @@ def _findings(candidates: list[dict[str, Any]], repo: Path) -> list[dict[str, An
     return findings
 
 
-# govulncheck's exit codes: 0 a finished scan; 3 vulnerabilities found (text output); anything
-# else a scan that did not finish (packages that failed to load, a toolchain mismatch, a crash).
-COMPLETED_EXITS = frozenset({0, 3})
+# govulncheck's exit codes: 0 a finished scan; 3 vulnerabilities found (text output), so a
+# finished scan only when findings came with it; anything else a scan that did not finish
+# (packages that failed to load, a toolchain mismatch, a crash).
+VULNERABILITIES_FOUND = 3
 
 
-def scan_failure(rc: int, err: str) -> str | None:
-    """Why a run that printed its scan config still did not finish, or None when it did. A
-    failed run's stream holds the config record and no findings; read as a scan, it would claim
-    a clean result. The stderr tail is bounded."""
-    if rc in COMPLETED_EXITS:
+def scan_failure(rc: int, err: str, *, findings: bool) -> str | None:
+    """Why a run did not finish, or None when it did. A failed run's stream holds the config
+    record and no findings; read as a scan, it would claim a clean result. Exit 3 counts as
+    finished only with `findings`. The stderr tail is bounded."""
+    if rc == 0 or (rc == VULNERABILITIES_FOUND and findings):
         return None
     tail = err.strip()[-500:] or "no stderr"
     return f"govulncheck did not finish (exit {rc}); its output is not a scan result: {tail}"
@@ -235,7 +236,7 @@ def scan(
     )
     if not tool:
         raise RuntimeError(f"govulncheck produced no scan output (exit {rc}): {err.strip()[:500]}")
-    if failure := scan_failure(rc, err):
+    if failure := scan_failure(rc, err, findings=bool(candidates)):
         raise RuntimeError(failure)
     return adapter_result(
         str(repo),

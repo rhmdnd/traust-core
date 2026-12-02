@@ -145,7 +145,7 @@ def govulncheck_report(
         raise RuntimeError(
             f"govulncheck produced no scan output (exit {rc}):\n{err.strip()[:2000]}"
         )
-    if failure := govulncheck.scan_failure(rc, err):
+    if failure := govulncheck.scan_failure(rc, err, findings=bool(candidates)):
         raise RuntimeError(failure)
     summary = {str(level): 0 for level in govulncheck.REACH_ORDER}
     for c in candidates:

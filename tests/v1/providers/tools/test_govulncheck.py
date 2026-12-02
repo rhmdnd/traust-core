@@ -282,9 +282,16 @@ def test_exit_3_with_findings_parses_as_before(repo: Path) -> None:
 
 
 def test_the_failure_excerpt_is_bounded() -> None:
-    failure = G.scan_failure(2, "x" * 5000)
+    failure = G.scan_failure(2, "x" * 5000, findings=False)
     assert failure is not None and failure.endswith("x" * 500) and "x" * 501 not in failure
-    assert G.scan_failure(0, "noise") is None and G.scan_failure(3, "noise") is None
+    assert G.scan_failure(0, "noise", findings=False) is None
+    assert G.scan_failure(3, "noise", findings=True) is None
+
+
+def test_exit_3_without_findings_is_not_a_finished_scan(repo: Path) -> None:
+    fake = FakeSafeExec(_pretty_stream(CONFIG), rc=3, err="stopped")
+    with pytest.raises(RuntimeError, match=r"did not finish \(exit 3\)"):
+        G.scan(repo, safe_exec=safe_exec(fake), clock=FixedClock(NOW))
 
 
 def test_parsed_candidates_feed_the_adjudicators_matches() -> None:

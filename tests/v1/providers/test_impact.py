@@ -125,8 +125,16 @@ def test_a_run_that_printed_its_config_but_did_not_finish_is_no_evidence(tmp_pat
 
 
 def test_an_exit_3_run_with_no_output_is_no_evidence(tmp_path: Path) -> None:
-    with pytest.raises(ServiceError, match=r"exited 3 with no output: boom"):
+    with pytest.raises(ServiceError, match=r"did not finish \(exit 3\).*boom"):
         govulncheck(Runner(b"", 3, b"boom")).evidence(query(), ToolRequest(workspace=tmp_path))
+
+
+def test_an_exit_3_run_with_only_its_config_is_no_evidence(tmp_path: Path) -> None:
+    config = b'{"config": {"scanner_name": "govulncheck", "scanner_version": "v1.7.0"}}\n'
+    with pytest.raises(ServiceError, match=r"did not finish \(exit 3\)"):
+        govulncheck(Runner(config, 3, b"stopped")).evidence(
+            query(), ToolRequest(workspace=tmp_path)
+        )
 
 
 def test_a_failed_run_raises_and_bad_output_is_rejected(tmp_path: Path) -> None:
