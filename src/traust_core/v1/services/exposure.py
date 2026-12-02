@@ -1476,6 +1476,26 @@ class ExposureService:
             uow.commit()
         return record.model_copy(update={"advisory_id": advisory.id})
 
+    def _known_advisory(self, identifier: AdvisoryIdentifier) -> AdvisoryRecord | None:
+        """`find_advisory` without keeping anything: the advisory as its source states it, with
+        the id of the stored advisory it already is (by any of its names), else None."""
+        record = self._require_lookup().record(parse_advisory_identifier(identifier)).data
+        if record is None:
+            return None
+        if not record.withdrawn:
+            record = self._with_alias_packages(record)
+        with self._uow as uow:
+            known = next(
+                (
+                    found
+                    for name in (record.identifier, *record.aliases)
+                    if (found := uow.advisories.find_by_identifier(name)) is not None
+                ),
+                None,
+            )
+        stored = None if known is None else known.alias_of_id or known.id
+        return record.model_copy(update={"advisory_id": stored})
+
     def _source_records(self, record: AdvisoryRecord) -> list[AdvisoryRecord]:
         """The record and every source record of the advisory (those its source relates, and
         its stored alias group's), each as its source states it; two differing copies of one
@@ -1933,6 +1953,8 @@ class ExposureService:
         matches: Sequence[ScannerMatch],
         leads: Sequence[MatchLead] = (),
         unanalysed: Collection[AdvisoryIdentifier] = (),
+        *,
+        read_only: bool = False,
     ) -> MatchAdjudications:
         """A commit's scanner matches joined to its impact rows and filed by the CVSS plan's D8
         table, deterministically: what the audit used to join by hand. Matches with the same
@@ -1942,9 +1964,11 @@ class ExposureService:
         is `not_affected` only on a recorded impact analysis that says so (version_not_in_range,
         or not_imported) for a commit whose coverage holds, with no source's range disagreeing;
         everything else is a finding at the published score, unverified unless the recorded
-        verdict is `affected`. An `unanalysed` advisory (its analysis failed this run) is never
-        eliminated: what it recorded may be partial. Severity is never set here (D5), and no
-        reachability is judged beyond what the recorded analysis states (D8a)."""
+        verdict is `affected`. `read_only` writes nothing: an advisory is looked up, never kept,
+        and one Core doesn't keep has no recorded analysis to read. An `unanalysed` advisory
+        (its analysis failed this run) is never eliminated: what it recorded may be partial.
+        Severity is never set here (D5), and no reachability is judged beyond what the recorded
+        analysis states (D8a)."""
         ref = self._inventory.get_ref(repository_ref_id)
         records: dict[str, AdvisoryRecord | None] = {}
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
@@ -1952,7 +1976,11 @@ class ExposureService:
         buckets: dict[tuple[Ecosystem, str, str], list[tuple[set[str], int]]] = {}
         for match in matches:
             if match.advisory not in records:
-                records[match.advisory] = self.find_advisory(match.advisory)
+                records[match.advisory] = (
+                    self._known_advisory(match.advisory)
+                    if read_only
+                    else self.find_advisory(match.advisory)
+                )
             record = records[match.advisory]
             names = _names(record, match.advisory)
             key = (
@@ -2336,12 +2364,10 @@ class ExposureService:
         recorded: defaultdict[UUID, dict[_Member, _Recorded]] = defaultdict(dict)
         # one commit's answer reads only that commit's recorded analyses, not the fleet's
         only = refs[0].id if len(refs) == 1 else None
-        for row in _latest(
-            _scoped(
-                self._recorded(ImpactFilter(advisory_id=record.advisory_id, repository_ref_id=only))
-            ),
-            None,
-        ):
+        # an advisory Core doesn't keep has no recorded analysis (a None filter reads every one)
+        wanted = ImpactFilter(advisory_id=record.advisory_id, repository_ref_id=only)
+        analysed = [] if record.advisory_id is None else self._recorded(wanted)
+        for row in _latest(_scoped(analysed), None):
             by_member = recorded[row.analysis.repository_ref_id]
             member = _verdict_member(row)
             if member not in by_member or row.at > by_member[member].at:

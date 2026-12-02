@@ -431,3 +431,16 @@ def test_scanners_are_cited_in_one_order_whatever_order_they_arrived_in(
     service, head = scanned(engine, tmp_path, AFFECTED)
     [result] = service.adjudicate(head, [match(scanner=MatchScanner.GRYPE), match()]).results
     assert result.scanners == (MatchScanner.OSV, MatchScanner.GRYPE)
+
+
+def test_a_read_only_adjudication_keeps_nothing_and_still_reads_the_analyses(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    [result] = service.adjudicate(head, [match()], read_only=True).results
+    assert result.dependency.classification is ImpactClassification.LIKELY_AFFECTED
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert uow.advisories.find_by_identifier(CVE) is None  # looked up, never kept
+    artifact = record(service, head, "4.17.20", govulncheck=ImpactGovulncheck.SYMBOL_REACHABLE)
+    [after] = service.adjudicate(head, [match()], read_only=True).results
+    assert after.dependency.impact_artifact == str(artifact)  # a kept advisory's analysis
