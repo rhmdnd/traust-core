@@ -17,7 +17,6 @@ concurrency:
 jobs:
   perf-queries:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
     timeout-minutes: 90
     services:
       postgres:
