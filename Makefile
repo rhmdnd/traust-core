@@ -14,7 +14,7 @@ LOCAL_CONFIG ?= $(LOCAL)/traust.yaml
 K6_VERSION ?= v0.54.0
 K6 ?= .perf/bin/k6
 
-.PHONY: help setup sync hooks lint lint-fix test test-changed test-integration test-repositories coverage coverage-html coverage-all perf perf-api perf-api-baseline perf-api-breakpoint k6 api-check openapi serve local-config serve-local token db-up db-down
+.PHONY: help setup sync hooks lint lint-fix test test-changed test-integration test-repositories coverage coverage-html coverage-all perf perf-api perf-api-duress perf-api-breakpoint k6 api-check openapi serve local-config serve-local token db-up db-down
 
 help:
 	@echo "Targets ($(notdir $(CURDIR))):"
@@ -30,7 +30,7 @@ help:
 	@echo "  make coverage-all     — unit + integration with coverage (needs make db-up)"
 	@echo "  make perf             — query plans at production volume on Postgres (make db-up first)"
 	@echo "  make perf-api         — k6 load over the REST API at fixture volume (make db-up first)"
-	@echo "  make perf-api-baseline — run perf-api and overwrite perf/api/baseline.json"
+	@echo "  make perf-api-duress  — the dashboards under duress: 7 readers, a writer, a report request (3m)"
 	@echo "  make perf-api-breakpoint — reader ramp to find where the API stops holding (not gated)"
 	@echo "  make k6               — fetch the pinned k6 binary into .perf/bin (perf-api dep)"
 	@echo "  make api-check        — build the REST API's OpenAPI document (.openapi/openapi.json)"
@@ -99,8 +99,8 @@ $(K6):
 perf-api: k6
 	uv run --extra postgres --extra rest $(PYTHON) -m perf.api.run
 
-perf-api-baseline: k6
-	uv run --extra postgres --extra rest $(PYTHON) -m perf.api.run --update-baseline
+perf-api-duress: k6
+	uv run --extra postgres --extra rest $(PYTHON) -m perf.api.run --duress
 
 perf-api-breakpoint: k6
 	uv run --extra postgres --extra rest $(PYTHON) -m perf.api.run --breakpoint

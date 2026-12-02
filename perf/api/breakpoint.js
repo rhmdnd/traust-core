@@ -1,6 +1,6 @@
 // Discovery ramp: the runners keep claiming while the readers climb to the ramp's ceiling
-// (weights live in the stages below), to find where the API stops holding. Not gated against
-// a baseline; run.py prints where latency and throughput land. Run through perf/api/run.py
+// (weights live in the stages below), to find where the API stops holding. Not gated;
+// run.py prints where latency and throughput land. Run through perf/api/run.py
 // --breakpoint (which also resets the order queue, so the ramp measures a queue, not an empty
 // pool).
 import { claim, listOrders, readFeed, summary } from './lib.js';
@@ -37,6 +37,7 @@ export function read() {
 export function handleSummary(data) {
   // claims hold CLAIM_VUS for the whole run, so the rest of the peak is readers
   const maxVus = data.metrics.vus_max ? data.metrics.vus_max.values.max : null;
-  const out = summary(data, { peak_readers: maxVus != null ? maxVus - CLAIM_VUS : null });
+  const peak = maxVus != null ? { peak_readers: maxVus - CLAIM_VUS } : {};
+  const out = { ...summary(data), ...peak };
   return { [__ENV.SUMMARY || '.perf/api-breakpoint.json']: JSON.stringify(out, null, 2) };
 }

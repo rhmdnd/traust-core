@@ -1,8 +1,6 @@
-# Nightly k6 load over the REST API at fixture volume, gated against perf/api/baseline.json
-# (a run more than 20% slower, or more than 20% lower throughput, fails). Not a per-PR check —
-# seeding is slow. Dispatch with update_baseline=true to recompute the baseline on CI hardware
-# and open a PR; the committed baseline should come from a CI run, since absolute p95 depends
-# on the host. Dispatch with breakpoint=true for the reader ramp (not gated).
+# Nightly k6 load over the REST API at fixture volume, gated by k6's thresholds (fixed
+# budgets). Not a per-PR check — seeding is slow. Dispatch with breakpoint=true
+# for the reader ramp (not gated).
 name: perf-api
 
 on:
@@ -10,10 +8,6 @@ on:
     - cron: "0 6 * * *" # nightly, after the day's merges (fires only while the default branch carries this file; until then perf-api-schedule.yml on main dispatches this run)
   workflow_dispatch:
     inputs:
-      update_baseline:
-        description: "Recompute the baseline on CI and open a PR instead of gating"
-        type: boolean
-        default: false
       breakpoint:
         description: "Run the reader ramp (where the API stops holding) instead of the gate"
         type: boolean
@@ -28,8 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     services:
       postgres:
         image: postgres:16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9
@@ -57,30 +50,22 @@ jobs:
       - run: uv sync --frozen --extra postgres --extra rest
       - name: Fetch k6
         run: make k6
-      - name: Gate against the baseline
-        if: ${{ !inputs.update_baseline && !inputs.breakpoint }}
+      - name: Dashboards under duress
+        if: ${{ !inputs.breakpoint }}
+        run: make perf-api-duress
+      - name: "Capacity: the full mix"
+        if: ${{ !inputs.breakpoint && !cancelled() }}
         run: make perf-api
       - name: Run the breakpoint ramp
         if: ${{ inputs.breakpoint }}
         run: make perf-api-breakpoint
-      - name: Recompute the baseline
-        if: ${{ inputs.update_baseline }}
-        run: make perf-api-baseline
-      - name: Open a baseline refresh PR
-        if: ${{ inputs.update_baseline }}
-        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6
-        with:
-          branch: perf/api-baseline-refresh
-          title: "perf(api): refresh the k6 baseline from CI"
-          commit-message: "perf(api): refresh the k6 baseline from CI"
-          body: Baseline recomputed on CI hardware by the perf-api workflow.
-          add-paths: perf/api/baseline.json
-      - name: Upload the summary
+      - name: Upload the summaries
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: perf-api-summary
           path: |
             .perf/api-summary.json
+            .perf/api-duress-summary.json
             .perf/api-breakpoint.json
           if-no-files-found: ignore
