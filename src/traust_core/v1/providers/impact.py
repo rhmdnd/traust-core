@@ -30,7 +30,7 @@ from traust_core.v1.providers.base import Acquisition, Readiness, Result, argv_d
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.process import ProcessRunner
 from traust_core.v1.providers.tools import ToolRequest
-from traust_core.v1.providers.tools.govulncheck import REACH_ORDER, classify
+from traust_core.v1.providers.tools.govulncheck import REACH_ORDER, classify, scan_failure
 
 _SKIPPED_DIRS = frozenset({"vendor", "node_modules", ".git"})
 # Reflection, unsafe pointers and cgo hide call edges from govulncheck.
@@ -74,9 +74,9 @@ class GovulncheckAnalyzer:
         workspace = request.checkout()
         run = self._process.run([self.name, "-json", "-C", str(workspace), "./..."], check=False)
         records = list(govulncheck_records(run.stdout.decode(errors="replace")))
-        if run.returncode != 0 and not records:
-            tail = run.stderr.decode(errors="replace").strip()[-300:] or "no stderr"
-            raise ServiceError(f"govulncheck exited {run.returncode}: {tail}")
+        if failure := scan_failure(run.returncode, run.stderr.decode(errors="replace")):
+            # The config record alone is not a scan: a run that did not finish is no evidence.
+            raise ServiceError(failure)
         reach, trace = govulncheck_reach(records, query)
         hidden = reach != ImpactGovulncheck.SYMBOL_REACHABLE and any_file_matches(
             workspace, (".go",), _HIDDEN_EDGES

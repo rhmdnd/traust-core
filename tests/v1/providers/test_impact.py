@@ -113,8 +113,19 @@ def test_vendored_unsafe_doesnt_count(tmp_path: Path) -> None:
     assert found.needs_manual_trace is None
 
 
+def test_a_run_that_printed_its_config_but_did_not_finish_is_no_evidence(tmp_path: Path) -> None:
+    # govulncheck prints its config record, then fails to load packages: the config alone
+    # must not read as "no reachable symbols".
+    config = b'{"config": {"scanner_name": "govulncheck", "scanner_version": "v1.7.0"}}\n'
+    stderr = (
+        b"govulncheck: Loading packages failed, possibly due to a mismatch between the Go version"
+    )
+    with pytest.raises(ServiceError, match=r"did not finish \(exit 1\).*Loading packages failed"):
+        govulncheck(Runner(config, 1, stderr)).evidence(query(), ToolRequest(workspace=tmp_path))
+
+
 def test_a_failed_run_raises_and_bad_output_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ServiceError, match="exited 1: no go"):
+    with pytest.raises(ServiceError, match=r"did not finish \(exit 1\).*no go\.mod"):
         govulncheck(Runner(b"", 1, b"no go.mod")).evidence(query(), ToolRequest(workspace=tmp_path))
     with pytest.raises(ValidationError):
         govulncheck(Runner(b"{broken")).evidence(query(), ToolRequest(workspace=tmp_path))
