@@ -11,6 +11,7 @@ import pytest
 
 from tests.v1.providers.tools.osv_support import CLOCK, FakeLookup, Key
 from traust_core.v1.models.dependencies import AdvisoryHits
+from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.tools import osv_sbom as m
 
@@ -402,3 +403,29 @@ def test_parse_offline_skips_entries_without_an_id_and_maps_go_versions() -> Non
     (c,) = m.parse_offline(scanner, packages)
     assert (c["osv_id"], c["found_version"], c["sources"]) == ("GO-1", "1.21.3", ["/usr/bin/app"])
     assert c["summary"] == "d" and c["max_severity"] is None
+
+
+def test_offline_candidates_feed_the_adjudicators_matches() -> None:
+    from traust_core.v1.providers.tools.osv import candidate_matches
+
+    packages, _ = m.collect_sbom_packages(SYFT)
+    scanner = {
+        "results": [
+            {
+                "packages": [
+                    {
+                        "package": {"name": "requests", "ecosystem": "PyPI", "version": "2.19.0"},
+                        "vulnerabilities": [REQ],
+                    }
+                ]
+            }
+        ]
+    }
+    [match], leads = candidate_matches({"candidates": m.parse_offline(scanner, packages)})
+    assert (match.advisory, match.ecosystem, match.module, match.installed_version) == (
+        "GHSA-x84v",
+        Ecosystem.PYPI,
+        "requests",
+        "2.19.0",
+    )
+    assert leads == []

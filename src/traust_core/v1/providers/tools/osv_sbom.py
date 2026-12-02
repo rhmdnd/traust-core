@@ -15,6 +15,7 @@ from traust_core.v1.models.purl import Purl
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
+from traust_core.v1.providers.tools.grype import match_parts
 from traust_core.v1.providers.tools.osv import Doc, Key, fixed_version, lookup
 from traust_core.v1.providers.tools.toolchain import freeze_flags
 
@@ -169,7 +170,7 @@ def mark_grype_duplicates(candidates: list[Doc], grype_doc: Doc) -> dict[str, in
     advisory (id, alias or upstream id); return the counts."""
     seen: dict[Key, set[str]] = {}
     for m in grype_doc.get("matches") or []:
-        art, vuln = m.get("artifact") or {}, m.get("vulnerability") or {}
+        art, vuln = match_parts(m)
         if (key := parse_purl(art.get("purl") or "")) is None:
             continue
         ids = seen.setdefault(key, set())
@@ -221,7 +222,7 @@ def grype_os_installed_matches(grype_doc: Doc, doc: Doc) -> list[Doc]:
     by_id, by_purl = _ownership(doc)
     out = []
     for m in grype_doc.get("matches") or []:
-        art, vuln = m.get("artifact") or {}, m.get("vulnerability") or {}
+        art, vuln = match_parts(m)
         if art.get("type") in OS_PACKAGE_TYPES:
             continue
         paths = [loc.get("path") for loc in art.get("locations") or [] if loc.get("path")]

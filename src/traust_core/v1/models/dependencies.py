@@ -1069,3 +1069,161 @@ class ImpactInput(SkillInput):
 def repo_label(url: str) -> str:
     """The impact-analysis schema's repository identifier: `repo:<host>/<path>`."""
     return "repo:" + url.removeprefix("https://").removeprefix("http://")
+
+
+class MatchScanner(StrEnum):
+    """The deterministic scanners whose advisory matches the adjudication joins (plan step 3):
+    the OSV pre-scan, grype over a syft SBOM (a checkout's or an image's), and govulncheck."""
+
+    OSV = "osv-scanner"
+    GRYPE = "sbom-grype"
+    GOVULNCHECK = "govulncheck"
+
+
+class ScannerMatch(Model):
+    """One scanner's match: an advisory against an installed package version, copied from the
+    tool's output and never typed (D7)."""
+
+    advisory: AdvisoryIdentifier
+    ecosystem: Ecosystem
+    module: str
+    installed_version: Version
+    scanner: MatchScanner
+
+
+class LeadReason(StrEnum):
+    """Why a scanner's candidate is a `dependency_audit` lead rather than a match."""
+
+    NO_INSTALLED_VERSION = "no_installed_version"  # a declared range, a deps.dev resolution
+    ADVISORY_ID_UNMODELLED = "advisory_id_unmodelled"  # missing, or a form Core doesn't model
+    ECOSYSTEM_UNMODELLED = "ecosystem_unmodelled"
+    PACKAGE_UNIDENTIFIED = "package_unidentified"  # no readable name, purl or version
+
+
+class MatchLead(Model):
+    """A scanner's candidate that isn't a match yet: a `dependency_audit` lead with a coverage
+    gap, never dropped (D7) and never a match until a lockfile, SBOM or build establishes the
+    installed version and the advisory and package are readable (plan step 3). `advisory`,
+    `module` and `version_basis` are the tool's own text, None when it gave none."""
+
+    advisory: str | None
+    ecosystem: Ecosystem | None
+    module: str | None
+    declared_version: str | None
+    version_basis: str | None
+    reason: LeadReason
+    scanner: MatchScanner
+
+
+def scanner_candidate(
+    scanner: MatchScanner,
+    advisory: str | None,
+    ecosystem: Ecosystem | None,
+    module: str | None,
+    version: str | None,
+    *,
+    installed: bool = True,
+    identified: bool = True,
+    basis: str | None = None,
+) -> ScannerMatch | MatchLead:
+    """One scanner candidate as a match when its advisory id, package and installed version are
+    readable (`installed`: the tool read the version off a lockfile or SBOM), else a lead
+    naming the first thing missing."""
+    found = AdvisoryIdentifier(advisory) if advisory and is_advisory_identifier(advisory) else None
+    reason = (
+        LeadReason.ADVISORY_ID_UNMODELLED
+        if found is None
+        else LeadReason.PACKAGE_UNIDENTIFIED
+        if module is None or not identified
+        else LeadReason.ECOSYSTEM_UNMODELLED
+        if ecosystem is None
+        else LeadReason.NO_INSTALLED_VERSION
+        if version is None or not installed
+        else None
+    )
+    if reason is None:
+        assert found is not None and ecosystem is not None and module and version
+        return ScannerMatch(
+            advisory=found,
+            ecosystem=ecosystem,
+            module=module,
+            installed_version=Version(version),
+            scanner=scanner,
+        )
+    return MatchLead(
+        advisory=advisory,
+        ecosystem=ecosystem,
+        module=module,
+        declared_version=version,
+        version_basis=basis,
+        reason=reason,
+        scanner=scanner,
+    )
+
+
+def split_candidates(
+    found: Sequence[ScannerMatch | MatchLead],
+) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    return (
+        [c for c in found if isinstance(c, ScannerMatch)],
+        [c for c in found if isinstance(c, MatchLead)],
+    )
+
+
+class MatchOutcome(StrEnum):
+    """What the D8 table files a match as: a finding at the published score, or a `not_affected`
+    report entry. Severity never changes here (D5)."""
+
+    FINDING = "finding"
+    NOT_AFFECTED = "not_affected"
+
+
+class MatchDependency(Model):
+    """The report's `finding.dependency` block for the match, filled from the impact row."""
+
+    advisory: AdvisoryIdentifier
+    module: str
+    ecosystem: Ecosystem
+    installed_version: Version
+    vulnerable_range: str | None = None
+    fixed_version: Version | None = None
+    classification: ImpactClassification | None = None
+    evidence_level: DependencyEvidenceLevel | None = None
+    impact_artifact: str | None = None
+
+
+class RangeStatement(Model):
+    """One source's affected range for the match's package, and whether it holds the installed
+    version (None: the version can't be ordered against it)."""
+
+    source: str
+    advisory: AdvisoryIdentifier
+    vulnerable_range: str
+    in_range: bool | None
+
+
+class MatchAdjudication(Model):
+    """One correlated match (same advisory or alias, ecosystem, module and installed version,
+    every scanner cited) joined to its impact row, filed by the D8 table. `unverified` is every
+    finding but an `affected` one; `gap` names why no row decides it (D11 gap names)."""
+
+    dependency: MatchDependency
+    aliases: tuple[AdvisoryIdentifier, ...] = ()
+    scanners: tuple[MatchScanner, ...]
+    outcome: MatchOutcome
+    unverified: bool
+    gap: ImpactState | None = None
+    range_conflict: tuple[RangeStatement, ...] = ()
+    govulncheck: ImpactGovulncheck | None = None
+    govulncheck_trace: tuple[str, ...] = ()
+    finding_id: UUID | None = None
+    rationale: str
+
+
+class MatchAdjudications(Model):
+    """A commit's scanner matches adjudicated against its impact rows, plus the leads that are
+    not matches yet."""
+
+    repository_ref_id: UUID
+    results: tuple[MatchAdjudication, ...]
+    leads: tuple[MatchLead, ...] = ()

@@ -9,9 +9,21 @@ from typing import Any
 
 from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.candidate_formats import govulncheck_records
-from traust_core.v1.models.vocabulary import ImpactGovulncheck
+from traust_core.v1.models.dependencies import (
+    MatchLead,
+    MatchScanner,
+    ScannerMatch,
+    scanner_candidate,
+    split_candidates,
+)
+from traust_core.v1.models.vocabulary import Ecosystem, ImpactGovulncheck
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.providers.tools.adapter import adapter_result
+from traust_core.v1.providers.tools.adapter import (
+    ScanOutput,
+    adapter_result,
+    listed,
+    text,
+)
 from traust_core.v1.providers.tools.safe_exec import SafeExec
 from traust_core.v1.providers.tools.toolchain import freeze_env
 
@@ -214,4 +226,22 @@ def scan(
         _findings(candidates, repo),
         scanned_at=clock.now(),
         scanner_version=tool.get("version") or "",
+    )
+
+
+def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """`parse_stream`'s candidates (the `adapters govulncheck` report) as scanner matches: the
+    module and version of the vulnerable frame, the standard library kept as `stdlib`; a frame
+    missing its module or version is a lead."""
+    return split_candidates(
+        [
+            scanner_candidate(
+                MatchScanner.GOVULNCHECK,
+                text(c.get("osv_id")),
+                Ecosystem.GO,
+                text(c.get("module")),
+                text(c.get("found_version")),
+            )
+            for c in listed(doc, "candidates", "govulncheck")
+        ]
     )
