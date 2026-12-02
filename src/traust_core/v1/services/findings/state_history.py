@@ -45,8 +45,7 @@ class Folded:
     def onto_finding(self, uow: TraustUnitOfWork, finding_id: UUID) -> None:
         """The finding's current answer: what dashboards read, stamped from this fold."""
         severity = self.severity.value if self.severity is not None else None
-        validity = self.validity.value if self.validity is not None else None
-        uow.findings.stamp_current(finding_id, self.state, severity, self.decided, validity)
+        uow.findings.stamp_current(finding_id, self.state, severity, self.decided, self.validity)
 
     def onto(self, draft: Decision) -> Decision:
         return draft.model_copy(

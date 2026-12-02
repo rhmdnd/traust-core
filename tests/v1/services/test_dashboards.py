@@ -4,6 +4,8 @@ and the refusal of everything the catalog does not serve."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -353,7 +355,7 @@ def test_the_grant_constrains_the_estate_walk_before_the_dedup(backend: str, tmp
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
 def test_validity_separates_a_refuted_claim_from_a_not_affected_finding(
-    backend: str, tmp_path
+    backend: str, tmp_path: Path
 ) -> None:
     """Both land in the false_positive state; the stamped validity tells them apart, so an FP
     rate counts refuted claims only."""

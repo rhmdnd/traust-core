@@ -10,6 +10,7 @@ import sqlalchemy as sa
 from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
 from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.findings import Finding
+from traust_core.v1.models.vocabulary import Validity
 from traust_core.v1.repositories.tables import (
     TRAUST,
     MutableRecordRepository,
@@ -78,7 +79,7 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         state: str,
         severity: str | None,
         decided: bool,
-        validity: str | None,
+        validity: Validity | None,
     ) -> None:
         """Write the fold's state, effective severity, decided and validity onto the row."""
         ...
@@ -94,7 +95,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
         state: str,
         severity: str | None,
         decided: bool,
-        validity: str | None,
+        validity: Validity | None,
     ) -> None:
         # the projection columns stay off the Finding model: a table clause of just them
         current = sa.table(
@@ -113,7 +114,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
                 current_state=state,
                 current_severity=severity,
                 current_decided=decided,
-                current_validity=validity,
+                current_validity=validity.value if validity is not None else None,
             )
         )
         self._execute(f"stamp finding {finding_id}", stmt)
