@@ -74,9 +74,14 @@ class GovulncheckAnalyzer:
         workspace = request.checkout()
         run = self._process.run([self.name, "-json", "-C", str(workspace), "./..."], check=False)
         records = list(govulncheck_records(run.stdout.decode(errors="replace")))
-        if failure := scan_failure(run.returncode, run.stderr.decode(errors="replace")):
+        stderr = run.stderr.decode(errors="replace")
+        if failure := scan_failure(run.returncode, stderr):
             # The config record alone is not a scan: a run that did not finish is no evidence.
             raise ServiceError(failure)
+        if run.returncode != 0 and not records:
+            # An exit that reports findings (3) with no records on stdout is no scan either.
+            tail = stderr.strip()[-300:] or "no stderr"
+            raise ServiceError(f"govulncheck exited {run.returncode} with no output: {tail}")
         reach, trace = govulncheck_reach(records, query)
         hidden = reach != ImpactGovulncheck.SYMBOL_REACHABLE and any_file_matches(
             workspace, (".go",), _HIDDEN_EDGES
