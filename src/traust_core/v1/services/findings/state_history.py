@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from traust_core.v1.models.findings import Decision, Disposition, Occurrence, finding_state, kind_of
-from traust_core.v1.models.vocabulary import DispositionAssurance, Severity
+from traust_core.v1.models.vocabulary import DispositionAssurance, Severity, Validity
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings.cvss import selection
@@ -40,11 +40,13 @@ class Folded:
     decided: bool
     proven: bool
     unverified: bool
+    validity: Validity | None
 
     def onto_finding(self, uow: TraustUnitOfWork, finding_id: UUID) -> None:
         """The finding's current answer: what dashboards read, stamped from this fold."""
         severity = self.severity.value if self.severity is not None else None
-        uow.findings.stamp_current(finding_id, self.state, severity, self.decided)
+        validity = self.validity.value if self.validity is not None else None
+        uow.findings.stamp_current(finding_id, self.state, severity, self.decided, validity)
 
     def onto(self, draft: Decision) -> Decision:
         return draft.model_copy(
@@ -116,6 +118,7 @@ def fold(
         proven=disposition is not None
         and disposition.assurance == DispositionAssurance.EXECUTION_PROVEN,
         unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
+        validity=disposition.validity if disposition is not None else None,
     )
 
 
@@ -171,8 +174,8 @@ def restamp_all(
     repository_ids: Collection[UUID],
     cvss: AdvisoryCvssReader | None = None,
 ) -> int:
-    """Stamp every finding's current answer from the fold: data channel 0002's one-time
-    upgrade path - remove with that entry once every store has applied it."""
+    """Stamp every finding's current answer from the fold: data channels 0002 and 0003's
+    one-time upgrade path - remove with those entries once every store has applied them."""
     stamped = 0
     for (
         finding_id,

@@ -123,6 +123,8 @@ def _finding_current_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -
 ENTRIES: tuple[DataMigration, ...] = (
     DataMigration("0001_state_projection_backfill", _state_projection_backfill),
     DataMigration("0002_finding_current_backfill", _finding_current_backfill),
+    # the same restamp, run again: the stamp now carries the validity (contracts 0006)
+    DataMigration("0003_finding_current_validity_backfill", _finding_current_backfill),
 )
 
 

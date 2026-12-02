@@ -73,9 +73,14 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         ...
 
     def stamp_current(
-        self, finding_id: UUID, state: str, severity: str | None, decided: bool
+        self,
+        finding_id: UUID,
+        state: str,
+        severity: str | None,
+        decided: bool,
+        validity: str | None,
     ) -> None:
-        """Write the fold's state, effective severity and decided onto the finding's row."""
+        """Write the fold's state, effective severity, decided and validity onto the row."""
         ...
 
 
@@ -84,7 +89,12 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
     record = Finding
 
     def stamp_current(
-        self, finding_id: UUID, state: str, severity: str | None, decided: bool
+        self,
+        finding_id: UUID,
+        state: str,
+        severity: str | None,
+        decided: bool,
+        validity: str | None,
     ) -> None:
         # the projection columns stay off the Finding model: a table clause of just them
         current = sa.table(
@@ -93,12 +103,18 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
             sa.column("current_state", sa.Text),
             sa.column("current_severity", sa.Text),
             sa.column("current_decided", sa.Boolean),
+            sa.column("current_validity", sa.Text),
             schema=self.table.schema,
         )
         stmt = (
             sa.update(current)
             .where(current.c.id == finding_id)
-            .values(current_state=state, current_severity=severity, current_decided=decided)
+            .values(
+                current_state=state,
+                current_severity=severity,
+                current_decided=decided,
+                current_validity=validity,
+            )
         )
         self._execute(f"stamp finding {finding_id}", stmt)
 

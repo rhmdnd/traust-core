@@ -24,6 +24,7 @@ FACTS = sa.text(
       SELECT f.id, f.repository_id,
         f.current_state AS state,
         f.current_severity AS severity,
+        f.current_validity AS validity,
         f.category
       FROM traust.finding f)
     """
@@ -57,6 +58,11 @@ QUERIES = (
         f" AND {GRANTED} LIMIT 10",
     ),
     ("open by category, the grant", CATEGORY_OF_OPEN.format(where=GRANTED)),
+    (
+        "false positives by validity, the grant",
+        f"SELECT validity, count(*) FROM facts WHERE state='false_positive' AND {GRANTED}"
+        " GROUP BY 1",
+    ),
 )
 
 
