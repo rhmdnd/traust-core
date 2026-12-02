@@ -404,3 +404,30 @@ def test_a_failed_advisory_is_never_looked_up_again(
     by_alias = [match("4.17.21", advisory=GHSA)]
     [result] = service.adjudicate(head, by_alias, unanalysed=[broken, CVE]).results
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
+
+
+@pytest.mark.parametrize(
+    ("a", "b"), [("v1.2.3", "1.2.3"), ("go1.21.3", "1.21.3"), ("go1.21.3", "v1.21.3")]
+)
+def test_go_spells_one_release_several_ways(a: str, b: str) -> None:
+    from traust_core.v1.services.exposure import _same_version
+
+    assert _same_version(Version(a), Version(b), Ecosystem.GO)
+    assert not _same_version(Version(a), Version(b), Ecosystem.NPM)
+
+
+def test_a_go_pins_verdict_is_found_however_the_analysis_spelled_its_version() -> None:
+    from traust_core.v1.services.exposure import _pin_record
+
+    row: Any = object()
+    recorded: Any = {("go", "golang.org/x/net", "0.17.0"): row}
+    assert _pin_record(Ecosystem.GO, "golang.org/x/net", "v0.17.0", recorded) is row
+    assert _pin_record(Ecosystem.GO, "golang.org/x/net", "v0.18.0", recorded) is None
+
+
+def test_scanners_are_cited_in_one_order_whatever_order_they_arrived_in(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    [result] = service.adjudicate(head, [match(scanner=MatchScanner.GRYPE), match()]).results
+    assert result.scanners == (MatchScanner.OSV, MatchScanner.GRYPE)

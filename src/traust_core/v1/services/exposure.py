@@ -2003,7 +2003,8 @@ class ExposureService:
         eco = first.ecosystem
         name = package_name(eco, first.module)
         version = first.installed_version
-        scanners = tuple(dict.fromkeys(m.scanner for m in members))
+        # in the enum's order, whatever order the scanners' outputs arrived in
+        scanners = tuple(s for s in MatchScanner if any(m.scanner is s for m in members))
         cited = ", ".join(str(s) for s in scanners)
         statement = _statements(record).get((eco, name)) if record is not None else None
         dependency = MatchDependency(
@@ -3453,7 +3454,8 @@ def _version_token(version: str, ecosystem: Ecosystem) -> str:
     """An installed version as one release: its exact text, but for Go's optional `v` (the
     SBOM keeps it, OSV drops it). Never an ordering key: that drops an OS package's release
     suffix, which names a different build."""
-    return version.removeprefix("v") if ecosystem == Ecosystem.GO else version
+    # the standard library's `go1.21.3` names release 1.21.3 too
+    return version.removeprefix("v").removeprefix("go") if ecosystem == Ecosystem.GO else version
 
 
 def _same_version(a: Version, b: Version, ecosystem: Ecosystem) -> bool:
@@ -3473,8 +3475,22 @@ def _statements(record: AdvisoryRecord) -> dict[tuple[Ecosystem, str], AffectedP
 def _pin_record(
     ecosystem: Ecosystem, name: str, version: str, recorded: Mapping[_Member, _Recorded]
 ) -> _Recorded | None:
-    """The verdict recorded for exactly this package and version at the ref."""
-    return recorded.get((str(ecosystem), package_name(ecosystem, name), version))
+    """The verdict recorded for this package and version at the ref: the exact text, else the
+    same release spelled otherwise (Go's optional `v`)."""
+    key = (str(ecosystem), package_name(ecosystem, name))
+    exact = recorded.get((*key, version))
+    if exact is not None or ecosystem != Ecosystem.GO:
+        return exact
+    return next(
+        (
+            row
+            for (r_eco, r_name, r_version), row in recorded.items()
+            if (r_eco, r_name) == key
+            and r_version is not None
+            and _same_version(Version(r_version), Version(version), ecosystem)
+        ),
+        None,
+    )
 
 
 def _unproven(ecosystems: Collection[Ecosystem], held: Collection[Ecosystem]) -> list[str]:

@@ -14,7 +14,6 @@ from traust_core.v1.models.dependencies import (
     MatchLead,
     MatchScanner,
     ScannerMatch,
-    is_advisory_identifier,
     scanner_candidate,
     split_candidates,
 )
@@ -90,21 +89,19 @@ def scanner_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead
         artifact, vuln = match_parts(match)
         raw_id, purl = text(vuln.get("id")), text(artifact.get("purl"))
         parsed = Purl.try_parse(purl or "")
-        # a Maven purl without its group names no artifact
+        # a Maven purl without its group names no artifact; a missing version is its own reason
         identified = (
             parsed is not None
             and parsed.ecosystem is not None
-            and bool(parsed.version)
             and (parsed.ecosystem != Ecosystem.MAVEN or bool(parsed.namespace))
         )
-        matched = identified and bool(raw_id) and is_advisory_identifier(raw_id or "")
         found.append(
             scanner_candidate(
                 MatchScanner.GRYPE,
                 raw_id,
                 parsed.ecosystem if parsed else None,
                 parsed.package_id if parsed else text(artifact.get("name")) or purl,
-                parsed.version if parsed and matched else text(artifact.get("version")),
+                (parsed.version if parsed else None) or text(artifact.get("version")),
                 identified=identified,
             )
         )

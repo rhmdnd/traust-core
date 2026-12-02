@@ -171,3 +171,27 @@ def test_the_dedupes_grype_input_feeds_the_adjudicators_matches() -> None:
         ("PyPI", "requests"),
         ("Go", "golang.org/x/net"),
     ]
+
+
+def test_a_grype_lead_keeps_the_purls_version_and_names_a_missing_one() -> None:
+    from traust_core.v1.models.dependencies import LeadReason
+
+    doc = {
+        "matches": [
+            {  # an advisory id Core doesn't model: the purl still states the version
+                "artifact": {"purl": "pkg:npm/lodash@4.17.20"},
+                "vulnerability": {"id": "RHSA-2026:0001"},
+            },
+            {  # a readable OS package without a version
+                "artifact": {"purl": "pkg:rpm/redhat/openssl"},
+                "vulnerability": {"id": "CVE-2026-9998"},
+            },
+        ]
+    }
+    matches, (unmodelled, versionless) = grype.scanner_matches(doc)
+    assert matches == []
+    assert (unmodelled.declared_version, unmodelled.reason) == (
+        "4.17.20",
+        LeadReason.ADVISORY_ID_UNMODELLED,
+    )
+    assert (versionless.module, versionless.reason) == ("openssl", LeadReason.NO_INSTALLED_VERSION)
