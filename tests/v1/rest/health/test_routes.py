@@ -7,3 +7,50 @@ def test_healthz_answers_without_auth_and_carries_a_request_id(client: TestClien
     response = client.get("/v1/healthz")
     assert (response.status_code, response.json()) == (200, {"status": "ok"})
     assert len(response.headers["X-Request-ID"]) == 32
+
+
+def test_readyz_reports_ready_when_the_dependencies_answer(client: TestClient) -> None:
+    response = client.get("/v1/readyz")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ready",
+        "checks": {"config": "ok", "database": "ok", "object_store": "ok"},
+    }
+
+
+def test_readyz_reports_unavailable_when_the_database_is_down(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from traust_core.v1.rest.health import routes
+
+    def boom(_ctx: object) -> None:
+        raise RuntimeError("database unreachable")
+
+    monkeypatch.setattr(routes, "_check_database", boom)
+    response = client.get("/v1/readyz")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["status"] == "unavailable"
+    assert body["checks"]["database"] == "failed"
+    assert body["checks"]["config"] == "ok"
+    assert body["checks"]["object_store"] == "ok"
+    # the body never echoes the underlying error
+    assert "unreachable" not in response.text
+
+
+def test_readyz_reports_unavailable_when_the_object_store_is_unwritable(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from traust_core.v1.rest.health import routes
+
+    def boom(_ctx: object) -> None:
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(routes, "_check_object_store", boom)
+    response = client.get("/v1/readyz")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["checks"]["object_store"] == "failed"
+    assert body["checks"]["database"] == "ok"

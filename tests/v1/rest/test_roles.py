@@ -24,7 +24,7 @@ def test_every_route_belongs_to_exactly_one_role(context: Context) -> None:
     assert len(routes) > 50  # the real route list, not an empty one
     for method, path in routes:
         answering = [r for r in (Role.QUERY, Role.COMMAND, Role.OPS) if serves(r, path, method)]
-        shared = path in ("/v1/healthz", "/v1/whoami")
+        shared = path in ("/v1/healthz", "/v1/readyz", "/v1/whoami")
         assert len(answering) == (3 if shared else 1), (method, path, answering)
 
 
