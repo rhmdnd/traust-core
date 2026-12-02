@@ -254,6 +254,46 @@ def test_no_scan_output_is_a_tool_failure(repo: Path) -> None:
         G.scan(repo, safe_exec=safe_exec(fake), clock=FixedClock(NOW))
 
 
+LOAD_FAILURE = (
+    "govulncheck: Loading packages failed, possibly due to a mismatch between the Go version\n"
+    "used to build govulncheck and the Go version on PATH.\n"
+    "/go/src/math/rand/v2/rand.go:213:17: method must have no type parameters"
+)
+
+
+def test_a_run_that_printed_its_config_then_failed_is_not_a_clean_scan(repo: Path) -> None:
+    fake = FakeSafeExec(_pretty_stream(CONFIG), rc=1, err=LOAD_FAILURE)
+    with pytest.raises(
+        RuntimeError, match=r"(?s)did not finish \(exit 1\).*method must have no type"
+    ):
+        G.scan(repo, safe_exec=safe_exec(fake), clock=FixedClock(NOW))
+
+
+def test_a_finished_scan_with_no_findings_stays_clean(repo: Path) -> None:
+    fake = FakeSafeExec(_pretty_stream(CONFIG))
+    result = G.scan(repo, safe_exec=safe_exec(fake), clock=FixedClock(NOW))
+    assert result.findings == () and result.metadata.scanner_version == "v1.1.4"
+
+
+def test_exit_3_with_findings_parses_as_before(repo: Path) -> None:
+    fake = FakeSafeExec(_pretty_stream(CONFIG, OSV, SYMBOL_FINDING), rc=3)
+    [finding] = G.scan(repo, safe_exec=safe_exec(fake), clock=FixedClock(NOW)).findings
+    assert (finding.id, finding.category) == ("GO-2026-0001", "symbol_reachable")
+
+
+def test_the_failure_excerpt_is_bounded() -> None:
+    failure = G.scan_failure(2, "x" * 5000, findings=False)
+    assert failure is not None and failure.endswith("x" * 500) and "x" * 501 not in failure
+    assert G.scan_failure(0, "noise", findings=False) is None
+    assert G.scan_failure(3, "noise", findings=True) is None
+
+
+def test_exit_3_without_findings_is_not_a_finished_scan(repo: Path) -> None:
+    fake = FakeSafeExec(_pretty_stream(CONFIG), rc=3, err="stopped")
+    with pytest.raises(RuntimeError, match=r"did not finish \(exit 3\)"):
+        G.scan(repo, safe_exec=safe_exec(fake), clock=FixedClock(NOW))
+
+
 def test_parsed_candidates_feed_the_adjudicators_matches() -> None:
     _, cands = G.parse_stream(_pretty_stream(CONFIG, OSV, MODULE_FINDING, SYMBOL_FINDING))
     [match], leads = G.candidate_matches({"candidates": cands})

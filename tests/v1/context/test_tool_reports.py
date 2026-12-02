@@ -265,6 +265,23 @@ def test_govulncheck_without_a_config_record_is_a_runtime_error_and_a_plain_dir_
     assert reports._head(context(tmp_path), tmp_path) is None
 
 
+def test_govulncheck_that_printed_its_config_then_failed_is_an_error_not_zero_advisories(
+    tmp_path: Path, bindir: Path
+) -> None:
+    fake(
+        bindir,
+        "govulncheck",
+        "print(json.dumps({'config': {'scanner_name': 'govulncheck',"
+        " 'scanner_version': 'v1.7.0'}}))\n"
+        "print('govulncheck: Loading packages failed', file=sys.stderr); sys.exit(1)",
+    )
+    repo, _head = git_repo(tmp_path, {"go.mod": "module m\n"})
+    with pytest.raises(RuntimeError, match=r"did not finish \(exit 1\).*Loading packages failed"):
+        reports.govulncheck_report(
+            context(tmp_path), repo, timeout=60, binary="govulncheck", harness_version="x"
+        )
+
+
 GITLEAKS = """
 if args == ["version"]:
     print("8.30.1")

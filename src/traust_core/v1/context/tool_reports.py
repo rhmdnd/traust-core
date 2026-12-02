@@ -137,7 +137,7 @@ def govulncheck_report(
     ctx: Context, repo: Path, *, timeout: int, binary: str, harness_version: str
 ) -> Doc:
     """govulncheck's reachability candidates under the `go-scan` safe-exec profile; RuntimeError
-    when it printed no scan config."""
+    when it printed no scan config, or exited without finishing the scan."""
     rc, _out, err, tool, candidates = govulncheck.run_govulncheck(
         repo, timeout, binary, safe_exec=ctx.safe_exec
     )
@@ -145,6 +145,8 @@ def govulncheck_report(
         raise RuntimeError(
             f"govulncheck produced no scan output (exit {rc}):\n{err.strip()[:2000]}"
         )
+    if failure := govulncheck.scan_failure(rc, err, findings=bool(candidates)):
+        raise RuntimeError(failure)
     summary = {str(level): 0 for level in govulncheck.REACH_ORDER}
     for c in candidates:
         summary[c["reachability"]] += 1
