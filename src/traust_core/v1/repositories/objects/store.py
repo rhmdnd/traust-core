@@ -44,6 +44,10 @@ class ObjectStore(Protocol):
     def get(self, ref: ObjectRef) -> bytes: ...
     def stat(self, key: ObjectKey) -> ObjectRef: ...
     def exists(self, key: ObjectKey) -> bool: ...
+    def delete(self, key: ObjectKey) -> None:
+        """Remove the bytes at `key`; a key that is already gone is not an error."""
+        ...
+
     def list(self, prefix: str = "") -> Iterator[ObjectKey]: ...
 
 
@@ -116,6 +120,14 @@ class LocalObjectStore:
     def exists(self, key: ObjectKey) -> bool:
         return self._path(key).is_file()
 
+    def delete(self, key: ObjectKey) -> None:
+        # Silent on a missing key, like every object store's delete: a pass that lost a race
+        # reports nothing, and a re-run converges instead of failing.
+        try:
+            self._path(key).unlink(missing_ok=True)
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: delete {key} failed") from e
+
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:
         start = self._root / prefix
         for path in sorted(start.rglob("*")) if start.is_dir() else ():
@@ -149,6 +161,9 @@ class InMemoryObjectStore:
 
     def exists(self, key: ObjectKey) -> bool:
         return key in self._blobs
+
+    def delete(self, key: ObjectKey) -> None:
+        self._blobs.pop(key, None)
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:
         scope = f"{prefix.rstrip('/')}/" if prefix else ""

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,9 +13,12 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.rest.conftest import bearer, same_as_in_process
 from tests.v1.services.test_assessment_record import REPORT
 from traust_core.v1.context import Config, Context
+from traust_core.v1.providers.clock import FixedClock
+from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey
 from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpecs
 from traust_core.v1.services.identity import IdentityConfig
+from traust_core.v1.services.retention import ArtifactRetention
 
 
 @pytest.fixture(params=SQL_BACKENDS)
@@ -84,3 +88,28 @@ def test_artifact_operations_describe_native_metadata_and_unparsed_binary_conten
     assert content["responses"]["200"]["content"] == {
         "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
     }
+
+
+def test_a_pruned_document_keeps_its_metadata_and_its_content_is_a_clean_404(
+    context: Context, client: TestClient, engine: Engine
+) -> None:
+    """Retention deletes bytes, never rows: the door answers 404 on the content, not 500."""
+    publisher = context.artifact_publisher(PublishSpecs(PublishSpec(type(REPORT))))
+    published = publisher.publish_ref(REPORT)
+    row = publisher.metadata(published.id)
+    assert row.created_at is not None
+    window = timedelta(days=3)
+    pruned = ArtifactRetention(
+        context.object_store,
+        SqlTraustUnitOfWork(engine),
+        FixedClock(row.created_at + timedelta(seconds=1) + window),
+        {row.kind: window},
+    ).prune(row.kind)
+    assert pruned is not None and pruned.deleted == 1
+
+    metadata = client.get(f"/v1/artifacts/{published.id}", headers=bearer(context))
+    assert metadata.status_code == 200, metadata.text
+    assert metadata.json()["digest"] == row.digest
+    content = client.get(f"/v1/artifacts/{published.id}/content", headers=bearer(context))
+    assert content.status_code == 404, content.text
+    assert content.headers["content-type"] == "application/problem+json"

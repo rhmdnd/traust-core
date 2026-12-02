@@ -163,6 +163,7 @@ from traust_core.v1.repositories import (
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.sql import Dialect
 from traust_core.v1.repositories.tables import TableFactory
+from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -261,6 +262,7 @@ from traust_core.v1.services.remediation import (
 from traust_core.v1.services.remediation_scheduling import RemediationSchedulingService
 from traust_core.v1.services.repo_checkout import RepoCheckoutService
 from traust_core.v1.services.reporting import ReportingService
+from traust_core.v1.services.retention import ArtifactRetention
 from traust_core.v1.services.validation import ValidationRecords, ValidationService
 
 U = TypeVar("U", bound=UnitOfWork)
@@ -787,6 +789,12 @@ class Context:
 
     def artifact_publisher(self, specs: PublishSpecs) -> ArtifactPublisher:
         return ArtifactPublisher(specs, self.object_store, SqlTraustUnitOfWork(self.database))
+
+    def retention(self, uow: AssessmentsUnitOfWork) -> ArtifactRetention | None:
+        """The configured artifact retention; None when traust.yaml sets no window."""
+        if not (windows := self.config.retention.artifacts):
+            return None
+        return ArtifactRetention(self.object_store, uow, self.clock, windows)
 
     def services(self) -> Services:
         return self._wire(SqlTraustUnitOfWork(self.database), PortfolioPolicy())

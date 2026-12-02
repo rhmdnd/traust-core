@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 import boto3
@@ -491,3 +492,42 @@ def test_a_config_that_is_not_utf8_is_a_config_error(tmp_path: Path) -> None:
     cause = raised.value.__cause__
     assert cause is not None and "UnicodeDecodeError at byte" in str(cause)
     assert "0xff" not in str(cause)  # the position, never the byte
+
+
+def test_retention_windows_parse_into_durations(tmp_path: Path) -> None:
+    config = Config.from_home(
+        _home(
+            tmp_path,
+            "retention:\n  artifacts:\n    repo-liveness: 7d\n    insight-builds: 3d\n"
+            "    session-task: 90m\n    code-facts: 12h\n",
+        )
+    )
+    assert config.retention.artifacts == {
+        "repo-liveness": timedelta(days=7),
+        "insight-builds": timedelta(days=3),
+        "session-task": timedelta(minutes=90),
+        "code-facts": timedelta(hours=12),
+    }
+
+
+def test_no_retention_section_keeps_every_kind_forever(tmp_path: Path) -> None:
+    assert Config.from_home(_home(tmp_path, "")).retention.artifacts == {}
+    assert Config().retention.artifacts == {}
+
+
+def test_a_malformed_window_is_located_and_never_echoed(tmp_path: Path) -> None:
+    home = _home(tmp_path, "retention:\n  artifacts:\n    repo-liveness: 7 weeks\n")
+    with pytest.raises(ConfigError) as raised:
+        Config.from_home(home)
+    message = str(raised.value)
+    assert "line 3" in message
+    assert "7 weeks" not in message
+
+
+def test_a_kind_no_artifact_type_has_is_refused_without_echoing_the_key(tmp_path: Path) -> None:
+    home = _home(tmp_path, "retention:\n  artifacts:\n    pasted-credential-name: 7d\n")
+    with pytest.raises(ConfigError) as raised:
+        Config.from_home(home)
+    message = str(raised.value)
+    assert "names 1 kind(s) no artifact type has" in message
+    assert "pasted-credential-name" not in message

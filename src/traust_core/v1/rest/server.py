@@ -9,6 +9,7 @@ from pathlib import Path
 
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.serve import hand_config, handed_config
+from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
 _REST_EXTRA = {"fastapi", "starlette", "uvicorn"}
 _UNTRUSTED = "this config does not trust its local issuer: set identity.trust_local: true"
@@ -24,6 +25,9 @@ def main(argv: list[str] | None = None) -> None:
     config = Config.from_file(args.config) if args.config else Config()
     if args.command == "token":
         print(_token(config, args.identity, machine=args.machine))
+        return
+    if args.command == "sweep":
+        _sweep(config)
         return
     try:
         import uvicorn
@@ -81,6 +85,21 @@ def _worker_app():
     return _app(Config.from_file(path) if path else Config(), path)
 
 
+def _sweep(config: Config) -> None:
+    """The one-shot retention pass: what traust.yaml's windows expire, now. Run it from the
+    scheduler that owns the cadence; nothing in core sweeps on a timer."""
+    context = Context(config)
+    context.configure_logging()
+    retention = context.retention(context.unit_of_work(SqlTraustUnitOfWork))
+    if retention is None:
+        raise SystemExit("traust.yaml sets no retention.artifacts window: nothing to sweep")
+    for pruned in retention.sweep().kinds:
+        print(
+            f"{pruned.kind}: deleted {pruned.deleted} document(s) older than {pruned.window}, "
+            f"kept {pruned.retained} still referenced, {pruned.unreadable} unreadable"
+        )
+
+
 def _rate_card(config_path: Path | None) -> Path | None:
     """The model registry beside the served traust.yaml, when the deployment ships one; the
     registry is a config-home file, not a traust.yaml key."""
@@ -113,4 +132,7 @@ def _parser() -> argparse.ArgumentParser:
     token = commands.add_parser("token", help="print a token from this server's local issuer")
     token.add_argument("identity", help="a person's email, or a runner's name with --machine")
     token.add_argument("--machine", action="store_true", help="a machine (runner) identity")
+    commands.add_parser(
+        "sweep", help="delete the artifact bytes traust.yaml's retention windows expire"
+    )
     return parser

@@ -117,3 +117,30 @@ def test_list_by_prefix(store: ObjectStore) -> None:
     store.put(ObjectKey.parse("b/y.json"), b"2")
     assert [str(k) for k in store.list("a")] == ["a/x.json"]
     assert len(list(store.list())) == 2
+
+
+def test_delete_removes_the_bytes_and_a_missing_key_is_not_an_error(store: ObjectStore) -> None:
+    store.put(KEY, b"bytes")
+    store.delete(KEY)
+    assert not store.exists(KEY)
+    with pytest.raises(NotFoundError):
+        store.stat(KEY)
+    store.delete(KEY)  # already gone: a pass that lost a race reports nothing
+
+
+def test_delete_leaves_its_siblings_and_a_re_put_round_trips(store: ObjectStore) -> None:
+    store.put(KEY, b"kept")
+    store.put(ObjectKey.parse("reports/org/repo/other.json"), b"removed")
+    store.delete(ObjectKey.parse("reports/org/repo/other.json"))
+    assert store.get(store.stat(KEY)) == b"kept"
+    ref = store.put(KEY, b"again")
+    assert store.get(ref) == b"again"
+
+
+def test_local_delete_keeps_the_directory_tree(tmp_path: Path) -> None:
+    store = LocalObjectStore(tmp_path)
+    key = ObjectKey.parse("artifacts/repo-liveness/snapshot.json")
+    store.put(key, b"{}")
+    store.delete(key)
+    assert (tmp_path / "artifacts/repo-liveness").is_dir()
+    assert list(store.list("artifacts")) == []

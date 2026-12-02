@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Literal
@@ -14,6 +16,7 @@ import yaml
 from traust_core.v1 import contracts
 from traust_core.v1.context.redaction import load_yaml_config, locate
 from traust_core.v1.errors import ConfigError
+from traust_core.v1.models.artifacts import ARTIFACT_TYPES
 from traust_core.v1.models.compliance import DocsTarget
 from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS
 from traust_core.v1.models.operations import (
@@ -347,6 +350,35 @@ class RecordingConfig(_Model):
         return self
 
 
+_WINDOW = re.compile(r"^([1-9][0-9]*)([mhd])$")
+_WINDOW_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
+
+
+def _window(value: object) -> object:
+    """`7d`/`24h`/`30m` as a timedelta: traust.yaml's duration vocabulary (the pack's)."""
+    if isinstance(value, str) and (matched := _WINDOW.fullmatch(value)):
+        return timedelta(**{_WINDOW_UNITS[matched[2]]: int(matched[1])})
+    return value
+
+
+RetentionWindow = Annotated[timedelta, pydantic.BeforeValidator(_window)]
+
+
+class RetentionConfig(_Model):
+    """How long each artifact kind's bytes are kept; a kind absent here is kept forever."""
+
+    artifacts: dict[str, RetentionWindow] = pydantic.Field(default_factory=dict)
+
+    @pydantic.field_validator("artifacts")
+    @classmethod
+    def _known_kinds(cls, value: dict[str, timedelta]) -> dict[str, timedelta]:
+        # Never the key itself: a value pasted into the file as a key stays out of the error.
+        unknown = len(set(value) - {artifact.schema for artifact in ARTIFACT_TYPES})
+        if unknown:
+            raise ValueError(f"retention.artifacts names {unknown} kind(s) no artifact type has")
+        return value
+
+
 _PATH_FIELDS = (
     "workspace",
     "analysis_results",
@@ -369,6 +401,7 @@ class Config(_Model):
     home: Path = pydantic.Field(default_factory=lambda: Path.home() / ".traust")
     database: DatabaseConfig = DatabaseConfig()
     artifacts: ArtifactsConfig = ArtifactsConfig()
+    retention: RetentionConfig = RetentionConfig()
     process: ProcessConfig = ProcessConfig()
     http: HttpConfig = HttpConfig()
     logging: LoggingConfig = LoggingConfig()
