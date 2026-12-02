@@ -1974,7 +1974,9 @@ class ExposureService:
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
         # one bucket per package pin; within it, a match joins the group sharing an advisory name
         buckets: dict[tuple[Ecosystem, str, str], list[tuple[set[str], int]]] = {}
-        for match in matches:
+        # canonical order: the same matches give the same bytes whatever order the scanners
+        # emitted them in (a re-recorded run must be byte-identical: `recorded_order`)
+        for match in sorted(matches, key=_match_key):
             if match.advisory not in records:
                 records[match.advisory] = (
                     self._known_advisory(match.advisory)
@@ -2017,7 +2019,9 @@ class ExposureService:
                 )
             results.append(result)
         return MatchAdjudications(
-            repository_ref_id=repository_ref_id, results=tuple(results), leads=tuple(leads)
+            repository_ref_id=repository_ref_id,
+            results=tuple(sorted(results, key=_result_key)),
+            leads=tuple(sorted(leads, key=_lead_key)),
         )
 
     def _adjudicated(
@@ -2044,11 +2048,7 @@ class ExposureService:
             fixed_version=statement.fixed_in(version) if statement else None,
         )
         aliases = (
-            tuple(
-                dict.fromkeys(
-                    a for a in (record.identifier, *record.aliases) if a != dependency.advisory
-                )
-            )
+            tuple(sorted({*record.aliases, record.identifier} - {dependency.advisory}))
             if record is not None
             else ()
         )
@@ -2311,7 +2311,7 @@ class ExposureService:
                         in_range=package.affects(version),
                     )
                 )
-        return tuple(statements)
+        return tuple(sorted(statements, key=lambda s: (s.advisory, s.source, s.vulnerable_range)))
 
     def _answers(
         self,
@@ -3474,6 +3474,32 @@ def _joined(a: AffectedPackage, b: AffectedPackage) -> AffectedPackage:
 def _names(record: AdvisoryRecord | None, advisory: AdvisoryIdentifier) -> set[str]:
     """Every name one match's advisory goes by: the record's identifier and aliases."""
     return {advisory} | (advisory_ids(record) if record is not None else set())
+
+
+def _match_key(match: ScannerMatch) -> tuple[str, ...]:
+    """A scanner match's place in the canonical order: package pin, then advisory and scanner."""
+    eco = match.ecosystem
+    name = package_name(eco, match.module)
+    return (str(eco), name, match.installed_version, match.advisory, match.module, match.scanner)
+
+
+def _result_key(result: MatchAdjudication) -> tuple[str, ...]:
+    """A result's place in the canonical order: ecosystem, package, installed version, advisory."""
+    dep = result.dependency
+    name = package_name(dep.ecosystem, dep.module)
+    return (str(dep.ecosystem), name, dep.installed_version, dep.advisory)
+
+
+def _lead_key(lead: MatchLead) -> tuple[str, ...]:
+    return (
+        str(lead.ecosystem or ""),
+        lead.module or "",
+        lead.declared_version or "",
+        lead.advisory or "",
+        lead.scanner,
+        lead.reason,
+        lead.version_basis or "",
+    )
 
 
 def _version_token(version: str, ecosystem: Ecosystem) -> str:

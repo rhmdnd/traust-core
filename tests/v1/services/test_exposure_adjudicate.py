@@ -208,11 +208,12 @@ def test_matches_correlate_across_scanners_and_version_spellings(
         head,
         [match(), match("4.17.20", MatchScanner.GRYPE), match("4.17.19")],
     ).results
+    # canonical order: ecosystem, package, installed version, advisory
     assert [r.scanners for r in results] == [
-        (MatchScanner.OSV, MatchScanner.GRYPE),
         (MatchScanner.OSV,),
+        (MatchScanner.OSV, MatchScanner.GRYPE),
     ]
-    assert results[1].gap is ImpactState.COVERAGE_UNKNOWN  # the SBOM holds 4.17.20, not .19
+    assert results[0].gap is ImpactState.COVERAGE_UNKNOWN  # the SBOM holds 4.17.20, not .19
 
 
 def test_an_advisory_its_source_does_not_know_is_a_finding(engine: Engine, tmp_path: Path) -> None:
@@ -444,3 +445,41 @@ def test_a_read_only_adjudication_keeps_nothing_and_still_reads_the_analyses(
     artifact = record(service, head, "4.17.20", govulncheck=ImpactGovulncheck.SYMBOL_REACHABLE)
     [after] = service.adjudicate(head, [match()], read_only=True).results
     assert after.dependency.impact_artifact == str(artifact)  # a kept advisory's analysis
+
+
+def test_the_same_matches_in_any_order_give_byte_identical_results(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # a re-recorded run must be byte-identical (`artifact_publishing.recorded_order`)
+    import random
+
+    from traust_core.v1.models.dependencies import LeadReason, MatchLead
+
+    service, head = scanned(engine, tmp_path, BOTH, TWO)
+    left_pad = match("1.3.0").model_copy(update={"module": "left-pad"})
+    matches = [
+        match(),
+        match(scanner=MatchScanner.GRYPE),
+        match("4.17.19"),
+        left_pad,
+        left_pad.model_copy(update={"scanner": MatchScanner.GRYPE}),
+        match(advisory=AdvisoryIdentifier("CVE-2026-9999")),
+    ]
+    leads = [
+        MatchLead(
+            advisory=a,
+            ecosystem=Ecosystem.NPM,
+            module=m,
+            declared_version="1.0",
+            version_basis="manifest-floor",
+            reason=LeadReason.NO_INSTALLED_VERSION,
+            scanner=MatchScanner.OSV,
+        )
+        for a, m in (("GHSA-b", "qs"), ("GHSA-a", "minimist"), ("GHSA-a", "qs"))
+    ]
+    first = service.adjudicate(head, matches, leads).model_dump_json()
+    shuffle = random.Random(7)
+    for _ in range(5):
+        shuffle.shuffle(matches)
+        shuffle.shuffle(leads)
+        assert service.adjudicate(head, matches, leads).model_dump_json() == first
