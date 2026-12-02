@@ -29,7 +29,7 @@ def _is_not_citation(link: str) -> bool:
     return bool(re.search(r"(?:^|[/\s])n/a(?:$|[/\s])", lower))
 
 
-_DISMISSALS = {"false_positive", "hardening"}
+_DISMISSALS = {"false_positive", "not_affected", "hardening"}
 
 
 class VerdictCitations:

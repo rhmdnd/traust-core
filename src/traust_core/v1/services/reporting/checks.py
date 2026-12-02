@@ -819,6 +819,14 @@ def cross_validate_triage(report: Report, result: ReportValidation) -> None:
     for key, actual in declared.items():
         if summary.get(key) != actual:
             result.error(f"summary.{key}: declared {summary.get(key)}, but findings show {actual}")
+    # optional (contracts: triage documents written before the verdict omit it), so it only
+    # reconciles when stated; a not_affected verdict never counts as a false positive
+    not_affected = verdicts.get("not_affected", 0)
+    if "not_affected" in summary and summary["not_affected"] != not_affected:
+        result.error(
+            f"summary.not_affected: declared {summary['not_affected']}, "
+            f"but findings show {not_affected}"
+        )
 
     sev_actual = Counter(
         str(f.get("severity", "")).lower()
@@ -859,6 +867,14 @@ def cross_validate_triage(report: Report, result: ReportValidation) -> None:
                 f"{fid}: verdict 'false_positive' with empty refute_reasons — "
                 "refutation requires evidence"
             )
+        if verdict == "not_affected":
+            if not (f.get("rationale") or "").strip():
+                result.error(
+                    f"{fid}: verdict 'not_affected' without a rationale — "
+                    "the bound evidence that the issue does not apply must be stated"
+                )
+            if rule_s is not None:
+                result.error(f"{fid}: verdict 'not_affected' carries no exclusion rule")
 
         if verdict == "undetermined":
             conf = f.get("confidence")
@@ -888,8 +904,9 @@ def cross_validate_triage(report: Report, result: ReportValidation) -> None:
 
         # a warning: noise-tolerance policies may legitimately override a split vote
         vb = f.get("vote_breakdown")
-        if isinstance(vb, dict) and verdict in ("true_positive", "hardening", "false_positive"):
-            countable = {k: vb.get(k, 0) for k in ("true_positive", "hardening", "false_positive")}
+        voted = ("true_positive", "hardening", "false_positive", "not_affected")
+        if isinstance(vb, dict) and verdict in voted:
+            countable = {k: vb.get(k, 0) for k in voted}
             total = sum(countable.values())
             if total:
                 expected_verdict = "hardening" if weakness else verdict

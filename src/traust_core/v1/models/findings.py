@@ -286,10 +286,11 @@ class FindingSetFilter(Model):
 
     The keep rule mirrors the classification SCI's worklist derived per row before the
     push-down (its coreExposureClass, the same policy the SDK's current_finding_detail
-    view states): false_positive and hardening are validity states, closed is an
-    affirmative resolution, everything else is open. A severity set matches the view's
-    effective severity — a finding without one matches no severity cut, exactly as a
-    consumer mapping the view onto a row with no effective severity kept it out."""
+    view states): false_positive (either refutation) and hardening are validity states,
+    closed is an affirmative resolution, everything else is open. A
+    severity set matches the view's effective severity — a finding without one matches no
+    severity cut, exactly as a consumer mapping the view onto a row with no effective
+    severity kept it out."""
 
     repository_ids: tuple[UUID, ...]
     as_of: datetime | None = None
@@ -309,8 +310,10 @@ class FindingSetFilter(Model):
 class FindingExposure(StrEnum):
     """The census classification a cross-repository worklist cuts by (see
     `FindingSetFilter`): the worklist's exposure vocabulary, which is narrower than
-    `FindingState` — the worklist's "closed" merges resolved and risk_accepted, and its
-    "open" keeps everything not affirmatively closed, including `not_affected`."""
+    `FindingState` — the worklist's "closed" merges resolved and risk_accepted, its
+    "false_positive" holds both refutations (false_positive and not_affected, whose
+    validities stay distinct), and its "open" keeps everything not closed by a
+    judgement."""
 
     OPEN = "open"
     HARDENING = "hardening"
@@ -349,8 +352,9 @@ class FindingRollup(Model):
     hardening: int
     accepted: int
     resolved: int
-    false_positives: int
+    false_positives: int  # the claim was wrong
     open_by_severity: Mapping[ScannerSeverity, int]
+    not_affected: int = 0  # a real issue judged inapplicable here (contracts: rollup category)
 
 
 class VerifiedFixMtta(Model):
@@ -977,7 +981,11 @@ _JUDGEMENTS = {
     "resolution": frozenset(DispositionResolution),
     "severity": frozenset(Severity),
 }
-_CLOSED_VALIDITY = frozenset({Validity.FALSE_POSITIVE, "not_affected"})
+# the two refutations: the claim is wrong (false_positive), or a real issue does not apply
+# here (not_affected). Both close a finding, take the same evidence and the same review gate;
+# the validity stays distinct (contracts: validity, triage verdict)
+REFUTED_VALIDITY = frozenset({Validity.FALSE_POSITIVE, Validity.NOT_AFFECTED})
+_CLOSED_VALIDITY = REFUTED_VALIDITY
 # a verified claim: what makes a weakness a hardening finding rather than an identified one
 _AFFIRMED_VALIDITY = frozenset({Validity.CONFIRMED, Validity.TRUE_POSITIVE, Validity.CORRECTED})
 _CLOSED_RESOLUTION = frozenset(
@@ -1175,6 +1183,16 @@ def _strongest(statements: Sequence[_Statement], field: str) -> _Statement | Non
     return next(s for s in reversed(candidates) if s.strength == strength)
 
 
+def weighed_refutation(decisions: Sequence[Any]) -> Any | None:
+    """The refutation `Disposition.fold` weighs: among the ones it accepts (a person's, or an
+    auto-accepted machine one) the strongest evidence grade, latest within it; with none
+    accepted, the strongest of all refutations, so a machine-only refutation still has one."""
+    refutations = [s for s in _statements(decisions) if s.decision.validity in REFUTED_VALIDITY]
+    accepted = [s for s in refutations if s.human or s.decision.auto_accept_tier]
+    chosen = _strongest(accepted or refutations, "validity")
+    return chosen.decision if chosen else None
+
+
 def _on_line(said: Sequence[_Statement], lines: Mapping[UUID | None, bool]) -> list[_Statement]:
     resolving = [s for s in said if s.decision.resolution in _JUDGEMENTS["resolution"]]
     default = [s for s in resolving if lines.get(s.decision.id)]
@@ -1197,12 +1215,10 @@ def _admit_statement(
     if decision.occurred_at > now + FUTURE_LIMIT:
         raise ValidationError(f"occurred_at {decision.occurred_at} is more than a day ahead")
     said = _statements(history)
-    if decision.validity == Validity.FALSE_POSITIVE:
+    if decision.validity in REFUTED_VALIDITY:
         proven = any(s.strength == 0 and s.decision.validity == Validity.CONFIRMED for s in said)
         if proven and any(
-            s.human
-            and s.decision.validity == Validity.FALSE_POSITIVE
-            and s.decision.actor == actor.ref
+            s.human and s.decision.validity in REFUTED_VALIDITY and s.decision.actor == actor.ref
             for s in said
         ):
             raise ForbiddenError(
@@ -1241,32 +1257,38 @@ class Disposition(Model):
         `normalize`: how a decision's classifiers canonicalize — models by default, a
         census's narrow rows through the same crosswalk (`normalize_classifiers`)."""
         said = _statements(decisions, normalize)
-        fp, confirmed = Validity.FALSE_POSITIVE, Validity.CONFIRMED
+        confirmed = Validity.CONFIRMED
         valid = [s for s in said if s.decision.validity in _JUDGEMENTS["validity"]]
+        refuted = REFUTED_VALIDITY
         eligible = [
-            s for s in valid if s.decision.validity != fp or s.human or s.decision.auto_accept_tier
+            s
+            for s in valid
+            if s.decision.validity not in refuted or s.human or s.decision.auto_accept_tier
         ]
         chosen = _strongest(eligible, "validity")
         validity = chosen.decision.validity if chosen else None
         overridden = blocked = False
-        proof = _strongest([s for s in eligible if s.decision.validity != fp], "validity")
+        proof = _strongest([s for s in eligible if s.decision.validity not in refuted], "validity")
         if proof is not None and proof.strength == 0 and proof.decision.validity == confirmed:
-            human_fp = [s for s in valid if s.human and s.decision.validity == fp]
+            human_fp = [s for s in valid if s.human and s.decision.validity in refuted]
             overridden = any(s.at <= proof.at for s in human_fp)
             later = [s for s in human_fp if s.at > proof.at and s.strength == 0]
             if len({s.decision.actor for s in later}) >= 2:
-                validity, overridden = fp, False
+                # the latest refutation's own validity: false_positive or not_affected
+                # ties on occurrence time go to the later statement (history order)
+                latest = max(enumerate(later), key=lambda e: (e[1].at, e[0]))[1]
+                validity, overridden = latest.decision.validity, False
             else:
                 validity = confirmed
                 blocked = bool(later)
         seen = {s.decision.validity for s in valid}
-        conflict = {confirmed, fp} <= seen
+        conflict = confirmed in seen and bool(refuted & seen)
         awaiting = (
             any(
-                s.decision.validity == fp and not s.human and not s.decision.auto_accept_tier
+                s.decision.validity in refuted and not s.human and not s.decision.auto_accept_tier
                 for s in valid
             )
-            and validity != fp
+            and validity not in refuted
             and not any(s.human for s in valid)
             and not conflict
         )
@@ -1427,13 +1449,16 @@ class FindingView(Model):
 
     def exposure(self) -> str:
         """The census classification a cross-repository worklist cuts by: false_positive
-        and hardening are validity states, closed is an affirmative resolution
-        (resolved or risk accepted), everything else is open — including a finding no
-        decision has touched and one judged not_affected. This is the worklist's own
+        (with not_affected, the other refutation, in the same refuted bucket) and hardening
+        are validity states, closed is an affirmative resolution (resolved or risk accepted),
+        everything else is open — including a finding no decision has touched. This is the
+        worklist's own
         vocabulary (narrower than `state`, which separates accepted from resolved and
         folds weaknesses into hardening); `FindingSetFilter.keeps` narrows by it."""
         if self.disposition is not None:
-            if self.disposition.validity == Validity.FALSE_POSITIVE:
+            if self.disposition.validity in REFUTED_VALIDITY:
+                # the worklist's refuted bucket, as SCI's coreExposureClass and the state
+                # fold group them; the validity itself stays distinct
                 return "false_positive"
             if self.disposition.validity == Validity.HARDENING:
                 return "hardening"
@@ -1447,6 +1472,11 @@ class FindingView(Model):
     def state(self) -> FindingState:
         """The workflow state (`finding_state`): kind alone never decides."""
         return finding_state(self.finding.kind, self.disposition)
+
+    def is_not_affected(self) -> bool:
+        """Closed (state false_positive) as a real issue that does not apply here, not as a
+        wrong claim: counts that report false positives leave it out."""
+        return self.disposition is not None and self.disposition.validity == Validity.NOT_AFFECTED
 
 
 class FindingClock(Model):

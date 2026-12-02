@@ -35,6 +35,7 @@ from traust_core.v1.models.assessment import (
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.findings import (
     RATIONALE_MIN_LENGTH,
+    REFUTED_VALIDITY,
     AssessedJudgment,
     Decision,
     DecisionApprover,
@@ -124,6 +125,7 @@ _VALIDITY = {
     "true_positive": Validity.CONFIRMED,
     "hardening": Validity.CONFIRMED,
     "false_positive": Validity.FALSE_POSITIVE,
+    "not_affected": Validity.NOT_AFFECTED,
 }
 # NEED(hardening-weight): legacy recorded the category-aware risk weight (lambda) on each hardening
 # verdict; decision has no column for it, so it is not stored (rating reads it from config).
@@ -822,9 +824,14 @@ class FindingDecisions:
                 else None
             ),
             rationale=_rationale(verdict),
+            # not_affected has no auto-accept tier: the decision DDL keeps the tier to
+            # false_positive, so every machine not_affected waits for a person
             auto_accept_tier=validity == Validity.FALSE_POSITIVE
             and self._review.auto_accepts(
-                {k: getattr(votes, k) for k in ("true_positive", "hardening", "false_positive")}
+                {
+                    k: getattr(votes, k, 0) or 0
+                    for k in ("true_positive", "hardening", "false_positive", "not_affected")
+                }
                 if votes
                 else {},
                 verdict.confidence,
@@ -1060,7 +1067,7 @@ class FindingDecisions:
                     new_outcomes += created
                     reasons = list(outcome.review_reasons)
                     if decision is not None:
-                        if decision.validity == Validity.FALSE_POSITIVE:
+                        if decision.validity in REFUTED_VALIDITY:
                             reasons.append(ReviewReason.ANALYST_REVIEW)
                         if created:
                             appended.add(finding.repository_id)
@@ -1441,5 +1448,7 @@ def _rationale(verdict: Any) -> str:
         "false_positive": "(triage: refuted: "
         f"{', '.join(verdict.refute_reasons) or 'see rationale'}; "
         f"exclusion rule {verdict.exclusion_rule or 'none'})",
+        "not_affected": "(triage: not affected: a real issue that does not apply here, "
+        "on the bound evidence above)",
     }[verdict.verdict]
     return " ".join(p for p in ((verdict.rationale or "").strip(), why) if p)

@@ -896,3 +896,54 @@ def test_a_malformed_target_manifest_list_is_an_error_not_a_crash(
     }
     result = _run(check_metadata_target, report)
     assert any("manifest_paths" in e and error in e for e in result.errors)
+
+
+def _not_affected(rationale: str | None = "vendor statement: this release is not affected") -> Doc:
+    doc = valid_triage()
+    finding = doc["findings"][2]
+    finding.update(verdict="not_affected", refute_reasons=[], exclusion_rule=None)
+    votes = finding.get("vote_breakdown")
+    if isinstance(votes, dict):
+        finding["vote_breakdown"] = {**votes, "not_affected": votes.get("false_positive", 0)}
+        finding["vote_breakdown"]["false_positive"] = 0
+    if rationale is None:
+        finding.pop("rationale", None)
+    else:
+        finding["rationale"] = rationale
+    doc["summary"]["false_positives"] -= 1
+    doc["summary"]["not_affected"] = 1
+    return doc
+
+
+def test_a_not_affected_verdict_passes_and_never_counts_as_a_false_positive() -> None:
+    result = _run(cross_validate_triage, _not_affected())
+    assert (result.errors, result.warnings) == ([], [])
+
+
+def test_a_not_affected_verdict_against_its_votes_warns() -> None:
+    doc = _not_affected()
+    doc["findings"][2]["vote_breakdown"].update(not_affected=0, false_positive=3)
+    result = _run(cross_validate_triage, doc)
+    assert any("contradicts strict vote majority 'false_positive'" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (lambda d: d["findings"][2].pop("rationale"), "without a rationale"),
+        (
+            lambda d: d["findings"][2].__setitem__("exclusion_rule", "3"),
+            "carries no exclusion rule",
+        ),
+        (lambda d: d["summary"].__setitem__("not_affected", 2), "summary.not_affected"),
+        (
+            lambda d: d["summary"].update(false_positives=d["summary"]["false_positives"] + 1),
+            "summary.false_positives",
+        ),
+    ],
+)
+def test_not_affected_errors(change: Callable[[Doc], Any], expected: str) -> None:
+    doc = _not_affected()
+    change(doc)
+    result = _run(cross_validate_triage, doc)
+    assert any(expected in e for e in result.errors), result.errors

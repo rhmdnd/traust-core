@@ -1472,6 +1472,7 @@ def _by_severity(counts: Counter[Severity | None]) -> dict[ScannerSeverity, int]
 
 def finding_rollup(key: str | None, views: Sequence[FindingView]) -> FindingRollup:
     states = Counter(v.state() for v in views)
+    not_affected = sum(v.is_not_affected() for v in views)
     opened = Counter(v.effective_severity for v in views if v.state() is FindingState.OPEN)
     return FindingRollup(
         key=key,
@@ -1480,7 +1481,8 @@ def finding_rollup(key: str | None, views: Sequence[FindingView]) -> FindingRoll
         hardening=states[FindingState.HARDENING],
         accepted=states[FindingState.ACCEPTED],
         resolved=states[FindingState.RESOLVED],
-        false_positives=states[FindingState.FALSE_POSITIVE],
+        false_positives=states[FindingState.FALSE_POSITIVE] - not_affected,
+        not_affected=not_affected,
         open_by_severity=_by_severity(opened),
     )
 
@@ -1550,7 +1552,8 @@ class _Replay:
                 if fixed:
                     days = (_day(max(fixed)) - _day(self.first[finding_id])).days
                     fixes.append(max(days, 0))
-            elif state is FindingState.FALSE_POSITIVE and moved:
+            elif state is FindingState.FALSE_POSITIVE and moved and not view.is_not_affected():
+                # a real issue judged not affected closes, but isn't a false positive
                 false_positives += 1
             regressions += sum(d.occurred_at > since and d.reason == _REGRESSION for d in standing)
         self.last = cut
