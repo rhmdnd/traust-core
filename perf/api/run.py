@@ -24,6 +24,7 @@ from pathlib import Path
 
 import sqlalchemy as sa
 
+from perf.progress import phase
 from perf.seed import seeded_database
 from traust_core.v1.context import Config, Context
 
@@ -149,7 +150,8 @@ def run_k6(
         "SUMMARY": str(summary),
         "DURATION": duration,
     }
-    return subprocess.run([k6, "run", str(script)], env=env, check=False).returncode
+    with phase(f"k6 {script.name}"):
+        return subprocess.run([k6, "run", str(script)], env=env, check=False).returncode
 
 
 def reset_queue(url: sa.URL) -> int:
@@ -286,10 +288,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.dashboard_only:
         os.environ["ONLY"] = "dashboard"
 
-    seeded = seeded_database(url)
+    with phase("seeded database"):
+        seeded = seeded_database(url)
     template = seeded.url.database
     seeded.dispose()  # CREATE DATABASE ... TEMPLATE needs the template idle
-    database_url = fresh_copy(url, template)
+    with phase("copy the seeded database"):
+        database_url = fresh_copy(url, template)
     if args.breakpoint:
         print(f"queued orders: {reset_queue(database_url)}")
     script, summary_path = (
@@ -304,7 +308,8 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory() as tmp:
             config = config_file(Path(tmp), database_url)
             runner, reader = tokens(config)
-            server = serve(config, args.port)
+            with phase("start traust-server"):
+                server = serve(config, args.port)
             if args.sweep:
                 return sweep(k6, args.port, runner, reader, args.duration)
             code = run_k6(k6, args.port, runner, reader, args.duration, script, summary_path)
