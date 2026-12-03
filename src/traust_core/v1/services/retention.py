@@ -24,6 +24,7 @@ from traust_core.v1.models.base import Dto
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
+from traust_core.v1.services.artifact_publishing import ArtifactLane
 
 log = logging.getLogger(__name__)
 _BATCH = 500  # expired documents read per page of one kind's pass
@@ -67,7 +68,7 @@ class ArtifactRetention:
         windows: Mapping[str, timedelta],
     ) -> None:
         self._objects = objects
-        self._uow = uow
+        self._rows = ArtifactLane(uow)
         self._clock = clock
         self._windows = dict(windows)
 
@@ -169,14 +170,12 @@ class ArtifactRetention:
         )
 
     def _kept(self, kind: str, cutoff: datetime) -> set[str]:
-        with self._uow as uow:
-            return uow.artifacts.uris_kept(kind, cutoff)
+        return self._rows.kept(kind, cutoff)
 
     def _expired(
         self, kind: str, cutoff: datetime, after: tuple[datetime, UUID] | None
     ) -> list[Artifact]:
-        with self._uow as uow:
-            return uow.artifacts.list_imported_before(kind, cutoff, limit=_BATCH, after=after)
+        return self._rows.expired(kind, cutoff, limit=_BATCH, after=after)
 
     def _cursor(self, kind: str) -> tuple[datetime, UUID] | None:
         """Where the last pass over the kind stopped; None when it never ran, or when the cursor

@@ -184,6 +184,32 @@ def stored_bytes(objects: ObjectStore, row: Artifact) -> bytes:
     return objects.get(replace(ref, sha256=row.digest))
 
 
+class ArtifactLane:
+    """The artifact lane's rows on the caller's uow, as a retention window asks about them."""
+
+    def __init__(self, uow: AssessmentsUnitOfWork) -> None:
+        self._uow = uow
+
+    def expired(
+        self,
+        kind: str,
+        cutoff: datetime,
+        *,
+        limit: int,
+        after: tuple[datetime, UUID] | None = None,
+    ) -> list[Artifact]:
+        """The kind's imported documents published before `cutoff`, oldest first, keyset-paged
+        by `(created_at, id)`."""
+        with self._uow as uow:
+            return uow.artifacts.list_imported_before(kind, cutoff, limit=limit, after=after)
+
+    def kept(self, kind: str, cutoff: datetime) -> set[str]:
+        """The uris of the kind's rows a pass must not remove: assessment-held, or not yet
+        expired."""
+        with self._uow as uow:
+            return uow.artifacts.uris_kept(kind, cutoff)
+
+
 class AssessmentLog:
     """Assessments and their recorded documents on the caller's uow (needs only the uow)."""
 
