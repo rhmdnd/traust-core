@@ -195,7 +195,7 @@ def test_restamp_all_stamps_every_finding_decided_or_not(engine: Engine) -> None
         uow.decisions.add(
             seed.new_decision(refuted, validity="false_positive", actor="human:a@example.com")
         )
-        uow.findings.stamp_current(identified.id, "open", None, False)  # stale: unrated
+        uow.findings.stamp_current(identified.id, "open", None, False, None)  # stale: unrated
         uow.commit()
     rating = RatingPolicy(RatingConfig())
 
@@ -215,6 +215,46 @@ def test_restamp_all_stamps_every_finding_decided_or_not(engine: Engine) -> None
         )
     assert rows[str(identified.id)] == ("open", "high", False)
     assert rows[str(refuted.id)][0] == "false_positive" and bool(rows[str(refuted.id)][2])
+    assert _current_validity(engine) == {identified.id: None, refuted.id: "false_positive"}
+
+
+def _current_validity(engine: Engine) -> dict[UUID, str | None]:
+    table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+    with engine.connect() as conn:
+        rows = conn.exec_driver_sql(f"SELECT id, current_validity FROM {table}").fetchall()
+    return {UUID(str(row[0])): row[1] for row in rows}
+
+
+def test_the_decision_door_stamps_the_folds_validity_beside_the_state(engine: Engine) -> None:
+    """A refuted claim and a not-affected finding share the false_positive state; the stamped
+    validity is the fold's, so it keeps them apart. Undecided is no answer."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repository = seed.repository(url="https://github.com/example/validity")
+        seed.repository_ref(repository)
+        refuted, not_affected, undecided, overruled = (seed.finding(repository) for _ in range(4))
+        uow.commit()
+    service = decisions_service(engine)
+
+    service.decide(_say(refuted.id, validity="false_positive", evidence_grade="E1"), ALICE)
+    service.decide(_say(not_affected.id, validity="not_affected", evidence_grade="E1"), ALICE)
+    service.decide(_say(overruled.id, validity="false_positive", evidence_grade="E3"), ALICE)
+    service.decide(_say(overruled.id, validity="confirmed", evidence_grade="E0"), ALICE)
+
+    assert _current_validity(engine) == {
+        refuted.id: "false_positive",
+        not_affected.id: "not_affected",
+        undecided.id: None,
+        overruled.id: "confirmed",  # stronger evidence overrules the refutation
+    }
+    with SqlTraustUnitOfWork(engine) as uow:
+        history = uow.decisions.list_for_finding(overruled.id)
+        fresh = state_history.fold(uow, RATING, overruled.id, overruled.kind, history)
+        assert fresh.validity == "confirmed"  # the stamp is the fold's own answer
+        states = dict(
+            (row[0], row[1]) for row in uow.decisions.current_states([refuted.id, not_affected.id])
+        )
+        assert set(states.values()) == {"false_positive"}  # state alone cannot tell them apart
 
 
 def test_a_branch_scoped_resolution_never_closes_the_default_line(engine: Engine) -> None:

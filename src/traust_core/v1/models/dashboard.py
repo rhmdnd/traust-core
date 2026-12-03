@@ -29,6 +29,7 @@ class Dimension(StrEnum):
     SEVERITY = "severity"
     CATEGORY = "category"
     DECIDED = "decided"
+    VALIDITY = "validity"
     SLA_STATUS = "sla_status"
     AGE_BUCKET = "age_bucket"
     FIRST_SEEN_WEEK = "first_seen_week"
