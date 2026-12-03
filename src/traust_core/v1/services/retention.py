@@ -4,6 +4,10 @@ Only the bytes: the artifact table is append-only (its rows reject UPDATE and DE
 pruned document keeps its row (id, digest, uri) and its content answers 404, while its metadata
 still reads. Kinds the config does not name are kept forever, and assessment-held documents are
 never pruned — they are the audit record, not a cadence's snapshot.
+
+A window bounds the bytes some artifact row names. Bytes no row names — a report's companions,
+written beside it under `artifacts/<schema>/<digest>-<kind>` — are the orphaned-object GC's,
+which is still a NEED in `services.artifact_publishing`.
 """
 
 from __future__ import annotations
@@ -154,12 +158,7 @@ class ArtifactRetention:
     ) -> Pruned:
         """Stop the kind at its first refused store call, keeping what the pass did: a store that
         is down would otherwise be hammered once per document. The next pass resumes here."""
-        log.warning(
-            "artifact retention stopped kind=%s after %d deleted (%s)",
-            kind,
-            deleted,
-            type(error).__name__,
-        )
+        log.warning("artifact retention stopped kind=%s after %d deleted: %s", kind, deleted, error)
         return Pruned(
             kind=kind,
             window=window,
