@@ -243,6 +243,7 @@ def test_review_cases_batch_current_context_and_history_by_index(
             clock=SystemClock(),
             objects=InMemoryObjectStore(),
             review=policy,
+            rating=RatingPolicy(RatingConfig()),
         )
         review = FindingReview(
             uow, policy, decisions, FindingViewQuery(RatingPolicy(RatingConfig()))
@@ -358,9 +359,13 @@ def test_review_transition_lock_is_a_primary_key_lookup(explained: Profile, miss
 
 
 def _finding(uow: SqlTraustUnitOfWork) -> Finding:
-    repository = uow.repositories.find_by_url("https://forge.example/org/r1")
+    # perf-10040 lives in r41 (1 + 10040 % REPOSITORIES) and its fingerprint number is
+    # 10040 % 100 = 40, so the seed judges it confirmed at E0 — and it sits outside the
+    # hot repository, whose findings the remediation-fold fixture gives extra candidate
+    # decisions, so its history stays exactly that one decision.
+    repository = uow.repositories.find_by_url("https://forge.example/org/r41")
     assert repository is not None and repository.id is not None
-    finding = uow.findings.find_by_fingerprint(repository.id, "v3", f"perf-{REPOSITORIES}")
+    finding = uow.findings.find_by_fingerprint(repository.id, "v3", "perf-10040")
     assert finding is not None and finding.id is not None
     return finding
 
@@ -399,6 +404,7 @@ def restate(uow: SqlTraustUnitOfWork) -> None:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=ReviewPolicy(),
+        rating=RatingPolicy(RatingConfig()),
     )
     restatement = Restatement(
         decision_id=_decision_id(uow),
@@ -443,6 +449,7 @@ def decide(uow: SqlTraustUnitOfWork) -> None:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=ReviewPolicy(),
+        rating=RatingPolicy(RatingConfig()),
     )
     statement = RecordDecision(
         finding_id=decision.finding_id,
@@ -471,6 +478,7 @@ def test_decide_reads_the_finding_its_statement_and_history_by_index(explained: 
 
 def findings_service(uow: SqlTraustUnitOfWork) -> FindingService:
     precedents = FindingPrecedents(uow)
+    rating = RatingPolicy(RatingConfig())
     decisions = FindingDecisions(
         uow,
         None,
@@ -479,8 +487,8 @@ def findings_service(uow: SqlTraustUnitOfWork) -> FindingService:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=ReviewPolicy(),
+        rating=rating,
     )
-    rating = RatingPolicy(RatingConfig())
     return FindingService(
         uow,
         FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),

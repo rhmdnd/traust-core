@@ -24,6 +24,7 @@ from traust_ledger.integrity import (
     stamp_merkle_metadata,
 )
 
+from perf.progress import narrated, phase, say
 from traust_core.v1 import contracts, data_migrations
 from traust_core.v1.repositories import apply_schema, create_database_engine, on_driver_connection
 from traust_core.v1.repositories.sql import Dialect, contract_dialect
@@ -471,7 +472,8 @@ def _name() -> str:
     # the upgrade channel's scripts too: a changed script must rebuild the rig, never be
     # refused against one that applied its earlier text
     channel = [u.sha256 for u in contracts.shipped_db_upgrades(Dialect.POSTGRES)]
-    steps = [*ddl, *channel, *SEED, *ANALYZED, inspect.getsource(_stamp_layers)]
+    migrations = [m.sha256 for m in data_migrations.ENTRIES]
+    steps = [*ddl, *channel, *migrations, *SEED, *ANALYZED, inspect.getsource(_stamp_layers)]
     digest = hashlib.sha256("\n".join(steps).encode()).hexdigest()[:12]
     return f"traust_perf_{digest}"
 
@@ -493,20 +495,30 @@ def seeded_database(url: str) -> Engine:
     admin.dispose()
     engine = create_database_engine(sa.make_url(url).set(database=name))
     if fresh:
+        say(f"seeding {name}")
         try:
-            apply_schema(engine, contracts.database_ddl(Dialect.POSTGRES))
-            _upgrade(engine)  # the seed writes the shape the channel leaves, not the baseline
-            apply_schema(engine, SEED)
-            _stamp_layers(engine)
-            data_migrations.run(engine, cvss=None)  # the seeded decisions get their stamped state
-            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-                for table in ANALYZED:
-                    conn.exec_driver_sql(f"VACUUM (ANALYZE) {table}")
+            with phase("schema"):
+                apply_schema(engine, contracts.database_ddl(Dialect.POSTGRES))
+            with phase("upgrades"):
+                _upgrade(engine)  # the seed writes the shape the channel leaves, not the baseline
+            with phase("seed rows"):
+                apply_schema(engine, narrated(SEED))
+            with phase("stamp layers"):
+                _stamp_layers(engine)
+            with phase("data migrations"):
+                # the seeded decisions get their stamped state
+                data_migrations.run(engine, cvss=None)
+            vacuums = tuple(f"VACUUM (ANALYZE) {table}" for table in ANALYZED)
+            autocommit = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+            with phase("vacuum analyze"), autocommit as conn:
+                for statement in narrated(vacuums):
+                    conn.exec_driver_sql(statement)
         except BaseException:
             engine.dispose()
             _drop(url, name)  # never leave a half-seeded database to be reused
             raise
     else:
+        say(f"reusing seeded {name}")
         _upgrade(engine)  # a reused database gains any script it lacks; a current one, none
         data_migrations.run(engine, cvss=None)  # and any data entry it lacks, the same way
     return engine
@@ -525,3 +537,15 @@ def _drop(url: str, name: str) -> None:
     with admin.connect() as conn:
         conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
     admin.dispose()
+
+
+if __name__ == "__main__":
+    import sys
+
+    match sys.argv[1:]:
+        case ["name"]:
+            print(_name())
+        case ["build"]:
+            seeded_database(os.environ["TRAUST_TEST_DATABASE_URL"]).dispose()
+        case _:
+            sys.exit("usage: python -m perf.seed name|build")
