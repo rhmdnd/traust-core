@@ -18,7 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.engine import Engine
@@ -373,13 +373,14 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
         yield eng
 
 
-def reported(engine: Engine, vector: str) -> tuple[Any, Any]:
+def reported(engine: Engine, vector: str) -> tuple[UUID, Finding]:
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
         assessment = seed.assessment()
         finding = seed.finding(fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest())
         seed.occurrence(finding, assessment, cvss_vector=vector)
         uow.commit()
+    assert assessment.id is not None
     return assessment.id, finding
 
 
