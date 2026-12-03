@@ -5286,15 +5286,8 @@ class CensusView:
         # the whole scope in three batched reads: findings and their facts, assessments,
         # occurrences — never one round trip per repository
         views_of = self._findings.all_in(in_scope, as_of=filter.as_of)
-        refs_of = {r.id: r.repository_id for r in listed_refs if r.id}
-        held_of: defaultdict[UUID, dict[UUID, Assessment]] = defaultdict(dict)
-        # The whole held history, cursor page by cursor page (the collection
-        # listing's own discipline; the fold assembles across pages).
-        for a in every_item(
-            lambda page: self._assessment.list_for_repositories(in_scope, None, page)
-        ):
-            if a.occurred_at <= as_of and a.id is not None:
-                held_of[refs_of[a.repository_ref_id]][a.id] = a  # type: ignore[index]
+        # A cursor page over a whole scope's refs would re-read every batch per page.
+        held_of = self._assessment.held_in(in_scope, as_of)
         ids = [v.finding.id for found in views_of.values() for v in found]  # type: ignore[union-attr]
         seen: defaultdict[UUID, list[Occurrence]] = defaultdict(list)
         for o in self._findings.occurrences(finding_ids=ids) if ids else ():
