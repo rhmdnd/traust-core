@@ -128,6 +128,7 @@ def countersign(uow: SqlTraustUnitOfWork, url: str, n: int, outcome: Attestation
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=policy,
+        rating=RatingPolicy(RatingConfig()),
     )
     review = FindingReview(uow, policy, decisions, FindingViewQuery(RatingPolicy(RatingConfig())))
     attestation = AttestationService(uow, decisions, review, {}, StatementPolicy())

@@ -243,6 +243,7 @@ def test_review_cases_batch_current_context_and_history_by_index(
             clock=SystemClock(),
             objects=InMemoryObjectStore(),
             review=policy,
+            rating=RatingPolicy(RatingConfig()),
         )
         review = FindingReview(
             uow, policy, decisions, FindingViewQuery(RatingPolicy(RatingConfig()))
@@ -399,6 +400,7 @@ def restate(uow: SqlTraustUnitOfWork) -> None:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=ReviewPolicy(),
+        rating=RatingPolicy(RatingConfig()),
     )
     restatement = Restatement(
         decision_id=_decision_id(uow),
@@ -443,6 +445,7 @@ def decide(uow: SqlTraustUnitOfWork) -> None:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=ReviewPolicy(),
+        rating=RatingPolicy(RatingConfig()),
     )
     statement = RecordDecision(
         finding_id=decision.finding_id,
@@ -471,6 +474,7 @@ def test_decide_reads_the_finding_its_statement_and_history_by_index(explained: 
 
 def findings_service(uow: SqlTraustUnitOfWork) -> FindingService:
     precedents = FindingPrecedents(uow)
+    rating = RatingPolicy(RatingConfig())
     decisions = FindingDecisions(
         uow,
         None,
@@ -479,8 +483,8 @@ def findings_service(uow: SqlTraustUnitOfWork) -> FindingService:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=ReviewPolicy(),
+        rating=rating,
     )
-    rating = RatingPolicy(RatingConfig())
     return FindingService(
         uow,
         FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),

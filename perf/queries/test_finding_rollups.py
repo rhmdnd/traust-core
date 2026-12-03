@@ -45,6 +45,7 @@ def _service(uow: SqlTraustUnitOfWork) -> FindingService:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=review,
+        rating=RatingPolicy(RatingConfig()),
     )
     return FindingService(
         uow,

@@ -13,6 +13,7 @@ from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories import InMemoryObjectStore
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.precedents import FindingPrecedents
+from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import ReviewPolicy
 from traust_core.v1.services.lint import Lint
 
@@ -36,6 +37,7 @@ def test_prepare_reads_bounded_batches_by_index(engine: Engine, explained: Profi
             clock=clock,
             objects=InMemoryObjectStore(),
             review=ReviewPolicy(),
+            rating=RatingPolicy(RatingConfig()),
         ).prepare(scan)
     )
     assessment, ref, repository, occurrences, findings, locations, *precedents = reads(statements)
