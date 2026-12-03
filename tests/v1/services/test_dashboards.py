@@ -4,6 +4,8 @@ and the refusal of everything the catalog does not serve."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -349,3 +351,47 @@ def test_the_grant_constrains_the_estate_walk_before_the_dedup(backend: str, tmp
             # hold is the grant reaching the walk as a repository_id constraint
             assert "repository_id = '" in granted  # a literal constant, not a join
             assert "repository_id = '" not in whole
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_validity_separates_a_refuted_claim_from_a_not_affected_finding(
+    backend: str, tmp_path: Path
+) -> None:
+    """Both land in the false_positive state; the stamped validity tells them apart, so an FP
+    rate counts refuted claims only."""
+    with contract_db(backend, tmp_path) as engine:
+        seeded = _seed(engine)
+        with SqlTraustUnitOfWork(engine) as uow:
+            s = Seed(uow)
+            repo = uow.repositories.get(seeded["repo"])
+            for n, validity in enumerate(("false_positive", "not_affected", "not_affected")):
+                finding = s.finding(repo, title=validity, fingerprint=f"fp-refuted-{n}")
+                s.decision(finding, validity=validity, actor=HUMAN)
+            uow.commit()
+        service = _service(engine)
+
+        by_validity = service.query(
+            DashboardQuery(
+                subject="findings",
+                measures=("findings",),
+                group_by=("validity",),
+                where={"state": ("false_positive",)},
+            )
+        )
+        refuted = service.query(
+            DashboardQuery(
+                subject="findings", measures=("findings",), where={"validity": ("false_positive",)}
+            )
+        )
+        not_affected = service.query(
+            DashboardQuery(
+                subject="findings", measures=("findings",), where={"validity": ("not_affected",)}
+            )
+        )
+
+        assert {row.groups["validity"]: row.measures["findings"] for row in by_validity.rows} == {
+            "false_positive": 1.0,
+            "not_affected": 2.0,
+        }
+        assert refuted.rows[0].measures["findings"] == 1.0
+        assert not_affected.rows[0].measures["findings"] == 2.0

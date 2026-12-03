@@ -29,6 +29,7 @@ def _columns(dialect: str) -> dict[Dimension, str]:
         Dimension.SEVERITY: "severity",
         Dimension.CATEGORY: "category",
         Dimension.DECIDED: decided,
+        Dimension.VALIDITY: "validity",
         Dimension.REASON: "reason",
         Dimension.STATUS: "status",
     }
@@ -66,6 +67,7 @@ _FINDING_DIMENSIONS = frozenset(
         Dimension.SEVERITY,
         Dimension.CATEGORY,
         Dimension.DECIDED,
+        Dimension.VALIDITY,
     }
 )
 SERVED: dict[Subject, tuple[frozenset[Dimension], frozenset[Measure]]] = {
