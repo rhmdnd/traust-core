@@ -19,8 +19,10 @@ from traust_core.v1.models.cvss import CvssScore, CvssSource
 from traust_core.v1.models.findings import (
     Decision,
     Disposition,
+    DroppedMetric,
     Occurrence,
     finding_state,
+    judgement_order,
     kind_of,
     statement_key,
 )
@@ -29,7 +31,7 @@ from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import challenge_bound, decision_lines
+from traust_core.v1.services.findings.facts import decision_lines
 from traust_core.v1.services.findings.rating import RatingPolicy, rated_occurrence
 from traust_core.v1.services.portfolio import Inventory
 
@@ -121,11 +123,10 @@ def fold(
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
     )
-    bound = challenge_bound_in(uow, disposition, occurrence, judged)
     return Folded(
         state=finding_state(kind_of(kind, tuple(d.validity for d in decisions)), disposition),
         severity=rating.effective_severity(
-            occurrence, disposition, picked.chosen, bound=bound, advisory=advisory_id is not None
+            occurrence, disposition, picked.chosen, advisory=advisory_id is not None
         ),
         decided=disposition is not None,
         proven=disposition is not None
@@ -158,22 +159,30 @@ def published(
     return occurrence, picked.chosen
 
 
-def challenge_bound_in(
-    uow: TraustUnitOfWork,
-    disposition: Disposition | None,
-    occurrence: Occurrence | None,
-    decisions: Sequence[Decision],
-) -> bool:
-    """`facts.challenge_bound`, reading the two assessments it compares."""
-    challenge = disposition.challenge if disposition is not None else None
-    if challenge is None or occurrence is None:
+def _original(vectors: Sequence[Decision]) -> Decision | None:
+    """The admitted proposal itself (triage, validation or fuzzing), never a re-application of
+    it: strongest evidence first, latest within it."""
+    said = [d for d in judgement_order(vectors) if d.actor != REAPPLIER and not _human(d)]
+    if not said:
+        return None
+    rank = {grade: i for i, grade in enumerate(("E0", "E1", "E2", "E3"))}
+    strongest = min(rank.get(str(d.evidence_grade), 4) for d in said)
+    return next(d for d in reversed(said) if rank.get(str(d.evidence_grade), 4) == strongest)
+
+
+def _human(decision: Decision) -> bool:
+    return (decision.actor or "").startswith("human:")
+
+
+def _same_commit(uow: TraustUnitOfWork, proposal: Decision, occurrence: Occurrence | None) -> bool:
+    """The proposal was made on the commit the finding is reported at now."""
+    if occurrence is None:
         return True
-    decided = next((d for d in decisions if d.id == challenge.decision_id), None)
-    wanted = {occurrence.assessment_id} | (
-        {decided.assessment_id} if decided is not None and decided.assessment_id else set()
-    )
-    assessments = {a.id: a for a in AssessmentLog(uow).list_by_ids(wanted) if a.id is not None}
-    return challenge_bound(disposition, occurrence, [decisions], assessments)
+    log = AssessmentLog(uow)
+    made = proposal.repository_ref_id
+    if made is None and proposal.assessment_id is not None:
+        made = log.get(proposal.assessment_id).repository_ref_id
+    return made is None or made == log.get(occurrence.assessment_id).repository_ref_id
 
 
 def _latest_report(uow: TraustUnitOfWork, occurrences: Sequence[Occurrence]) -> Occurrence | None:
@@ -237,29 +246,39 @@ def reapply(
     cvss: AdvisoryCvssReader | None = None,
 ) -> Decision | None:
     """Record the re-application of the finding's admitted Environmental vector on a changed
-    published Base vector (D18): the cited environmental metrics on the new Base, the drop of
-    each metric whose evidence no longer binds (another commit) or that the new version
-    lacks, as a decision on the commit the finding is now reported at. Its grade is the
-    proposal's, so it stands in the proposal's place; D17 is re-checked when it's read.
-    Nothing is notified: the record is the trail. None when there is nothing to re-apply."""
+    published Base vector (D18), always rebuilt from the original admitted proposal: its cited
+    environmental metrics on the current Base, each dropped when its evidence no longer binds
+    (the finding is reported on another commit than the proposal's) or the new version lacks
+    it. With the published Base unchanged the proposal stays in force as admitted, on any
+    commit (owner, 2026-12-03, option A). Recorded only when that differs from the vector in
+    force, as a decision on the commit the finding is now reported at, at the proposal's grade;
+    D17 is re-checked when it's read. Nothing is notified: the record is the trail."""
     finding = uow.findings.get(finding_id)
     decisions = uow.decisions.list_for_finding(finding_id)
     vectors = [d for d in decisions if d.cvss_vector is not None]
     if not vectors or finding.advisory_id is None:
         return None
-    disposition = Disposition.fold(finding_id, vectors)
-    challenge = disposition.challenge
+    challenge = Disposition.fold(finding_id, vectors).challenge
+    proposal = _original(vectors)
     occurrence, chosen = published(uow, finding_id, finding.advisory_id, cvss)
     authority = chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
     # the published Base: the authority's, else the report's own copy (as reads resolve it)
     base = authority.vector if authority is not None else None
     if base is None and occurrence is not None:
         base = occurrence.cvss_vector
-    if challenge is None or base is None or challenged.same_base(challenge.vector, base):
+    if challenge is None or proposal is None or base is None:
         return None
-    proposal = next(d for d in decisions if d.id == challenge.decision_id)
-    bound = challenge_bound_in(uow, disposition, occurrence, decisions)
-    vector, structural, unbound = challenged.reapplied(challenge.vector, base, bound=bound)
+    original = proposal.cvss_vector
+    assert original is not None
+    structural: list[DroppedMetric] = []
+    unbound: list[DroppedMetric] = []
+    if challenged.same_base(original, base):
+        vector = original  # the Base it was admitted over: in force as admitted
+    else:
+        bound = _same_commit(uow, proposal, occurrence)
+        vector, structural, unbound = challenged.reapplied(original, base, bound=bound)
+    if vector == challenge.vector:
+        return None
     reported = AssessmentLog(uow).get(occurrence.assessment_id) if occurrence is not None else None
     seen = reported.repository_ref_id if reported is not None else None
     # as of the report that triggered it, never the wall clock: a proposal recorded later for
@@ -273,7 +292,7 @@ def reapply(
         actor=REAPPLIER,
         cvss_vector=vector,
         rationale=(
-            f"re-applied {challenge.vector} on the published Base vector {base}"
+            f"re-applied {original} on the published Base vector {base}"
             + (
                 f"; dropped {', '.join(d.metric for d in [*structural, *unbound])}"
                 if structural or unbound

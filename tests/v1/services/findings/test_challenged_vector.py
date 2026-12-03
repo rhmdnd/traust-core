@@ -274,12 +274,9 @@ def test_a_reapplied_lowering_below_the_new_published_band_waits_again() -> None
 
 
 def test_a_metric_whose_evidence_no_longer_binds_is_dropped_and_recorded() -> None:
-    state = RATING.challenge_state(
-        occurrence(), folded(LOCAL, LOCAL), authority(NEW_BASE), bound=False
-    )
-    assert state is not None
-    assert state.vector == NEW_BASE  # nothing left: the published Base stands
-    assert [(d.metric, d.prior_value, d.reason) for d in state.dropped] == [
+    vector, structural, unbound = challenged.reapplied(LOCAL, NEW_BASE, bound=False)
+    assert (vector, structural) == (NEW_BASE, [])  # nothing left: the published Base stands
+    assert [(d.metric, d.prior_value, d.reason) for d in unbound] == [
         ("MAV", "L", CvssMetricDropReason.DIFFERENT_COMMIT)
     ]
 
@@ -750,3 +747,87 @@ def test_a_second_row_proposing_the_same_vector_still_needs_its_own_evidence(
             replay=(first.assessment_id, first.artifact_id),
         )
     assert got is None
+
+
+def _moved(engine: Engine, vector: str, *, signed: bool = False) -> tuple[Any, Any, Any, Any]:
+    """A challenge admitted on commit A, then the finding reported on commit B."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        on_a = seed.assessment()
+        finding = seed.finding(
+            advisory_id=advisory.id,
+            advisory_match="confirmed",
+            fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+        )
+        seed.occurrence(finding, on_a, cvss_vector=NVD)
+        seed.decision(finding, assessment_id=on_a.id, cvss_vector=vector, actor=None)
+        if signed:
+            seed.decision(
+                finding,
+                assessment_id=None,
+                actor="human:analyst@example.com",
+                cvss_vector=vector,
+                occurred_at=T0 + timedelta(hours=1),
+            )
+        on_b = seed.assessment(occurred_at=T0 + timedelta(days=1))  # another commit
+        seed.occurrence(finding, on_b, cvss_vector=NVD)
+        uow.commit()
+    return advisory, finding, on_a, on_b
+
+
+def reader_of(advisory: Any, vector: str) -> Any:
+    return NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(vector),)}))
+
+
+def test_a_commit_move_with_the_base_unchanged_keeps_the_challenge_in_force(
+    engine: Engine,
+) -> None:
+    advisory, finding, _, _ = _moved(engine, LOCAL, signed=True)
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert state_history.reapply(uow, RATING, finding.id, reader_of(advisory, NVD)) is None
+        [shown] = FindingViewQuery(RATING, cvss=reader_of(advisory, NVD)).views(
+            uow, [uow.findings.get(finding.id)]
+        )
+    assert (shown.effective_severity, shown.cvss.basis) == (Severity.HIGH, "environmental")
+
+
+def test_dropped_metrics_return_when_reported_on_the_proposals_commit_again(
+    engine: Engine,
+) -> None:
+    advisory, finding, on_a, _ = _moved(engine, LOCAL)
+    new = reader_of(advisory, NEW_BASE)
+    with SqlTraustUnitOfWork(engine) as uow:  # Base changed, reported on B: MAV drops
+        assert state_history.reapply(uow, RATING, finding.id, new).cvss_vector == NEW_BASE
+        uow.commit()
+    with SqlTraustUnitOfWork(engine) as uow:  # reported on A again
+        seed = Seed(uow)
+        back = seed.assessment(
+            ref=uow.repository_refs.get(on_a.repository_ref_id),
+            occurred_at=T0 + timedelta(days=2),
+        )
+        seed.occurrence(finding, back, cvss_vector=NVD)
+        uow.commit()
+    with SqlTraustUnitOfWork(engine) as uow:
+        returned = state_history.reapply(uow, RATING, finding.id, new)
+        uow.commit()
+    assert returned is not None and returned.cvss_vector == NEW_BASE + "/MAV:L"
+
+
+def test_census_and_views_rate_a_moved_finding_the_same_before_reapplication(
+    engine: Engine,
+) -> None:
+    from traust_core.v1.services.findings.census import FindingCensus
+
+    raised = NVD + "/MAC:L"  # on the new AC:H Base a raise, which applies at once
+    advisory, finding, _, _ = _moved(engine, raised)
+    new = reader_of(advisory, NEW_BASE)  # the Base changed; no restamp has run yet
+    with SqlTraustUnitOfWork(engine) as uow:
+        [shown] = FindingViewQuery(RATING, cvss=new).views(uow, [uow.findings.get(finding.id)])
+        rows = [
+            r
+            for batch in FindingCensus(RATING, None, new).rows(uow, [finding.repository_id])
+            for r in batch
+            if r.finding_id == finding.id
+        ]
+    assert [r.severity for r in rows] == [shown.effective_severity] == [Severity.CRITICAL]

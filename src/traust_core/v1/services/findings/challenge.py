@@ -310,17 +310,17 @@ def resolve(
     base_vector: str | None,
     published: Severity | None,
     dropped: Sequence[DroppedMetric] = (),
-    bound: bool = True,
 ) -> ChallengeState | None:
     """The challenge against today's published statement: for an advisory-backed finding,
     re-applied on the published Base vector (`base_vector`) when that has changed since (D18);
     scored by the calculator (D9); applied when it doesn't lower the published band or a
-    person countersigned this vector (D17). `bound`: the challenge's evidence is on the
-    finding's current commit; re-applied when it isn't, every environmental metric drops."""
+    person countersigned this vector (D17). It stays in force on another commit (owner,
+    2026-12-03, option A): commit binding is checked only when a re-application is recorded
+    (`state_history.reapply`), so every read of the same records rates the same way."""
     vector, lost = challenge.vector, list(dropped)
     if advisory and base_vector is not None and not same_base(vector, base_vector):
-        vector, structural, unbound = reapplied(vector, base_vector, bound=bound)
-        lost += [*structural, *unbound]
+        vector, structural = reapply(vector, base_vector)
+        lost += structural
     rated = band(vector)
     if rated is None:
         return None

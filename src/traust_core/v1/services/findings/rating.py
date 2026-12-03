@@ -241,16 +241,13 @@ class RatingPolicy:
         disposition: Disposition | None,
         chosen: CvssScore | None = None,
         *,
-        bound: bool = True,
         advisory: bool | None = None,
     ) -> SeverityLabel:
         """The label and its provenance: an applied challenged vector's band (D13, D17), else
         the selected authority's band, else the band the occurrence's vector computes, else a
         judgement's re-rating, else the scanner's word — the score, never a word, is the
         authority for what was scored. KEV and EPSS never enter it."""
-        state = self.challenge_state(
-            occurrence, disposition, chosen, bound=bound, advisory=advisory
-        )
+        state = self.challenge_state(occurrence, disposition, chosen, advisory=advisory)
         if state is not None and state.applied:
             return SeverityLabel(severity=state.severity, basis=SeverityBasis(state.basis))
         return self._published(occurrence, disposition, chosen)
@@ -277,7 +274,6 @@ class RatingPolicy:
         chosen: CvssScore | None = None,
         dropped: Sequence[DroppedMetric] = (),
         *,
-        bound: bool = True,
         advisory: bool | None = None,
     ) -> challenged.ChallengeState | None:
         """What the finding's admitted challenged vector does today: scored by the calculator,
@@ -302,7 +298,6 @@ class RatingPolicy:
             base_vector=base,
             published=self._published(occurrence, disposition, chosen).severity,
             dropped=dropped,
-            bound=bound,
         )
 
     def _published(
@@ -330,13 +325,10 @@ class RatingPolicy:
         disposition: Disposition | None,
         chosen: CvssScore | None = None,
         *,
-        bound: bool = True,
         advisory: bool | None = None,
     ) -> Severity | None:
         """`severity_label`'s severity, without the provenance."""
-        return self.severity_label(
-            occurrence, disposition, chosen, bound=bound, advisory=advisory
-        ).severity
+        return self.severity_label(occurrence, disposition, chosen, advisory=advisory).severity
 
     def sla_due(
         self, severity: Severity | None, opened_at: datetime, cvss_score: Decimal | None = None
