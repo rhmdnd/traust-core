@@ -42,7 +42,7 @@ class DecisionBody(Model):
     artifact_id: UUID | None = None
     occurred_at: datetime | None = None
     # a countersign of the finding's pending challenged vector (D17): the same vector
-    cvss_vector: Annotated[str, Field(min_length=1, max_length=512)] | None = None
+    challenged_cvss_vector: Annotated[str, Field(min_length=1, max_length=512)] | None = None
 
 
 class RestatementBody(Model):

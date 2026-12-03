@@ -12,6 +12,7 @@ from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.cvss import CvssScore
 from traust_core.v1.models.findings import (
     Decision,
+    DecisionDivergence,
     Disposition,
     DroppedMetric,
     Finding,
@@ -22,6 +23,7 @@ from traust_core.v1.models.inventory import RepositoryRef, default_line, ref_lin
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
+from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.claims import ApprovedClaim, approved_claims_for
 from traust_core.v1.services.portfolio import Inventory
 
@@ -44,7 +46,7 @@ class FindingFacts:
     claims: Mapping[UUID, Sequence[ApprovedClaim]] = field(default_factory=dict)
     # every authority's scores by the advisory a finding names: today's, whatever `until` is
     authority: Mapping[UUID, Sequence[CvssScore]] = field(default_factory=dict)
-    # the environmental metrics re-applications dropped (D18), by the decision recording them
+    # what re-applications (D18) dropped, each prior value read from the admitting vector
     dropped: Mapping[UUID, Sequence[DroppedMetric]] = field(default_factory=dict)
 
     @classmethod
@@ -92,13 +94,26 @@ class FindingFacts:
         labels: defaultdict[UUID, list[FindingLabel]] = defaultdict(list)
         for fl in uow.finding_labels.list_for_findings(ids, read_budget=read_budget) if ids else ():
             labels[fl.finding_id].append(fl)
-        dropped: defaultdict[UUID, list[DroppedMetric]] = defaultdict(list)
-        challenged = {d.id for ds in decisions.values() for d in ds if d.id and d.cvss_vector}
-        for row in uow.decision_dropped_metrics.list_for_decisions(
-            challenged, read_budget=read_budget
+        reapplications = {
+            d.id: d
+            for ds in decisions.values()
+            for d in ds
+            if d.id and d.challenged_cvss_vector and d.actor == challenged.REAPPLIER
+        }
+        rows: defaultdict[UUID, list[DecisionDivergence]] = defaultdict(list)
+        for row in uow.decision_divergences.list_for_decisions(
+            reapplications, read_budget=read_budget
         ):
             assert row.decision_id is not None
-            dropped[row.decision_id].append(row)
+            rows[row.decision_id].append(row)
+        dropped = {
+            decision_id: challenged.diverged(
+                reapplications[decision_id],
+                decisions[reapplications[decision_id].finding_id],
+                found,
+            )
+            for decision_id, found in rows.items()
+        }
         return cls(
             lines=decision_lines(
                 [d for ds in decisions.values() for d in ds],
@@ -168,7 +183,7 @@ class FindingFacts:
             for decision in self.decided_by(finding_id, as_of)
             if any(
                 getattr(decision, field) is not None
-                for field in ("validity", "severity", "resolution", "cvss_vector")
+                for field in ("validity", "severity", "resolution", "challenged_cvss_vector")
             )
         ]
         return Disposition.fold(finding_id, said, self.lines) if said else None

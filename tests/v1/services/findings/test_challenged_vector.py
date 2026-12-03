@@ -34,10 +34,10 @@ from traust_core.v1.models.cvss import (
     cvss_challenge_score,
 )
 from traust_core.v1.models.findings import (
-    CvssMetricDropReason,
     Decision,
     Disposition,
     DispositionChallenge,
+    DivergenceReason,
     Occurrence,
     RecordDecision,
 )
@@ -277,7 +277,7 @@ def test_a_metric_whose_evidence_no_longer_binds_is_dropped_and_recorded() -> No
     vector, structural, unbound = challenged.reapplied(LOCAL, NEW_BASE, bound=False)
     assert (vector, structural) == (NEW_BASE, [])  # nothing left: the published Base stands
     assert [(d.metric, d.prior_value, d.reason) for d in unbound] == [
-        ("MAV", "L", CvssMetricDropReason.DIFFERENT_COMMIT)
+        ("MAV", "L", DivergenceReason.COMMIT_MISMATCH)
     ]
 
 
@@ -285,9 +285,7 @@ def test_a_new_version_drops_what_it_has_no_metric_for() -> None:
     v4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
     vector, dropped = challenged.reapply(LOCAL, v4)
     assert vector == v4
-    assert [(d.metric, d.reason) for d in dropped] == [
-        ("MAV", CvssMetricDropReason.METRIC_NOT_IN_VERSION)
-    ]
+    assert [(d.metric, d.reason) for d in dropped] == [("MAV", DivergenceReason.METRIC_ABSENT)]
 
 
 # --- the fold and admission ------------------------------------------------------------
@@ -303,7 +301,7 @@ def statement(
         actor=actor,
         statement_key=f"k-{uuid4()}",
         evidence_grade=grade,
-        cvss_vector=vector,
+        challenged_cvss_vector=vector,
         occurred_at=T0 + timedelta(minutes=at),
     )
 
@@ -393,7 +391,10 @@ def challenge(vector: str, *metrics: tuple[str, str, str]) -> dict[str, Any]:
 def test_a_cited_lowering_is_admitted_rescored_and_waits_for_a_countersign(engine: Engine) -> None:
     assessment, finding = reported(engine, NVD)
     made = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
-    assert (made.cvss_vector, made.severity) == (CORRECTED, None)  # the word "low" is ignored
+    assert (made.challenged_cvss_vector, made.severity) == (
+        CORRECTED,
+        None,
+    )  # the word "low" is ignored
     shown = view(engine, finding)
     assert shown.effective_severity == Severity.CRITICAL  # D17: the lowering waits
     assert shown.cvss.challenge.status == "awaiting_signoff"
@@ -406,7 +407,7 @@ def test_a_cited_lowering_is_admitted_rescored_and_waits_for_a_countersign(engin
             RecordDecision(
                 finding_id=finding.id,
                 rationale="a vector of my own, typed in",
-                cvss_vector=NVD.replace("PR:N", "PR:L"),
+                challenged_cvss_vector=NVD.replace("PR:N", "PR:L"),
             ),
             person,
         )
@@ -414,7 +415,7 @@ def test_a_cited_lowering_is_admitted_rescored_and_waits_for_a_countersign(engin
         RecordDecision(
             finding_id=finding.id,
             rationale="the cited guard holds: an admin session is required",
-            cvss_vector=CORRECTED,
+            challenged_cvss_vector=CORRECTED,
         ),
         person,
     )
@@ -427,7 +428,7 @@ def test_a_cited_raise_applies_at_once(engine: Engine) -> None:
     assessment, finding = reported(engine, HIGHER)
     raised = HIGHER.replace("AC:H", "AC:L")
     made = triaged(engine, finding, assessment, challenge(raised, ("AC", "L", "entry.c:47")))
-    assert made.cvss_vector == raised
+    assert made.challenged_cvss_vector == raised
     shown = view(engine, finding)
     assert shown.cvss.challenge.status == "applied"
     assert shown.effective_severity == challenge_severity_of(raised)
@@ -448,7 +449,7 @@ def test_an_unverified_or_uncited_challenge_is_refused_and_the_verdict_still_rec
 ) -> None:
     assessment, finding = reported(engine, NVD)
     made = triaged(engine, finding, assessment, bad)
-    assert (made.validity, made.cvss_vector) == ("confirmed", None)
+    assert (made.validity, made.challenged_cvss_vector) == ("confirmed", None)
     assert view(engine, finding).effective_severity == Severity.CRITICAL
 
 
@@ -467,7 +468,11 @@ def test_restamp_records_a_reapplication_with_its_dropped_metrics(engine: Engine
         )
         seed.occurrence(finding, first, cvss_vector=NVD)
         proposed = seed.decision(
-            finding, assessment_id=first.id, cvss_vector=LOCAL, evidence_grade="E1", actor=None
+            finding,
+            assessment_id=first.id,
+            challenged_cvss_vector=LOCAL,
+            evidence_grade="E1",
+            actor=None,
         )
         later = seed.assessment(occurred_at=T0 + timedelta(days=1))
         seed.occurrence(finding, later, cvss_vector=NVD)
@@ -479,22 +484,30 @@ def test_restamp_records_a_reapplication_with_its_dropped_metrics(engine: Engine
         uow.commit()
     with SqlTraustUnitOfWork(engine) as uow:
         rows = uow.decisions.list_for_finding(finding.id)
-        reapplied = next(d for d in rows if d.actor == state_history.REAPPLIER)
-        dropped = uow.decision_dropped_metrics.list_for_decisions({reapplied.id})
-    assert reapplied.cvss_vector == NEW_BASE
+        reapplied = next(d for d in rows if d.actor == challenged.REAPPLIER)
+        dropped = uow.decision_divergences.list_for_decisions({reapplied.id})
+        [shown] = FindingViewQuery(RATING, cvss=reader).views(  # type: ignore[arg-type]
+            uow, [uow.findings.get(finding.id)]
+        )
+    assert reapplied.challenged_cvss_vector == NEW_BASE
     assert reapplied.occurred_at == T0 + timedelta(days=1)  # the triggering report's time
     assert reapplied.evidence_grade == proposed.evidence_grade
-    assert [(d.metric, d.prior_value, d.reason) for d in dropped] == [
-        ("MAV", "L", "different_commit")
+    # only the reason is stored; the prior value is read from the admitting decision's vector
+    assert [(d.decision_id, d.metric, d.reason) for d in dropped] == [
+        (reapplied.id, "MAV", "commit_mismatch")
+    ]
+    assert shown.cvss.challenge.decision_id == reapplied.id
+    assert [(d.metric, d.prior_value, d.reason) for d in shown.cvss.challenge.dropped] == [
+        ("MAV", "L", "commit_mismatch")
+    ]
+    assert shown.cvss.model_dump(mode="json")["challenge"]["dropped"] == [
+        {"metric": "MAV", "prior_value": "L", "reason": "commit_mismatch"}
     ]
     with SqlTraustUnitOfWork(engine) as uow:  # idempotent: the same base re-applies nothing
         state_history.restamp(uow, RATING, finding.id, reader)  # type: ignore[arg-type]
         uow.commit()
         assert (
-            sum(
-                d.actor == state_history.REAPPLIER
-                for d in uow.decisions.list_for_finding(finding.id)
-            )
+            sum(d.actor == challenged.REAPPLIER for d in uow.decisions.list_for_finding(finding.id))
             == 1
         )
 
@@ -559,8 +572,8 @@ def test_the_counted_score_is_ratings_and_the_view_reads_it() -> None:
 def test_the_rest_countersign_body_carries_the_pending_vector() -> None:
     from traust_core.v1.rest.findings.decisions import DecisionBody
 
-    body = DecisionBody(rationale="the cited guard holds", cvss_vector=LOCAL)
-    assert RecordDecision(finding_id=uuid4(), **body.model_dump()).cvss_vector == LOCAL
+    body = DecisionBody(rationale="the cited guard holds", challenged_cvss_vector=LOCAL)
+    assert RecordDecision(finding_id=uuid4(), **body.model_dump()).challenged_cvss_vector == LOCAL
 
 
 def test_a_weaker_challenge_never_overrides_a_stronger_one_on_the_recording_path(
@@ -572,7 +585,7 @@ def test_a_weaker_challenge_never_overrides_a_stronger_one_on_the_recording_path
         Seed(uow).decision(
             finding,
             assessment_id=assessment,
-            cvss_vector=corrected,
+            challenged_cvss_vector=corrected,
             evidence_grade="E0",
             actor=None,
         )
@@ -633,7 +646,7 @@ def test_a_replayed_triage_records_what_it_first_admitted(engine: Engine) -> Non
         Seed(uow).decision(
             finding,
             assessment_id=assessment,
-            cvss_vector=NVD.replace("PR:N", "PR:L"),
+            challenged_cvss_vector=NVD.replace("PR:N", "PR:L"),
             evidence_grade="E0",
             actor=None,
         )
@@ -642,7 +655,7 @@ def test_a_replayed_triage_records_what_it_first_admitted(engine: Engine) -> Non
     again = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
     with SqlTraustUnitOfWork(engine) as uow:
         assert len(uow.decisions.list_for_finding(finding.id)) == before
-    assert (again.id, again.cvss_vector) == (first.id, CORRECTED)
+    assert (again.id, again.challenged_cvss_vector) == (first.id, CORRECTED)
 
 
 def test_with_no_authority_kept_a_new_reported_base_reapplies_and_records(engine: Engine) -> None:
@@ -656,7 +669,7 @@ def test_with_no_authority_kept_a_new_reported_base_reapplies_and_records(engine
             fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
         )
         seed.occurrence(finding, first, cvss_vector=NVD)
-        seed.decision(finding, assessment_id=first.id, cvss_vector=LOCAL, actor=None)
+        seed.decision(finding, assessment_id=first.id, challenged_cvss_vector=LOCAL, actor=None)
         later = seed.assessment(
             ref=uow.repository_refs.get(first.repository_ref_id), occurred_at=T0 + timedelta(days=1)
         )
@@ -666,8 +679,10 @@ def test_with_no_authority_kept_a_new_reported_base_reapplies_and_records(engine
         state_history.restamp(uow, RATING, finding.id)
         uow.commit()
         rows = uow.decisions.list_for_finding(finding.id)
-    reapplied = [d for d in rows if d.actor == state_history.REAPPLIER]
-    assert [d.cvss_vector for d in reapplied] == [NEW_BASE + "/MAV:L"]  # same commit: kept
+    reapplied = [d for d in rows if d.actor == challenged.REAPPLIER]
+    assert [d.challenged_cvss_vector for d in reapplied] == [
+        NEW_BASE + "/MAV:L"
+    ]  # same commit: kept
 
 
 def test_another_row_of_the_same_document_is_judged_on_its_own(engine: Engine) -> None:
@@ -705,7 +720,7 @@ def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
             fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
         )
         seed.occurrence(finding, first, cvss_vector=NVD)
-        seed.decision(finding, assessment_id=first.id, cvss_vector=LOCAL, actor=None)
+        seed.decision(finding, assessment_id=first.id, challenged_cvss_vector=LOCAL, actor=None)
         uow.commit()
     reader = NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}))
     uow = SqlTraustUnitOfWork(engine)
@@ -720,14 +735,15 @@ def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
     intake.restamp_advisories({advisory.id})
     with SqlTraustUnitOfWork(engine) as uow:
         [reapplied] = [
-            d
-            for d in uow.decisions.list_for_finding(finding.id)
-            if d.actor == state_history.REAPPLIER
+            d for d in uow.decisions.list_for_finding(finding.id) if d.actor == challenged.REAPPLIER
         ]
         event = uow.events.find_by_decision(reapplied.id)
         layer = uow.layers.find_for_update(finding.repository_id)
     assert event is not None and layer is not None
-    assert json.loads(event.event_payload)["cvss_vector"] == reapplied.cvss_vector
+    assert (
+        json.loads(event.event_payload)["challenged_cvss_vector"]
+        == reapplied.challenged_cvss_vector
+    )
 
 
 def test_a_second_row_proposing_the_same_vector_still_needs_its_own_evidence(
@@ -760,13 +776,13 @@ def _moved(engine: Engine, vector: str, *, signed: bool = False) -> tuple[Any, A
             fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
         )
         seed.occurrence(finding, on_a, cvss_vector=NVD)
-        seed.decision(finding, assessment_id=on_a.id, cvss_vector=vector, actor=None)
+        seed.decision(finding, assessment_id=on_a.id, challenged_cvss_vector=vector, actor=None)
         if signed:
             seed.decision(
                 finding,
                 assessment_id=None,
                 actor="human:analyst@example.com",
-                cvss_vector=vector,
+                challenged_cvss_vector=vector,
                 occurred_at=T0 + timedelta(hours=1),
             )
         on_b = seed.assessment(occurred_at=T0 + timedelta(days=1))  # another commit
@@ -797,7 +813,9 @@ def test_dropped_metrics_return_when_reported_on_the_proposals_commit_again(
     advisory, finding, on_a, _ = _moved(engine, LOCAL)
     new = reader_of(advisory, NEW_BASE)
     with SqlTraustUnitOfWork(engine) as uow:  # Base changed, reported on B: MAV drops
-        assert state_history.reapply(uow, RATING, finding.id, new).cvss_vector == NEW_BASE
+        assert (
+            state_history.reapply(uow, RATING, finding.id, new).challenged_cvss_vector == NEW_BASE
+        )
         uow.commit()
     with SqlTraustUnitOfWork(engine) as uow:  # reported on A again
         seed = Seed(uow)
@@ -810,7 +828,7 @@ def test_dropped_metrics_return_when_reported_on_the_proposals_commit_again(
     with SqlTraustUnitOfWork(engine) as uow:
         returned = state_history.reapply(uow, RATING, finding.id, new)
         uow.commit()
-    assert returned is not None and returned.cvss_vector == NEW_BASE + "/MAV:L"
+    assert returned is not None and returned.challenged_cvss_vector == NEW_BASE + "/MAV:L"
 
 
 def test_census_and_views_rate_a_moved_finding_the_same_before_reapplication(
@@ -862,4 +880,103 @@ def test_a_reapplication_whose_proof_fails_is_never_committed(engine: Engine) ->
         intake.restamp_advisories({advisory.id})
     with SqlTraustUnitOfWork(engine) as uow:
         rows = uow.decisions.list_for_finding(finding.id)
-    assert not [d for d in rows if d.actor == state_history.REAPPLIER]
+    assert not [d for d in rows if d.actor == challenged.REAPPLIER]
+
+
+# --- the score contract: a challenged vector's decision carries no severity -----------------
+
+
+def test_admission_refuses_a_machine_decision_carrying_a_severity_and_a_vector() -> None:
+    both = statement(LOCAL).model_copy(update={"severity": "high"})
+    with pytest.raises(ValidationError, match="carries no severity"):
+        Disposition.admit([], both, None, T0)
+
+
+def test_admission_refuses_a_countersign_carrying_a_severity() -> None:
+    machine = statement(LOCAL)
+    signed = statement(LOCAL, actor=PERSON.ref, at=1).model_copy(
+        update={"severity": "high", "rationale": "the cited guard holds, as proposed"}
+    )
+    with pytest.raises(ValidationError, match="carries no severity"):
+        Disposition.admit([machine], signed, PERSON, T0 + timedelta(minutes=2))
+
+
+def test_a_countersign_carrying_a_severity_is_refused_and_records_nothing(
+    engine: Engine,
+) -> None:
+    assessment, finding = reported(engine, NVD)
+    triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
+    with SqlTraustUnitOfWork(engine) as uow:
+        before = len(uow.decisions.list_for_finding(finding.id))
+    with pytest.raises(ValidationError, match="carries no severity"):
+        decisions(engine).decide(
+            RecordDecision(
+                finding_id=finding.id,
+                rationale="the cited guard holds: an admin session is required",
+                challenged_cvss_vector=CORRECTED,
+                severity=Severity.HIGH,
+            ),
+            PERSON,
+        )
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert len(uow.decisions.list_for_finding(finding.id)) == before
+    shown = view(engine, finding)
+    assert (shown.effective_severity, shown.cvss.challenge.status) == (
+        Severity.CRITICAL,
+        "awaiting_signoff",
+    )
+
+
+def test_every_write_refuses_a_decision_carrying_a_severity_and_a_vector(engine: Engine) -> None:
+    """`stamp` is the write every decision path takes (a run's statement, a restatement, a
+    re-application): none stores both."""
+    assessment, finding = reported(engine, NVD)
+    with SqlTraustUnitOfWork(engine) as uow:
+        draft = Decision(
+            finding_id=finding.id,
+            assessment_id=assessment,
+            statement_key="k",
+            severity=Severity.LOW,
+            challenged_cvss_vector=CORRECTED,
+            occurred_at=T0,
+        )
+        with pytest.raises(ValidationError, match="carries no severity"):
+            state_history.stamp(draft, uow, RATING)
+
+
+def test_the_reasons_are_the_contracts_divergence_vocabulary() -> None:
+    from traust_core.v1 import contracts
+
+    assert set(DivergenceReason) == set(contracts.enum_values("divergence-reason"))
+
+
+def test_a_divergence_the_admitting_vector_lacks_is_an_integrity_error() -> None:
+    from traust_core.v1.errors import IntegrityError
+    from traust_core.v1.models.findings import DecisionDivergence
+
+    proposal = statement(LOCAL).model_copy(update={"created_at": T0})
+    again = statement(NEW_BASE, actor=challenged.REAPPLIER, at=1).model_copy(
+        update={"assessment_id": None, "created_at": T0 + timedelta(minutes=1)}
+    )
+    kept = DecisionDivergence(decision_id=again.id, metric="MAV", reason="commit_mismatch")
+    assert challenged.diverged(again, [proposal, again], [kept]) == (
+        challenged.DroppedMetric(metric="MAV", prior_value="L", reason="commit_mismatch"),
+    )
+    forged = kept.model_copy(update={"metric": "MPR"})
+    with pytest.raises(IntegrityError, match="MPR"):
+        challenged.diverged(again, [proposal, again], [forged])
+
+
+def test_a_divergence_reads_the_proposal_held_when_the_reapplication_was_recorded() -> None:
+    from traust_core.v1.models.findings import DecisionDivergence
+
+    proposal = statement(LOCAL, grade="E1").model_copy(update={"created_at": T0})
+    again = statement(NEW_BASE, actor=challenged.REAPPLIER, grade="E1", at=1).model_copy(
+        update={"assessment_id": None, "created_at": T0 + timedelta(minutes=1)}
+    )
+    later = statement(NVD + "/MAV:A", grade="E0", at=2).model_copy(
+        update={"created_at": T0 + timedelta(minutes=2)}
+    )
+    kept = DecisionDivergence(decision_id=again.id, metric="MAV", reason="commit_mismatch")
+    [dropped] = challenged.diverged(again, [proposal, again, later], [kept])
+    assert dropped.prior_value == "L"  # never the stronger proposal recorded after it

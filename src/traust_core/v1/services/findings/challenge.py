@@ -25,8 +25,16 @@ from decimal import Decimal
 from typing import Literal, Protocol
 from uuid import UUID
 
+from traust_core.v1.errors import IntegrityError
 from traust_core.v1.models.cvss import challenge_severity_of, cvss_challenge_score
-from traust_core.v1.models.findings import CvssMetricDropReason, DispositionChallenge, DroppedMetric
+from traust_core.v1.models.findings import (
+    Decision,
+    DecisionDivergence,
+    DispositionChallenge,
+    DivergenceReason,
+    DroppedMetric,
+    judgement_order,
+)
 from traust_core.v1.models.vocabulary import Severity
 
 _BASE = {
@@ -243,9 +251,7 @@ def reapply(vector: str, base: str) -> tuple[str, list[DroppedMetric]]:
     env = old.environmental()
     if old.major != new.major:
         return str(new), [
-            DroppedMetric(
-                metric=m, prior_value=v, reason=CvssMetricDropReason.METRIC_NOT_IN_VERSION
-            )
+            DroppedMetric(metric=m, prior_value=v, reason=DivergenceReason.METRIC_ABSENT)
             for m, v in env.items()
         ]
     kept = {m: v for m, v in new.metrics.items() if m not in _ENVIRONMENTAL[new.major]}
@@ -264,7 +270,7 @@ def reapplied(
     parsed = Vector.parse(vector)
     assert parsed is not None
     unbound = [
-        DroppedMetric(metric=m, prior_value=v, reason=CvssMetricDropReason.DIFFERENT_COMMIT)
+        DroppedMetric(metric=m, prior_value=v, reason=DivergenceReason.COMMIT_MISMATCH)
         for m, v in parsed.environmental().items()
     ]
     return without(vector, [d.metric for d in unbound]), structural, unbound
@@ -276,6 +282,57 @@ def without(vector: str, metrics: Iterable[str]) -> str:
     assert parsed is not None
     gone = set(metrics)
     return str(Vector(parsed.prefix, {m: v for m, v in parsed.metrics.items() if m not in gone}))
+
+
+REAPPLIER = "machine:traust-core-rating"
+
+
+def admitting(vectors: Sequence[Decision]) -> Decision | None:
+    """The admitted proposal itself (triage, validation or fuzzing), never a re-application or
+    a person's countersign of it: strongest evidence first, latest within it."""
+    said = [
+        d
+        for d in judgement_order(vectors)
+        if d.challenged_cvss_vector is not None
+        and d.actor != REAPPLIER
+        and not (d.actor or "").startswith("human:")
+    ]
+    if not said:
+        return None
+    rank = {grade: i for i, grade in enumerate(("E0", "E1", "E2", "E3"))}
+    strongest = min(rank.get(str(d.evidence_grade), 4) for d in said)
+    return next(d for d in reversed(said) if rank.get(str(d.evidence_grade), 4) == strongest)
+
+
+def diverged(
+    reapplication: Decision,
+    history: Sequence[Decision],
+    rows: Sequence[DecisionDivergence],
+) -> tuple[DroppedMetric, ...]:
+    """A re-application's divergences, each metric's prior value read from the vector of the
+    proposal it was rebuilt from: the one `admitting` chose among the decisions held then."""
+    if not rows:
+        return ()
+    held = [
+        d
+        for d in history
+        if d.id != reapplication.id
+        and (
+            reapplication.created_at is None
+            or (d.created_at is not None and d.created_at <= reapplication.created_at)
+        )
+    ]
+    proposal = admitting(held)
+    admitted = Vector.parse(proposal.challenged_cvss_vector) if proposal is not None else None
+    found = []
+    for row in rows:
+        if admitted is None or (value := admitted.metrics.get(row.metric)) is None:
+            raise IntegrityError(
+                f"decision {reapplication.id}: divergence {row.metric} is not a metric of the "
+                "vector that admitted it"
+            )
+        found.append(DroppedMetric(metric=row.metric, prior_value=value, reason=row.reason))
+    return tuple(found)
 
 
 def same_base(vector: str, base: str) -> bool:

@@ -18,12 +18,13 @@ from uuid import UUID
 from traust_core.v1.models.cvss import CvssScore, CvssSource
 from traust_core.v1.models.findings import (
     Decision,
+    DecisionDivergence,
     Disposition,
     DroppedMetric,
     Occurrence,
     finding_state,
-    judgement_order,
     kind_of,
+    refuse_scored_twice,
     statement_key,
 )
 from traust_core.v1.models.vocabulary import DispositionAssurance, Severity, Validity
@@ -88,7 +89,7 @@ def fold(
         if d.validity is not None
         or d.severity is not None
         or d.resolution is not None
-        or d.cvss_vector is not None
+        or d.challenged_cvss_vector is not None
     ]
     disposition: Disposition | None = None
     if judged:
@@ -161,21 +162,6 @@ def published(
     return occurrence, picked.chosen
 
 
-def _original(vectors: Sequence[Decision]) -> Decision | None:
-    """The admitted proposal itself (triage, validation or fuzzing), never a re-application of
-    it: strongest evidence first, latest within it."""
-    said = [d for d in judgement_order(vectors) if d.actor != REAPPLIER and not _human(d)]
-    if not said:
-        return None
-    rank = {grade: i for i, grade in enumerate(("E0", "E1", "E2", "E3"))}
-    strongest = min(rank.get(str(d.evidence_grade), 4) for d in said)
-    return next(d for d in reversed(said) if rank.get(str(d.evidence_grade), 4) == strongest)
-
-
-def _human(decision: Decision) -> bool:
-    return (decision.actor or "").startswith("human:")
-
-
 def _same_commit(uow: TraustUnitOfWork, proposal: Decision, occurrence: Occurrence | None) -> bool:
     """The proposal was made on the commit the finding is reported at now."""
     if occurrence is None:
@@ -210,6 +196,7 @@ def stamp(
 ) -> Decision:
     """The single owner of the stored state: the draft and its finding stamped from one fold,
     in one transaction."""
+    refuse_scored_twice(draft)
     history = uow.decisions.list_for_finding(draft.finding_id) if history is None else history
     finding = uow.findings.get(draft.finding_id)
     folded = fold(
@@ -238,9 +225,6 @@ def restamp(
     return None
 
 
-REAPPLIER = "machine:traust-core-rating"
-
-
 def reapply(
     uow: TraustUnitOfWork,
     rating: RatingPolicy,
@@ -257,11 +241,11 @@ def reapply(
     D17 is re-checked when it's read. Nothing is notified: the record is the trail."""
     finding = uow.findings.get(finding_id)
     decisions = uow.decisions.list_for_finding(finding_id)
-    vectors = [d for d in decisions if d.cvss_vector is not None]
+    vectors = [d for d in decisions if d.challenged_cvss_vector is not None]
     if not vectors or finding.advisory_id is None:
         return None
     challenge = Disposition.fold(finding_id, vectors).challenge
-    proposal = _original(vectors)
+    proposal = challenged.admitting(vectors)
     occurrence, chosen = published(uow, finding_id, finding.advisory_id, cvss)
     authority = chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
     # the published Base: the authority's, else the report's own copy (as reads resolve it)
@@ -270,7 +254,7 @@ def reapply(
         base = occurrence.cvss_vector
     if challenge is None or proposal is None or base is None:
         return None
-    original = proposal.cvss_vector
+    original = proposal.challenged_cvss_vector
     assert original is not None
     structural: list[DroppedMetric] = []
     unbound: list[DroppedMetric] = []
@@ -291,8 +275,8 @@ def reapply(
         repository_ref_id=seen,
         artifact_id=proposal.artifact_id,
         evidence_grade=proposal.evidence_grade,
-        actor=REAPPLIER,
-        cvss_vector=vector,
+        actor=challenged.REAPPLIER,
+        challenged_cvss_vector=vector,
         rationale=(
             f"re-applied {original} on the published Base vector {base}"
             + (
@@ -310,10 +294,14 @@ def reapply(
     draft = stamp(draft, uow, rating, history=decisions, cvss=cvss)
     saved = uow.decisions.add_statement(draft)  # a concurrent restamp's twin returns its row
     assert saved.id is not None
-    held = {d.metric for d in uow.decision_dropped_metrics.list_for_decisions({saved.id})}
+    held = {d.metric for d in uow.decision_divergences.list_for_decisions({saved.id})}
     for dropped in [*structural, *unbound]:
         if dropped.metric not in held:
-            uow.decision_dropped_metrics.add(dropped.model_copy(update={"decision_id": saved.id}))
+            uow.decision_divergences.add(
+                DecisionDivergence(
+                    decision_id=saved.id, metric=dropped.metric, reason=dropped.reason
+                )
+            )
     log.info("finding %s: challenged vector re-applied on a new Base vector", finding_id)
     return saved
 

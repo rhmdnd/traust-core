@@ -287,7 +287,7 @@ class FindingCensus:
             if d.validity is not None
             or d.severity is not None
             or d.resolution is not None
-            or d.cvss_vector is not None
+            or d.challenged_cvss_vector is not None
         ]
         disposition = (
             Disposition.fold(finding_id, judged, lines, normalize=_normalized) if judged else None

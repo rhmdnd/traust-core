@@ -205,9 +205,9 @@ class FindingDecisions:
             draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
             Disposition.admit([], draft, principal, now)
             history = uow.decisions.list_for_finding(finding.id)
-            if draft.cvss_vector is not None:
+            if draft.challenged_cvss_vector is not None:
                 pending = Disposition.fold(finding.id, history).challenge
-                if pending is None or pending.vector != draft.cvss_vector:
+                if pending is None or pending.vector != draft.challenged_cvss_vector:
                     raise ForbiddenError(
                         f"{principal.ref}: a person countersigns the finding's pending "
                         "challenged vector as proposed, never a vector of their own"
@@ -826,9 +826,10 @@ class FindingDecisions:
             # admitted, never a fresh judgement against state that recording itself changed.
             # Another row of the document (another proposal) is judged on its own.
             for held in uow.decisions.list_for_finding(finding.id):
-                if (held.assessment_id, held.artifact_id) == replay and held.cvss_vector == str(
-                    parsed
-                ):
+                if (
+                    held.assessment_id,
+                    held.artifact_id,
+                ) == replay and held.challenged_cvss_vector == str(parsed):
                     try:  # this row's own evidence still has to hold
                         challenged.verify_evidence(proposal, kinds=kinds, verified=verified)
                     except challenged.ChallengeRefused as refused:
@@ -836,7 +837,7 @@ class FindingDecisions:
                             "finding %s: challenged vector not admitted: %s", finding.id, refused
                         )
                         return None
-                    return held.cvss_vector
+                    return held.challenged_cvss_vector
         occurrence, chosen = state_history.published(
             uow, finding.id, finding.advisory_id, self._cvss
         )
@@ -863,7 +864,7 @@ class FindingDecisions:
             assessment_id=uuid4(),  # a machine statement: Disposition.admit's evidence rule only
             statement_key="pending",
             evidence_grade=grade,
-            cvss_vector=vector,
+            challenged_cvss_vector=vector,
             occurred_at=now,
         )
         try:
@@ -936,7 +937,7 @@ class FindingDecisions:
             artifact_id=artifact_id,
             statement_key="pending",
             validity=validity,
-            cvss_vector=(
+            challenged_cvss_vector=(
                 self._challenge(
                     uow,
                     finding,
@@ -1464,7 +1465,7 @@ class FindingDecisions:
             evidence_grade=outcome.evidence_grade,
             rationale=outcome.rationale,
             # a live run's challenged vector, each changed metric citing one of its own steps
-            cvss_vector=(
+            challenged_cvss_vector=(
                 self._challenge(
                     uow,
                     finding,
@@ -1549,7 +1550,7 @@ class FindingDecisions:
                         validity=Validity.CONFIRMED,
                         evidence_grade=EvidenceGrade("E0"),
                         rationale=f"reproduced by a kept input (sha256 {digest})",
-                        cvss_vector=vector,
+                        challenged_cvss_vector=vector,
                         occurred_at=assessment.occurred_at,
                     ),
                     finding.repository_id,

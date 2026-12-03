@@ -53,7 +53,7 @@ DECISION = TableSpec(
         sa.Column("folded_proven", sa.Boolean, nullable=True),
         sa.Column("folded_unverified", sa.Boolean, nullable=True),
         text_column("folded_policy_version", nullable=True),
-        text_column("cvss_vector", nullable=True),
+        text_column("challenged_cvss_vector", nullable=True),
     ),
     append_only=True,
 )

@@ -34,7 +34,7 @@ from traust_core.v1.models.findings import (
     Cwe,
     Decision,
     DecisionApprover,
-    DroppedMetric,
+    DecisionDivergence,
     Finding,
     FindingCwe,
     FindingExternalRef,
@@ -394,20 +394,20 @@ class Seed:
     def decision_approver(self, decision: Decision | None = None, **kw: Any) -> DecisionApprover:
         return self._add("decision_approver", self.new_decision_approver(decision, **kw))
 
-    def new_decision_dropped_metric(
+    def new_decision_divergence(
         self, decision: Decision | None = None, **kw: Any
-    ) -> DroppedMetric:
+    ) -> DecisionDivergence:
         values = {
             "decision_id": saved_id(decision or self.decision()),
             "metric": f"M{self._next()}",
-            "prior_value": "L",
-            "reason": "different_commit",
+            "reason": "commit_mismatch",
         }
-        return DroppedMetric(**{**values, **kw})
+        return DecisionDivergence(**{**values, **kw})
 
-    def decision_dropped_metric(self, decision: Decision | None = None, **kw: Any) -> DroppedMetric:
-        dropped = self.new_decision_dropped_metric(decision, **kw)
-        return self._add("decision_dropped_metric", dropped)
+    def decision_divergence(
+        self, decision: Decision | None = None, **kw: Any
+    ) -> DecisionDivergence:
+        return self._add("decision_divergence", self.new_decision_divergence(decision, **kw))
 
     def new_review_item(self, finding: Finding | None = None, **kw: Any) -> ReviewItem:
         values = {"finding_id": saved_id(finding or self.finding()), "status": "pending"}

@@ -656,6 +656,28 @@ def test_decision_census_columns_carry_the_fold_in_judgement_order(seed: Seed) -
     assert u.census_reads.decisions_for_repositories([]) == []
 
 
+def test_decision_census_columns_carry_the_challenged_vector(seed: Seed) -> None:
+    repo = seed.repository()
+    vector = "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H"
+    seed.decision(seed.finding(repo), challenged_cvss_vector=vector)
+    [row] = seed.uow.census_reads.decisions_for_repositories([repo.id])
+    assert row.challenged_cvss_vector == vector
+
+
+def test_divergences_are_read_for_the_named_decisions_only(seed: Seed) -> None:
+    reapplied, other = seed.decision(), seed.decision()
+    first = seed.decision_divergence(reapplied, metric="MAV")
+    second = seed.decision_divergence(reapplied, metric="MPR", reason="metric_absent")
+    seed.decision_divergence(other)
+    found = seed.uow.decision_divergences.list_for_decisions({reapplied.id})
+    assert same_rows(found, [first, second])
+    assert {(d.metric, d.reason) for d in found} == {
+        ("MAV", "commit_mismatch"),
+        ("MPR", "metric_absent"),
+    }
+    assert seed.uow.decision_divergences.list_for_decisions(set()) == []
+
+
 def test_label_census_columns_read_first_category_in_recorded_order(seed: Seed) -> None:
     """(finding_id, label) of the `category` taxonomy only, (created_at, id) order: the
     census reads the one label it counts — the first of the taxonomy, as the views' own

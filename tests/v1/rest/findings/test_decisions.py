@@ -157,3 +157,54 @@ def test_restate_an_unknown_decision_is_404(context: Context, client: TestClient
         f"/v1/decisions/{uuid4()}/restatement", json=RESTATE, headers=bearer(context, ADMIN)
     )
     assert gone.status_code == 404
+
+
+# the challenged vector's score contract -----------------------------------------------------
+
+NVD = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+CORRECTED = NVD.replace("PR:N", "PR:H")  # a lowering: waits for a person's countersign
+
+
+def seed_pending_challenge(context: Context):
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        assessment = seed.assessment()
+        finding = seed.finding()
+        seed.occurrence(finding, assessment, cvss_vector=NVD)
+        seed.decision(
+            finding, assessment_id=assessment.id, challenged_cvss_vector=CORRECTED, actor=None
+        )
+        uow.commit()
+    return finding
+
+
+def test_a_rest_countersign_carrying_a_severity_is_refused(
+    context: Context, client: TestClient
+) -> None:
+    finding = seed_pending_challenge(context)
+    url = f"/v1/findings/{finding.id}/decisions"
+    both = {"rationale": WHY, "challenged_cvss_vector": CORRECTED, "severity": "high"}
+    refused = client.post(url, json=both, headers=bearer(context, ANALYST))
+    assert refused.status_code == 422
+    assert "carries no severity" in refused.json()["detail"]
+    listed = client.get(url, headers=bearer(context)).json()
+    assert [d["actor"] for d in listed] == [None]  # nothing recorded
+    signed = client.post(
+        url,
+        json={"rationale": WHY, "challenged_cvss_vector": CORRECTED},
+        headers=bearer(context, ANALYST),
+    )
+    assert signed.status_code == 200
+    assert (signed.json()["challenged_cvss_vector"], signed.json()["severity"]) == (
+        CORRECTED,
+        None,
+    )
+
+
+def test_a_rest_vector_of_a_persons_own_is_refused(context: Context, client: TestClient) -> None:
+    finding = seed_pending_challenge(context)
+    typed = {"rationale": WHY, "challenged_cvss_vector": NVD.replace("PR:N", "PR:L")}
+    refused = client.post(
+        f"/v1/findings/{finding.id}/decisions", json=typed, headers=bearer(context, ANALYST)
+    )
+    assert refused.status_code == 403
