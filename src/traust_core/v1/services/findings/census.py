@@ -330,10 +330,10 @@ class FindingCensus:
             cvss_score=published,
             sla_due=due,
             cvss_source=(
-                chosen.source
+                None
+                if published is None
+                else chosen.source
                 if chosen is not None
                 else CvssSource.SCANNER
-                if score is not None
-                else None
             ),
         )

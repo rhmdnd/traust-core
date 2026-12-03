@@ -1159,3 +1159,40 @@ def test_views_serve_the_published_score_while_sla_and_risk_follow_the_applied_c
         FindingFilter(repository_id=finding.repository_id), TimeBucket.MONTH
     )
     assert point.risk_index == 7.2  # the challenge's score, never the served 9.8
+
+
+def test_an_unscored_report_names_no_source_even_under_an_applied_challenge(
+    engine: Engine,
+) -> None:
+    """`cvss_source` is null exactly when the published `cvss_score` is: a report with a vector
+    but no score, under an applied challenge, has neither, in views and census alike."""
+    from traust_core.v1.services.findings.census import FindingCensus
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        assessment = seed.assessment(occurred_at=T0)
+        finding = seed.finding(fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest())
+        seed.occurrence(finding, assessment, cvss_vector=NVD, cvss_score=None)
+        seed.decision(
+            finding, assessment_id=assessment.id, challenged_cvss_vector=CORRECTED, actor=None
+        )
+        seed.decision(
+            finding,
+            assessment_id=None,
+            actor="human:analyst@example.com",
+            challenged_cvss_vector=CORRECTED,
+            occurred_at=T0 + timedelta(hours=1),
+        )
+        uow.commit()
+    with SqlTraustUnitOfWork(engine) as uow:
+        [shown] = FindingViewQuery(RATING).views(uow, [uow.findings.get(finding.id)])
+        [row] = [
+            r
+            for batch in FindingCensus(RATING, None, None).rows(uow, [finding.repository_id])
+            for r in batch
+            if r.finding_id == finding.id
+        ]
+    assert shown.cvss.challenge.status == "applied"
+    assert shown.effective_cvss_score == Decimal("7.2")  # the SLA and risk still count it
+    assert (shown.cvss_score, shown.cvss_source) == (None, None)
+    assert (row.cvss_score, row.cvss_source) == (None, None)

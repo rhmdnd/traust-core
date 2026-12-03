@@ -1534,9 +1534,10 @@ class FindingCvss(Model):
 
     @property
     def effective_source(self) -> CvssSource | None:
-        if self.selected is not None:
-            return self.selected.source
-        return CvssSource.SCANNER if self.score is not None else None
+        """Who stated `published_score`; None exactly when it is None."""
+        if self.published_score is None:
+            return None
+        return self.selected.source if self.selected is not None else CvssSource.SCANNER
 
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:
