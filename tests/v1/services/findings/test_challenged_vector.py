@@ -732,3 +732,21 @@ def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
         layer = uow.layers.find_for_update(finding.repository_id)
     assert event is not None and layer is not None
     assert json.loads(event.event_payload)["cvss_vector"] == reapplied.cvss_vector
+
+
+def test_a_second_row_proposing_the_same_vector_still_needs_its_own_evidence(
+    engine: Engine,
+) -> None:
+    assessment, finding = reported(engine, NVD)
+    first = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
+    service = decisions(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        got = service._challenge(
+            uow,
+            uow.findings.get(finding.id),
+            proposal(CORRECTED, cited("PR", "H", CITE)),
+            challenged.TRIAGE_EVIDENCE,
+            lambda e: False,  # this row's citation doesn't verify
+            replay=(first.assessment_id, first.artifact_id),
+        )
+    assert got is None

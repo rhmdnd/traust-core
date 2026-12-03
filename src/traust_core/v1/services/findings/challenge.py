@@ -189,14 +189,30 @@ def admit(
             raise ChallengeRefused(
                 f"{name} is listed as {metric.value}, the vector says {delta[name]}"
             )
+    verify_evidence(challenged, kinds=kinds, verified=verified)
+    return str(proposed)
+
+
+def verify_evidence(
+    challenged: ChallengedVector,
+    *,
+    kinds: frozenset[str],
+    verified: Callable[[Evidence], bool],
+) -> None:
+    """Every listed metric cites evidence, each of a kind this producer may cite, each verified;
+    else `ChallengeRefused`. The document's own check, whatever the finding's state."""
+    for metric in challenged.metrics:
         if not metric.evidence:
-            raise ChallengeRefused(f"uncited metric {name}: it lists no evidence")
+            raise ChallengeRefused(f"uncited metric {metric.metric}: it lists no evidence")
         for evidence in metric.evidence:
             if evidence.kind not in kinds:
-                raise ChallengeRefused(f"{name}: this producer can't cite {evidence.kind} evidence")
+                raise ChallengeRefused(
+                    f"{metric.metric}: this producer can't cite {evidence.kind} evidence"
+                )
             if not verified(evidence):
-                raise ChallengeRefused(f"{name}: its {evidence.kind} evidence doesn't verify")
-    return str(proposed)
+                raise ChallengeRefused(
+                    f"{metric.metric}: its {evidence.kind} evidence doesn't verify"
+                )
 
 
 def impact_row_binds(

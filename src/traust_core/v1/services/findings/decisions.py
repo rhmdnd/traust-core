@@ -829,6 +829,13 @@ class FindingDecisions:
                 if (held.assessment_id, held.artifact_id) == replay and held.cvss_vector == str(
                     parsed
                 ):
+                    try:  # this row's own evidence still has to hold
+                        challenged.verify_evidence(proposal, kinds=kinds, verified=verified)
+                    except challenged.ChallengeRefused as refused:
+                        log.info(
+                            "finding %s: challenged vector not admitted: %s", finding.id, refused
+                        )
+                        return None
                     return held.cvss_vector
         occurrence, chosen = state_history.published(
             uow, finding.id, finding.advisory_id, self._cvss
