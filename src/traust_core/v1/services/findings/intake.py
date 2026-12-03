@@ -23,6 +23,7 @@ from traust_core.v1.models.cvss import cvss_computed_score
 from traust_core.v1.models.dependencies import AdvisoryMatch
 from traust_core.v1.models.findings import (
     Cwe,
+    Decision,
     ExposureKey,
     Finding,
     FindingCandidate,
@@ -58,6 +59,7 @@ from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.ledger import LedgerService
 
 log = logging.getLogger(__name__)
 
@@ -83,8 +85,10 @@ class FindingIntake:
         objects: ObjectStore | None = None,
         rating: RatingPolicy | None = None,
         cvss: AdvisoryCvssReader | None = None,
+        ledger: LedgerService | None = None,
     ) -> None:
         self._uow = uow
+        self._ledger = ledger  # D18 re-applications a restamp records are proved there
         self._rating = rating or RatingPolicy(RatingConfig())
         self._cvss = cvss
         self._inventory = Inventory(uow)
@@ -208,13 +212,27 @@ class FindingIntake:
 
         def batches() -> None:
             for start in range(0, len(ids), _RESTAMP_BATCH):
+                reapplied: list[tuple[Decision, UUID]] = []
                 with self._uow.independent() as uow:
                     for finding_id in ids[start : start + _RESTAMP_BATCH]:
-                        state_history.restamp(uow, self._rating, finding_id, self._cvss)
+                        saved = state_history.restamp(uow, self._rating, finding_id, self._cvss)
+                        if saved is not None:
+                            reapplied.append((saved, uow.findings.get(finding_id).repository_id))
                     uow.commit()
+                self._prove(reapplied)
 
         # a caller's open transaction owns the wait; with none open, the batches run now
         self._uow.after_commit(batches)
+
+    def _prove(self, reapplied: Sequence[tuple[Decision, UUID]]) -> None:
+        """Append each committed D18 re-application to its repository's ledger layer and seal
+        each layer once (a batch's appends, then one signature per repository)."""
+        if self._ledger is None or not reapplied:
+            return
+        for decision, repository_id in reapplied:
+            self._ledger.append_decision(decision, repository_id, sign=False)
+        for repository_id in sorted({r for _, r in reapplied}, key=str):
+            self._ledger.seal(repository_id)
 
     def check(self, repository_id: UUID, candidates: Sequence[FindingCandidate]) -> None:
         """Refuse, writing nothing, what `accept` would refuse: lets a caller check before it

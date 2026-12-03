@@ -11,6 +11,7 @@ KEV, EPSS and threat-model matches never change a severity.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -687,3 +688,47 @@ def test_another_row_of_the_same_document_is_judged_on_its_own(engine: Engine) -
             replay=(first.assessment_id, first.artifact_id),
         )
     assert got == other  # not the first row's vector
+
+
+def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
+    """Owner decision 2026-12-03: every D18 re-application decision is proved in the ledger,
+    appended and sealed per repository by the restamp batch that recorded it."""
+    from traust_core.v1.services.findings.identity import IdentityPolicy
+    from traust_core.v1.services.findings.intake import FindingIntake
+    from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
+    from traust_core.v1.services.ledger import LedgerConfig, LedgerService
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        first = seed.assessment()
+        finding = seed.finding(
+            advisory_id=advisory.id,
+            advisory_match="confirmed",
+            fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+        )
+        seed.occurrence(finding, first, cvss_vector=NVD)
+        seed.decision(finding, assessment_id=first.id, cvss_vector=LOCAL, actor=None)
+        uow.commit()
+    reader = NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}))
+    uow = SqlTraustUnitOfWork(engine)
+    ledger = LedgerService(uow, LedgerConfig())
+    intake = FindingIntake(
+        uow,
+        IdentityPolicy(),
+        TaxonomyPolicy(),
+        rating=RATING,
+        cvss=reader,
+        ledger=ledger,  # type: ignore[arg-type]
+    )
+    intake.restamp_advisories({advisory.id})
+    with SqlTraustUnitOfWork(engine) as uow:
+        [reapplied] = [
+            d
+            for d in uow.decisions.list_for_finding(finding.id)
+            if d.actor == state_history.REAPPLIER
+        ]
+        event = uow.events.find_by_decision(reapplied.id)
+        layer = uow.layers.find_for_update(finding.repository_id)
+    assert event is not None and layer is not None
+    assert json.loads(event.event_payload)["cvss_vector"] == reapplied.cvss_vector

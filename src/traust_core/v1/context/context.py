@@ -1035,6 +1035,7 @@ class Context:
         sources = command_source(hosts, clock=self.clock, api=self.forge_api)
         rating = RatingPolicy(self.config.rating)
         cvss = self._advisory_cvss()
+        ledger = None if self.config.ledger is None else LedgerService(uow, self.config.ledger)
         intake = FindingIntake(
             uow,
             IdentityPolicy(),
@@ -1042,8 +1043,8 @@ class Context:
             objects=self.object_store,
             rating=rating,
             cvss=cvss,
+            ledger=ledger,
         )
-        ledger = None if self.config.ledger is None else LedgerService(uow, self.config.ledger)
         identity = self.config.identity
         spend = SpendService(
             uow,

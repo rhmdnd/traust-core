@@ -213,15 +213,18 @@ def restamp(
     rating: RatingPolicy,
     finding_id: UUID,
     cvss: AdvisoryCvssReader | None = None,
-) -> None:
+) -> Decision | None:
     """Refold one finding and stamp its current answer: after an occurrence, so the
-    effective severity follows the most recent report (Q8) under the standing judgment."""
+    effective severity follows the most recent report (Q8) under the standing judgment.
+    Returns the D18 re-application it recorded, if any, for the caller to append to the
+    ledger once its transaction commits."""
     finding = uow.findings.get(finding_id)
-    if reapply(uow, rating, finding_id, cvss) is not None:
-        return  # the re-application's own stamp is the finding's current answer
+    if (reapplied := reapply(uow, rating, finding_id, cvss)) is not None:
+        return reapplied  # the re-application's own stamp is the finding's current answer
     decisions = uow.decisions.list_for_finding(finding_id)
     folded = fold(uow, rating, finding_id, finding.kind, decisions, cvss, finding.advisory_id)
     folded.onto_finding(uow, finding_id)
+    return None
 
 
 REAPPLIER = "machine:traust-core-rating"
