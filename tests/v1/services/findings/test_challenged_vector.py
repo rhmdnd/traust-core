@@ -709,14 +709,13 @@ def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
         uow.commit()
     reader = NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}))
     uow = SqlTraustUnitOfWork(engine)
-    ledger = LedgerService(uow, LedgerConfig())
     intake = FindingIntake(
         uow,
         IdentityPolicy(),
         TaxonomyPolicy(),
         rating=RATING,
-        cvss=reader,
-        ledger=ledger,  # type: ignore[arg-type]
+        cvss=reader,  # type: ignore[arg-type]
+        ledger=lambda batch: LedgerService(batch, LedgerConfig()),
     )
     intake.restamp_advisories({advisory.id})
     with SqlTraustUnitOfWork(engine) as uow:
@@ -831,3 +830,36 @@ def test_census_and_views_rate_a_moved_finding_the_same_before_reapplication(
             if r.finding_id == finding.id
         ]
     assert [r.severity for r in rows] == [shown.effective_severity] == [Severity.CRITICAL]
+
+
+def test_a_reapplication_whose_proof_fails_is_never_committed(engine: Engine) -> None:
+    """The decision and its ledger event commit together: a failed append rolls the
+    re-application back, and the next restamp records it again."""
+    from traust_core.v1.errors import IntegrityError
+    from traust_core.v1.services.findings.identity import IdentityPolicy
+    from traust_core.v1.services.findings.intake import FindingIntake
+    from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
+
+    advisory, finding, _, _ = _moved(engine, LOCAL)
+
+    class Refusing:
+        def __init__(self, uow: Any) -> None: ...
+
+        def append_decision(self, *a: Any, **kw: Any) -> None:
+            raise IntegrityError("ledger refused the append")
+
+        def seal(self, repository_id: Any) -> None: ...
+
+    intake = FindingIntake(
+        SqlTraustUnitOfWork(engine),
+        IdentityPolicy(),
+        TaxonomyPolicy(),
+        rating=RATING,
+        cvss=reader_of(advisory, NEW_BASE),
+        ledger=Refusing,  # type: ignore[arg-type]
+    )
+    with pytest.raises(IntegrityError):
+        intake.restamp_advisories({advisory.id})
+    with SqlTraustUnitOfWork(engine) as uow:
+        rows = uow.decisions.list_for_finding(finding.id)
+    assert not [d for d in rows if d.actor == state_history.REAPPLIER]
