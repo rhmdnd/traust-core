@@ -144,3 +144,41 @@ def test_local_delete_keeps_the_directory_tree(tmp_path: Path) -> None:
     store.delete(key)
     assert (tmp_path / "artifacts/repo-liveness").is_dir()
     assert list(store.list("artifacts")) == []
+
+
+def test_ready_proves_the_store_can_serve(store: ObjectStore) -> None:
+    store.ready()  # an empty store is ready; only an absent one is not
+
+
+def test_a_symlinked_directory_inside_the_store_never_redirects_a_delete(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.json").write_bytes(b"not ours")
+    store = LocalObjectStore(tmp_path / "root")
+    (tmp_path / "root" / "artifacts").mkdir(parents=True)
+    (tmp_path / "root" / "artifacts").rmdir()
+    (tmp_path / "root" / "artifacts").symlink_to(outside, target_is_directory=True)
+    key = ObjectKey.parse("artifacts/keep.json")
+
+    with pytest.raises(ValidationError):
+        store.delete(key)
+    with pytest.raises(ValidationError):
+        store.exists(key)
+    with pytest.raises(ValidationError):
+        store.put(key, b"ours")
+    assert (outside / "keep.json").read_bytes() == b"not ours"
+
+
+def test_an_absent_root_is_a_lost_volume_never_an_empty_store(tmp_path: Path) -> None:
+    store = LocalObjectStore(tmp_path / "gone")
+    key = ObjectKey.parse("artifacts/repo-liveness/snapshot.json")
+
+    with pytest.raises(RepositoryError):
+        store.ready()
+    with pytest.raises(RepositoryError):
+        store.delete(key)  # never a silent success on a volume that is not there
+    with pytest.raises(RepositoryError):
+        store.stat(key)  # never NotFound: a lost volume is not a pruned document
+    assert store.exists(key) is False  # a cache miss stays a miss

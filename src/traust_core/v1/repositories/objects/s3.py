@@ -156,6 +156,12 @@ class S3ObjectStore:
         except (BotoCoreError, ClientError) as e:
             raise RepositoryError(f"S3ObjectStore: delete {key} failed") from e
 
+    def ready(self) -> None:
+        try:
+            self._probe_bucket()
+        except (BotoCoreError, ClientError) as e:
+            raise RepositoryError(f"S3ObjectStore: bucket {self._bucket!r} is not reachable") from e
+
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:
         scope = f"{self._base}{prefix.rstrip('/')}/" if prefix else self._base
         # S3 lists in byte order, which is str order for the ASCII keys ObjectKey allows.
