@@ -4,6 +4,7 @@ from collections.abc import Collection
 from typing import Protocol
 from uuid import UUID
 
+from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.findings import DroppedMetric
 from traust_core.v1.repositories.tables import (
     TRAUST,
@@ -28,7 +29,9 @@ DECISION_DROPPED_METRIC = TableSpec(
 
 
 class DecisionDroppedMetricRepository(RecordRepository[DroppedMetric], Protocol):
-    def list_for_decisions(self, decision_ids: Collection[UUID]) -> list[DroppedMetric]:
+    def list_for_decisions(
+        self, decision_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
+    ) -> list[DroppedMetric]:
         """The environmental metrics re-applications dropped (D18), for these decisions."""
         ...
 
@@ -37,11 +40,12 @@ class SqlDecisionDroppedMetricRepository(SqlAppendOnlyRepository[DroppedMetric])
     spec = DECISION_DROPPED_METRIC
     record = DroppedMetric
 
-    def list_for_decisions(self, decision_ids: Collection[UUID]) -> list[DroppedMetric]:
-        if not decision_ids:
-            return []
-        c = self.table.c
-        return self._many(
-            f"dropped metrics of {len(decision_ids)} decisions",
-            c.decision_id.in_(list(decision_ids)),
+    def list_for_decisions(
+        self, decision_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
+    ) -> list[DroppedMetric]:
+        return self._many_in(
+            "dropped metrics of decisions",
+            self.table.c.decision_id,
+            decision_ids,
+            read_budget=read_budget,
         )

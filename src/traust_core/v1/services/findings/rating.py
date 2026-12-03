@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import pydantic
 
@@ -167,6 +168,7 @@ def finding_cvss(
     authority = [s for s in picked.scores if s.source is not CvssSource.SCANNER] if picked else []
     chosen = picked.chosen if picked is not None else None
     return FindingCvss(
+        counted=RatingPolicy.counted_score(occurrence, chosen, challenge),
         score=occurrence.cvss_score,
         vector=occurrence.cvss_vector,
         severity=severity_of(occurrence.cvss_vector),
@@ -233,15 +235,33 @@ class RatingPolicy:
         chosen: CvssScore | None = None,
         *,
         bound: bool = True,
+        advisory: bool | None = None,
     ) -> SeverityLabel:
         """The label and its provenance: an applied challenged vector's band (D13, D17), else
         the selected authority's band, else the band the occurrence's vector computes, else a
         judgement's re-rating, else the scanner's word — the score, never a word, is the
         authority for what was scored. KEV and EPSS never enter it."""
-        state = self.challenge_state(occurrence, disposition, chosen, bound=bound)
+        state = self.challenge_state(
+            occurrence, disposition, chosen, bound=bound, advisory=advisory
+        )
         if state is not None and state.applied:
             return SeverityLabel(severity=state.severity, basis=SeverityBasis(state.basis))
         return self._published(occurrence, disposition, chosen)
+
+    @staticmethod
+    def counted_score(
+        occurrence: Any,
+        chosen: CvssScore | None,
+        challenge: challenged.ChallengeState | None = None,
+    ) -> Decimal | None:
+        """The score a finding counts at for its SLA floor and risk weight: an applied
+        challenge's (its severity's own score), else the selected statement's, else the
+        occurrence's."""
+        if challenge is not None and challenge.applied:
+            return challenge.score
+        if chosen is not None:
+            return chosen.score
+        return occurrence.cvss_score if occurrence is not None else None
 
     def challenge_state(
         self,
@@ -251,6 +271,7 @@ class RatingPolicy:
         dropped: Sequence[DroppedMetric] = (),
         *,
         bound: bool = True,
+        advisory: bool | None = None,
     ) -> challenged.ChallengeState | None:
         """What the finding's admitted challenged vector does today: scored by the calculator,
         re-applied on a changed published Base vector (D18), applied unless it lowers the band
@@ -264,11 +285,10 @@ class RatingPolicy:
         base = authority.vector if authority is not None else None
         if base is None and occurrence is not None:
             base = occurrence.cvss_vector
-        # an Environmental challenge is over an advisory's published Base vector: the authority's,
-        # else (no authority statement kept) the advisory's own, as the report states it
-        environmental = authority is not None or challenged.has_environmental(
-            disposition.challenge.vector
-        )
+        # an Environmental challenge is over an advisory's published Base vector: the
+        # authority's, else (no authority statement kept) the report's copy of it. `advisory`:
+        # whether the finding names one; unknown to a caller, an authority statement says so
+        environmental = authority is not None if advisory is None else advisory
         return challenged.resolve(
             disposition.challenge,
             advisory=environmental,
@@ -304,9 +324,12 @@ class RatingPolicy:
         chosen: CvssScore | None = None,
         *,
         bound: bool = True,
+        advisory: bool | None = None,
     ) -> Severity | None:
         """`severity_label`'s severity, without the provenance."""
-        return self.severity_label(occurrence, disposition, chosen, bound=bound).severity
+        return self.severity_label(
+            occurrence, disposition, chosen, bound=bound, advisory=advisory
+        ).severity
 
     def sla_due(
         self, severity: Severity | None, opened_at: datetime, cvss_score: Decimal | None = None

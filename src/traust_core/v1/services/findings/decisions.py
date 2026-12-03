@@ -7,12 +7,13 @@ from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import (
     ConfigError,
     ConflictError,
+    DocumentError,
     ForbiddenError,
     IntegrityError,
     NotFoundError,
@@ -806,13 +807,15 @@ class FindingDecisions:
         self,
         uow: TraustUnitOfWork,
         finding: Finding,
-        proposal: Any,
+        proposal: challenged.ChallengedVector | None,
         kinds: frozenset[str],
-        verified: Callable[[Any], bool],
+        verified: Callable[[challenged.Evidence], bool],
+        grade: EvidenceGrade | str | None = None,
     ) -> str | None:
         """The challenged vector Core admits for `finding`, else None (the verdict still
         records). It challenges the published statement: the selected authority's vector for
-        an advisory-backed finding, else the finding's own reported vector (D13)."""
+        an advisory-backed finding, else the finding's own reported vector (D13). A proposal
+        on weaker evidence (`grade`) never overrides a stronger admitted one."""
         if proposal is None:
             return None
         assert finding.id is not None
@@ -826,7 +829,7 @@ class FindingDecisions:
         if current is None and occurrence is not None:
             current = occurrence.cvss_vector
         try:
-            return challenged.admit(
+            vector = challenged.admit(
                 proposal,
                 current=current,
                 advisory=finding.advisory_id is not None,
@@ -836,6 +839,21 @@ class FindingDecisions:
         except challenged.ChallengeRefused as refused:
             log.info("finding %s: challenged vector not admitted: %s", finding.id, refused)
             return None
+        now = self._clock.now()
+        draft = Decision(
+            finding_id=finding.id,
+            assessment_id=uuid4(),  # a machine statement: Disposition.admit's evidence rule only
+            statement_key="pending",
+            evidence_grade=grade,
+            cvss_vector=vector,
+            occurred_at=now,
+        )
+        try:
+            Disposition.admit(uow.decisions.list_for_finding(finding.id), draft, None, now)
+        except ValidationError as weaker:
+            log.info("finding %s: challenged vector not admitted: %s", finding.id, weaker)
+            return None
+        return vector
 
     def _impact_bound(
         self, uow: TraustUnitOfWork, ref_id: UUID | None, finding: Finding, evidence: Any
@@ -850,7 +868,10 @@ class FindingDecisions:
             return False
         if analysed.kind != AssessmentKind.IMPACT or finding.advisory_id is None:
             return False
-        doc = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
+        try:  # an IMPACT assessment also holds below-range packets and verdicts
+            doc = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
+        except (DocumentError, ValidationError):
+            return False
         named = uow.advisories.find_by_identifier(doc.metadata.cve)
         wanted = uow.advisories.get(finding.advisory_id)
         return challenged.impact_row_binds(
@@ -1427,6 +1448,7 @@ class FindingDecisions:
                     row.challenged_vector,
                     challenged.VALIDATION_EVIDENCE,
                     lambda e: e.step_id in {step.step_id for step in row.steps},
+                    outcome.evidence_grade,
                 )
                 if row is not None and outcome.verdict == ValidationVerdict.CONFIRMED
                 else None
@@ -1490,6 +1512,7 @@ class FindingDecisions:
                     lambda e, crasher=crasher, digest=digest: (
                         e.crasher == crasher and e.sha256 == digest
                     ),
+                    EvidenceGrade("E0"),
                 )
                 decision, created = self._run_statement(
                     uow,

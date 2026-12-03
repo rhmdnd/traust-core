@@ -301,13 +301,12 @@ class FindingCensus:
             reported=occurrence is not None,
             document="occurrence",
         ).chosen
-        severity = self._rating.effective_severity(occurrence, disposition, chosen)
-        score = chosen.score if chosen is not None else None
-        if chosen is None and occurrence is not None:
-            score = occurrence.cvss_score
-        challenge = self._rating.challenge_state(occurrence, disposition, chosen)
-        if challenge is not None and challenge.applied:
-            score = challenge.score  # the SLA floor follows the severity's own score
+        advisory = advisory_id is not None
+        severity = self._rating.effective_severity(
+            occurrence, disposition, chosen, advisory=advisory
+        )
+        challenge = self._rating.challenge_state(occurrence, disposition, chosen, advisory=advisory)
+        score = self._rating.counted_score(occurrence, chosen, challenge)
         folded = claim_fold(claims.get(finding_id, ()), as_of)
         category = categories.get(finding_id)
         if folded is not None and folded.claim is not None:

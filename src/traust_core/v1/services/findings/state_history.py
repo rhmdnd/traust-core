@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -125,7 +124,9 @@ def fold(
     bound = challenge_bound_in(uow, disposition, occurrence, judged)
     return Folded(
         state=finding_state(kind_of(kind, tuple(d.validity for d in decisions)), disposition),
-        severity=rating.effective_severity(occurrence, disposition, picked.chosen, bound=bound),
+        severity=rating.effective_severity(
+            occurrence, disposition, picked.chosen, bound=bound, advisory=advisory_id is not None
+        ),
         decided=disposition is not None,
         proven=disposition is not None
         and disposition.assurance == DispositionAssurance.EXECUTION_PROVEN,
@@ -256,11 +257,11 @@ def reapply(
     proposal = next(d for d in decisions if d.id == challenge.decision_id)
     bound = challenge_bound_in(uow, disposition, occurrence, decisions)
     vector, structural, unbound = challenged.reapplied(challenge.vector, chosen.vector, bound=bound)
-    seen = (
-        AssessmentLog(uow).get(occurrence.assessment_id).repository_ref_id
-        if occurrence is not None
-        else None
-    )
+    reported = AssessmentLog(uow).get(occurrence.assessment_id) if occurrence is not None else None
+    seen = reported.repository_ref_id if reported is not None else None
+    # as of the report that triggered it, never the wall clock: a proposal recorded later for
+    # an earlier run still orders by its own time against this one
+    at = max(proposal.occurred_at, reported.occurred_at) if reported else proposal.occurred_at
     draft = Decision(
         finding_id=finding_id,
         repository_ref_id=seen,
@@ -276,16 +277,19 @@ def reapply(
                 else ""
             )
         ),
-        occurred_at=datetime.now(UTC),
+        occurred_at=at,
         statement_key="pending",
     )
     draft = draft.model_copy(update={"statement_key": statement_key(draft)})
     if any(d.statement_key == draft.statement_key for d in decisions):
         return None
     draft = stamp(draft, uow, rating, history=decisions, cvss=cvss)
-    saved = uow.decisions.add_statement(draft)
+    saved = uow.decisions.add_statement(draft)  # a concurrent restamp's twin returns its row
+    assert saved.id is not None
+    held = {d.metric for d in uow.decision_dropped_metrics.list_for_decisions({saved.id})}
     for dropped in [*structural, *unbound]:
-        uow.decision_dropped_metrics.add(dropped.model_copy(update={"decision_id": saved.id}))
+        if dropped.metric not in held:
+            uow.decision_dropped_metrics.add(dropped.model_copy(update={"decision_id": saved.id}))
     log.info("finding %s: challenged vector re-applied on a new Base vector", finding_id)
     return saved
 

@@ -94,7 +94,9 @@ class FindingFacts:
             labels[fl.finding_id].append(fl)
         dropped: defaultdict[UUID, list[DroppedMetric]] = defaultdict(list)
         challenged = {d.id for ds in decisions.values() for d in ds if d.id and d.cvss_vector}
-        for row in uow.decision_dropped_metrics.list_for_decisions(challenged):
+        for row in uow.decision_dropped_metrics.list_for_decisions(
+            challenged, read_budget=read_budget
+        ):
             assert row.decision_id is not None
             dropped[row.decision_id].append(row)
         return cls(

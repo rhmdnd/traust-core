@@ -1496,14 +1496,13 @@ class FindingCvss(Model):
     selected: SelectedCvss | None = None
     conflict: bool = False
     challenge: CvssChallenge | None = None
+    # the score the finding counts at, as `RatingPolicy.counted_score` decides (SLA, risk)
+    counted: Decimal | None = Field(default=None, exclude=True)
 
     @property
     def effective_score(self) -> Decimal | None:
-        """The score the finding counts at: an applied challenge's, else the selected
-        statement's, else the occurrence's."""
-        if self.challenge is not None and self.challenge.status == "applied":
-            return self.challenge.score
-        return self.selected.score if self.selected is not None else self.score
+        """The score the finding counts at (`RatingPolicy.counted_score`)."""
+        return self.counted
 
     @property
     def effective_source(self) -> CvssSource | None:

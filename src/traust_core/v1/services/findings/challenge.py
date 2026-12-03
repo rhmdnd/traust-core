@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Literal, Protocol
 from uuid import UUID
 
 from traust_core.v1.models.cvss import challenge_severity_of, cvss_challenge_score
@@ -53,10 +53,40 @@ TRIAGE_EVIDENCE = frozenset({"citation", "impact_row"})
 VALIDATION_EVIDENCE = frozenset({"validation_step"})
 FUZZ_EVIDENCE = frozenset({"fuzz_reproducer"})
 
-ENVIRONMENTAL = "environmental"
-CORRECTED_BASE = "corrected_base"
-APPLIED = "applied"
-AWAITING_SIGNOFF = "awaiting_signoff"
+ENVIRONMENTAL: Basis = "environmental"
+CORRECTED_BASE: Basis = "corrected_base"
+APPLIED: Status = "applied"
+AWAITING_SIGNOFF: Status = "awaiting_signoff"
+
+
+class Evidence(Protocol):
+    """One `metric_evidence` entry as an artifact view or contracts DTO exposes it."""
+
+    kind: str
+    citation: str | None
+    impact_artifact: str | None
+    module: str | None
+    installed_version: str | None
+    step_id: str | None
+    crasher: str | None
+    sha256: str | None
+
+
+class ChallengedMetric(Protocol):
+    metric: str
+    value: str
+    evidence: Sequence[Evidence]
+
+
+class ChallengedVector(Protocol):
+    """The contracts `challenged_vector` shape: a vector and its changed metrics, no score."""
+
+    vector: str
+    metrics: Sequence[ChallengedMetric]
+
+
+Basis = Literal["environmental", "corrected_base"]
+Status = Literal["applied", "awaiting_signoff"]
 
 
 class ChallengeRefused(Exception):
@@ -118,12 +148,12 @@ def changed(current: Vector, proposed: Vector) -> dict[str, str]:
 
 
 def admit(
-    challenged: Any,
+    challenged: ChallengedVector,
     *,
     current: str | None,
     advisory: bool,
     kinds: frozenset[str],
-    verified: Callable[[Any], bool],
+    verified: Callable[[Evidence], bool],
 ) -> str:
     """The proposal's vector when Core admits it, else `ChallengeRefused` with the reason.
     `current` is the vector it challenges: the selected authority's for an advisory-backed
@@ -134,7 +164,7 @@ def admit(
         raise ChallengeRefused("the finding has no CVSS vector to challenge")
     if proposed is None or score(challenged.vector) is None:
         raise ChallengeRefused(f"the calculator can't score {challenged.vector!r}")
-    if proposed.major != base.major:
+    if proposed.prefix != base.prefix:
         raise ChallengeRefused(f"{proposed.prefix} doesn't challenge a {base.prefix} vector")
     delta = changed(base, proposed)
     if not delta:
@@ -159,6 +189,8 @@ def admit(
             raise ChallengeRefused(
                 f"{name} is listed as {metric.value}, the vector says {delta[name]}"
             )
+        if not metric.evidence:
+            raise ChallengeRefused(f"uncited metric {name}: it lists no evidence")
         for evidence in metric.evidence:
             if evidence.kind not in kinds:
                 raise ChallengeRefused(f"{name}: this producer can't cite {evidence.kind} evidence")
@@ -168,7 +200,7 @@ def admit(
 
 
 def impact_row_binds(
-    evidence: Any,
+    evidence: Evidence,
     *,
     ref_id: UUID | None,
     analysed_ref: UUID | None,
@@ -230,15 +262,10 @@ def without(vector: str, metrics: Iterable[str]) -> str:
     return str(Vector(parsed.prefix, {m: v for m, v in parsed.metrics.items() if m not in gone}))
 
 
-def has_environmental(vector: str) -> bool:
-    parsed = Vector.parse(vector)
-    return parsed is not None and bool(parsed.environmental())
-
-
 def same_base(vector: str, base: str) -> bool:
     old, new = Vector.parse(vector), Vector.parse(base)
-    if old is None or new is None or old.major != new.major:
-        return False
+    if old is None or new is None or old.prefix != new.prefix:
+        return False  # another version is another published Base (3.0 → 3.1 re-applies)
     keep = _BASE[old.major]
     return {m: old.metrics.get(m) for m in keep} == {m: new.metrics.get(m) for m in keep}
 
@@ -250,8 +277,8 @@ class ChallengeState:
     vector: str
     score: Decimal | None
     severity: Severity
-    basis: str
-    status: str
+    basis: Basis
+    status: Status
     decision_id: UUID | None
     dropped: tuple[DroppedMetric, ...]
 

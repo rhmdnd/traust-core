@@ -236,10 +236,18 @@ class FindingViewQuery:
             document=f"occurrence:{scored.id}" if scored is not None else "",
         )
         bound = facts.challenge_bound(disposition, scored)
-        label = self._rating.severity_label(scored, disposition, picked.chosen, bound=bound)
+        advisory = finding.advisory_id is not None
+        label = self._rating.severity_label(
+            scored, disposition, picked.chosen, bound=bound, advisory=advisory
+        )
         severity = label.severity
         challenge = self._rating.challenge_state(
-            scored, disposition, picked.chosen, facts.dropped_metrics(disposition), bound=bound
+            scored,
+            disposition,
+            picked.chosen,
+            facts.dropped_metrics(disposition),
+            bound=bound,
+            advisory=advisory,
         )
         cvss = finding_cvss(scored, label, picked, challenge)
         # the reporting assessments' own times — the occurrence→assessment

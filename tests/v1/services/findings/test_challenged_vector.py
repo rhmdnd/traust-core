@@ -42,6 +42,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
 from traust_core.v1.models.vocabulary import ActorKind, DispositionAssurance, Severity
+from traust_core.v1.repositories import InMemoryObjectStore, ObjectKey
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
@@ -483,6 +484,7 @@ def test_restamp_records_a_reapplication_with_its_dropped_metrics(engine: Engine
         reapplied = next(d for d in rows if d.actor == state_history.REAPPLIER)
         dropped = uow.decision_dropped_metrics.list_for_decisions({reapplied.id})
     assert reapplied.cvss_vector == NEW_BASE
+    assert reapplied.occurred_at == T0 + timedelta(days=1)  # the triggering report's time
     assert reapplied.evidence_grade == proposed.evidence_grade
     assert [(d.metric, d.prior_value, d.reason) for d in dropped] == [
         ("MAV", "L", "different_commit")
@@ -514,5 +516,97 @@ def test_a_challenged_citation_is_parsed_as_a_field_and_an_unparseable_one_never
 
 
 def test_an_advisory_finding_with_no_authority_kept_is_still_environmental() -> None:
-    state = RATING.challenge_state(occurrence(NVD), folded(LOCAL, LOCAL), None)
+    state = RATING.challenge_state(occurrence(NVD), folded(LOCAL, LOCAL), None, advisory=True)
     assert state is not None and state.basis == "environmental"
+
+
+def test_a_corrected_base_carrying_reported_environmental_metrics_stays_corrected() -> None:
+    reported = NVD + "/CR:H"  # a finding with no advisory whose report states a CR
+    corrected = reported.replace("PR:N", "PR:H")
+    state = RATING.challenge_state(
+        occurrence(reported), folded(corrected, corrected), None, advisory=False
+    )
+    assert state is not None
+    assert (state.basis, state.vector) == ("corrected_base", corrected)  # never re-applied
+
+
+def test_a_listed_metric_with_no_evidence_is_uncited() -> None:
+    with pytest.raises(challenged.ChallengeRefused, match="lists no evidence"):
+        admit(proposal(LOCAL, cited("MAV", "L")))
+
+
+def test_a_challenge_never_changes_the_base_version() -> None:
+    v30 = LOCAL.replace("CVSS:3.1", "CVSS:3.0")
+    with pytest.raises(challenged.ChallengeRefused, match="doesn't challenge"):
+        admit(proposal(v30, cited("MAV", "L", CITE)))
+
+
+def test_a_new_minor_version_of_the_published_base_reapplies() -> None:
+    v30 = NVD.replace("CVSS:3.1", "CVSS:3.0")
+    state = RATING.challenge_state(occurrence(), folded(LOCAL, LOCAL), authority(v30))
+    assert state is not None and state.vector == v30 + "/MAV:L"
+
+
+def test_the_counted_score_is_ratings_and_the_view_reads_it() -> None:
+    applied = RATING.challenge_state(occurrence(), folded(LOCAL, LOCAL), authority())
+    waiting = RATING.challenge_state(occurrence(), folded(LOCAL), authority())
+    assert RatingPolicy.counted_score(occurrence(), authority(), applied) == Decimal("8.4")
+    assert RatingPolicy.counted_score(occurrence(), authority(), waiting) == Decimal("9.8")
+    label = RATING.severity_label(occurrence(), folded(LOCAL, LOCAL), authority())
+    picked = NS(scores=(authority(),), chosen=authority())
+    cvss = finding_cvss(occurrence(), label, picked, applied)  # type: ignore[arg-type]
+    assert cvss is not None and cvss.effective_score == Decimal("8.4")
+
+
+def test_the_rest_countersign_body_carries_the_pending_vector() -> None:
+    from traust_core.v1.rest.findings.decisions import DecisionBody
+
+    body = DecisionBody(rationale="the cited guard holds", cvss_vector=LOCAL)
+    assert RecordDecision(finding_id=uuid4(), **body.model_dump()).cvss_vector == LOCAL
+
+
+def test_a_weaker_challenge_never_overrides_a_stronger_one_on_the_recording_path(
+    engine: Engine,
+) -> None:
+    assessment, finding = reported(engine, NVD)
+    corrected = NVD.replace("PR:N", "PR:H")
+    with SqlTraustUnitOfWork(engine) as uow:
+        Seed(uow).decision(
+            finding,
+            assessment_id=assessment,
+            cvss_vector=corrected,
+            evidence_grade="E0",
+            actor=None,
+        )
+        uow.commit()
+    other = NVD.replace("PR:N", "PR:L")
+    service = decisions(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        got = service._challenge(
+            uow,
+            uow.findings.get(finding.id),
+            proposal(other, cited("PR", "L", CITE)),
+            challenged.TRIAGE_EVIDENCE,
+            lambda e: True,
+        )
+    assert got is None  # ungraded triage can't override an E0 challenge
+
+
+def test_a_wrong_impact_artifact_is_unbound_never_an_error(engine: Engine) -> None:
+    objects = InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        finding = seed.finding(advisory_id=advisory.id, advisory_match="confirmed")
+        impact = seed.assessment(kind="impact")
+        ref = objects.put(ObjectKey.parse("impact/packet.json"), b'{"not": "an impact analysis"}')
+        artifact = seed.artifact(
+            impact, kind="impact-analysis", digest=ref.sha256, uri=str(ref.key)
+        )
+        uow.commit()
+    service = decisions(engine, objects)
+    evidence = NS(
+        kind="impact_row", impact_artifact=str(artifact.id), module="m", installed_version="1"
+    )
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert service._impact_bound(uow, impact.repository_ref_id, finding, evidence) is False

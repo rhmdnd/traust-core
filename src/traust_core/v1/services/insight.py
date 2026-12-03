@@ -1158,12 +1158,16 @@ class ContainerFindingsView:
                 reported=True,
                 document=f"occurrence:{latest.id}",
             )
-            label = self._rating.severity_label(latest, view.disposition, picked.chosen)
+            advisory = view.finding.advisory_id is not None
+            label = self._rating.severity_label(
+                latest, view.disposition, picked.chosen, advisory=advisory
+            )
             challenge = self._rating.challenge_state(
                 latest,
                 view.disposition,
                 picked.chosen,
                 view.cvss.challenge.dropped if view.cvss and view.cvss.challenge else (),
+                advisory=advisory,
             )
             selected = view.model_copy(
                 update={
