@@ -820,11 +820,15 @@ class FindingDecisions:
         if proposal is None:
             return None
         assert finding.id is not None
-        if replay is not None:
-            # the same document recorded again: what its first recording admitted, never a
-            # fresh judgement against state that recording itself changed
+        parsed = challenged.Vector.parse(proposal.vector)
+        if replay is not None and parsed is not None:
+            # the same proposal from the same document recorded again: what its first recording
+            # admitted, never a fresh judgement against state that recording itself changed.
+            # Another row of the document (another proposal) is judged on its own.
             for held in uow.decisions.list_for_finding(finding.id):
-                if (held.assessment_id, held.artifact_id) == replay:
+                if (held.assessment_id, held.artifact_id) == replay and held.cvss_vector == str(
+                    parsed
+                ):
                     return held.cvss_vector
         occurrence, chosen = state_history.published(
             uow, finding.id, finding.advisory_id, self._cvss

@@ -670,3 +670,20 @@ def test_with_no_authority_kept_a_new_reported_base_reapplies_and_records(engine
         rows = uow.decisions.list_for_finding(finding.id)
     reapplied = [d for d in rows if d.actor == state_history.REAPPLIER]
     assert [d.cvss_vector for d in reapplied] == [NEW_BASE + "/MAV:L"]  # same commit: kept
+
+
+def test_another_row_of_the_same_document_is_judged_on_its_own(engine: Engine) -> None:
+    assessment, finding = reported(engine, NVD)
+    first = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
+    other = NVD.replace("PR:N", "PR:L")
+    service = decisions(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        got = service._challenge(
+            uow,
+            uow.findings.get(finding.id),
+            proposal(other, cited("PR", "L", CITE)),
+            challenged.TRIAGE_EVIDENCE,
+            lambda e: True,
+            replay=(first.assessment_id, first.artifact_id),
+        )
+    assert got == other  # not the first row's vector
