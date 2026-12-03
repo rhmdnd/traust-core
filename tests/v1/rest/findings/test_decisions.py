@@ -8,6 +8,7 @@ from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer, same_as_in_process
 from tests.v1.rest.findings.conftest import ADMIN, ANALYST
 from traust_core.v1.context import Context
+from traust_core.v1.models.findings import Finding
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
 WHY = "the triage misread the sink, this is exploitable"
@@ -165,7 +166,7 @@ NVD = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 CORRECTED = NVD.replace("PR:N", "PR:H")  # a lowering: waits for a person's countersign
 
 
-def seed_pending_challenge(context: Context):
+def seed_pending_challenge(context: Context) -> Finding:
     with SqlTraustUnitOfWork(context.database) as uow:
         seed = Seed(uow)
         assessment = seed.assessment()

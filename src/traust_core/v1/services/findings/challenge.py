@@ -28,6 +28,7 @@ from uuid import UUID
 from traust_core.v1.errors import IntegrityError
 from traust_core.v1.models.cvss import challenge_severity_of, cvss_challenge_score
 from traust_core.v1.models.findings import (
+    REAPPLIER,
     Decision,
     DecisionDivergence,
     DispositionChallenge,
@@ -245,17 +246,20 @@ def impact_row_binds(
 
 def reapply(vector: str, base: str) -> tuple[str, list[DroppedMetric]]:
     """`vector`'s environmental metrics on the published Base vector `base` (D18), and the
-    ones the new version has no such metric for (dropped)."""
+    ones the new version has no such metric or value for (dropped): the calculator decides."""
     old, new = Vector.parse(vector), Vector.parse(base)
     assert old is not None and new is not None
-    env = old.environmental()
-    if old.major != new.major:
-        return str(new), [
-            DroppedMetric(metric=m, prior_value=v, reason=DivergenceReason.METRIC_ABSENT)
-            for m, v in env.items()
-        ]
-    kept = {m: v for m, v in new.metrics.items() if m not in _ENVIRONMENTAL[new.major]}
-    return str(Vector(new.prefix, {**kept, **env})), []
+    carried = {m: v for m, v in new.metrics.items() if m not in _ENVIRONMENTAL[new.major]}
+    dropped = []
+    for m, v in old.environmental().items():
+        trial = Vector(new.prefix, {**carried, m: v})
+        if m in _ENVIRONMENTAL[new.major] and score(str(trial)) is not None:
+            carried[m] = v
+        else:
+            dropped.append(
+                DroppedMetric(metric=m, prior_value=v, reason=DivergenceReason.METRIC_ABSENT)
+            )
+    return str(Vector(new.prefix, carried)), dropped
 
 
 def reapplied(
@@ -282,9 +286,6 @@ def without(vector: str, metrics: Iterable[str]) -> str:
     assert parsed is not None
     gone = set(metrics)
     return str(Vector(parsed.prefix, {m: v for m, v in parsed.metrics.items() if m not in gone}))
-
-
-REAPPLIER = "machine:traust-core-rating"
 
 
 def admitting(vectors: Sequence[Decision]) -> Decision | None:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -225,6 +226,9 @@ def restamp(
     return None
 
 
+_AFTER = timedelta(milliseconds=1)
+
+
 def reapply(
     uow: TraustUnitOfWork,
     rating: RatingPolicy,
@@ -270,6 +274,10 @@ def reapply(
     # as of the report that triggered it, never the wall clock: a proposal recorded later for
     # an earlier run still orders by its own time against this one
     at = max(proposal.occurred_at, reported.occurred_at) if reported else proposal.occurred_at
+    in_force = next((d for d in decisions if d.id == challenge.decision_id), None)
+    # it replaces the vector in force, so it falls after it at the store's resolution (ms)
+    if in_force is not None and at < in_force.occurred_at + _AFTER:
+        at = in_force.occurred_at + _AFTER
     draft = Decision(
         finding_id=finding_id,
         repository_ref_id=seen,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
@@ -958,6 +958,8 @@ class Restatement(Model):
 
 
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
+# core's own actor for a D18 re-application of an admitted challenged vector
+REAPPLIER = "machine:traust-core-rating"
 _JUDGED = (
     "finding_id",
     "assessment_id",
@@ -974,6 +976,8 @@ def statement_key(decision: Decision) -> StatementKey:
     judged = {k: str(v) if (v := getattr(decision, k)) is not None else None for k in _JUDGED}
     if decision.challenged_cvss_vector is not None:  # only when set: historical keys never move
         judged["challenged_cvss_vector"] = decision.challenged_cvss_vector
+    if decision.actor == REAPPLIER:  # each re-application is its own transition, at its time
+        judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
         judged["ticket"] = decision.ticket

@@ -27,17 +27,20 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.services.findings.test_triage_record import CHECKOUT, PROVENANCE, decisions, triage
 from traust_core.v1.errors import ForbiddenError, ValidationError
+from traust_core.v1.models.assessment import Assessment
 from traust_core.v1.models.cvss import (
     CvssScore,
     CvssSource,
     challenge_severity_of,
     cvss_challenge_score,
 )
+from traust_core.v1.models.dependencies import Advisory
 from traust_core.v1.models.findings import (
     Decision,
     Disposition,
     DispositionChallenge,
     DivergenceReason,
+    Finding,
     Occurrence,
     RecordDecision,
 )
@@ -281,11 +284,29 @@ def test_a_metric_whose_evidence_no_longer_binds_is_dropped_and_recorded() -> No
     ]
 
 
-def test_a_new_version_drops_what_it_has_no_metric_for() -> None:
-    v4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
-    vector, dropped = challenged.reapply(LOCAL, v4)
-    assert vector == v4
-    assert [(d.metric, d.reason) for d in dropped] == [("MAV", DivergenceReason.METRIC_ABSENT)]
+V4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+
+
+@pytest.mark.parametrize(
+    ("challenged_", "base", "expected", "dropped"),
+    [
+        # a metric both versions define, with a value both allow, carries over
+        (LOCAL + "/CR:L", V4, V4 + "/CR:L/MAV:L", []),
+        # 4.0 has no MS, and its MUI has no R: dropped, never guessed
+        (NVD + "/MS:C/MUI:R/MAV:L", V4, V4 + "/MAV:L", [("MS", "C"), ("MUI", "R")]),
+        # 3.x has no MAT and its MUI has no P
+        (V4 + "/MAV:L/MAT:P/MUI:P", NVD, NVD + "/MAV:L", [("MAT", "P"), ("MUI", "P")]),
+    ],
+)
+def test_a_new_version_keeps_what_it_defines_and_drops_what_it_lacks(
+    challenged_: str, base: str, expected: str, dropped: list[tuple[str, str]]
+) -> None:
+    vector, lost = challenged.reapply(challenged_, base)
+    assert vector == expected
+    assert challenged.score(vector) is not None
+    assert sorted((d.metric, d.prior_value, d.reason) for d in lost) == [
+        (m, v, DivergenceReason.METRIC_ABSENT) for m, v in dropped
+    ]
 
 
 # --- the fold and admission ------------------------------------------------------------
@@ -764,7 +785,9 @@ def test_a_second_row_proposing_the_same_vector_still_needs_its_own_evidence(
     assert got is None
 
 
-def _moved(engine: Engine, vector: str, *, signed: bool = False) -> tuple[Any, Any, Any, Any]:
+def _moved(
+    engine: Engine, vector: str, *, signed: bool = False, proposed_at: datetime = T0
+) -> tuple[Advisory, Finding, Assessment, Assessment]:
     """A challenge admitted on commit A, then the finding reported on commit B."""
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
@@ -776,7 +799,13 @@ def _moved(engine: Engine, vector: str, *, signed: bool = False) -> tuple[Any, A
             fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
         )
         seed.occurrence(finding, on_a, cvss_vector=NVD)
-        seed.decision(finding, assessment_id=on_a.id, challenged_cvss_vector=vector, actor=None)
+        seed.decision(
+            finding,
+            assessment_id=on_a.id,
+            challenged_cvss_vector=vector,
+            actor=None,
+            occurred_at=proposed_at,
+        )
         if signed:
             seed.decision(
                 finding,
@@ -980,3 +1009,96 @@ def test_a_divergence_reads_the_proposal_held_when_the_reapplication_was_recorde
     kept = DecisionDivergence(decision_id=again.id, metric="MAV", reason="commit_mismatch")
     [dropped] = challenged.diverged(again, [proposal, again, later], [kept])
     assert dropped.prior_value == "L"  # never the stronger proposal recorded after it
+
+
+@pytest.mark.parametrize("proposed_days", [0, 10], ids=["reports after", "recorded late"])
+def test_a_second_move_to_a_commit_reapplies_again(engine: Engine, proposed_days: int) -> None:
+    """A → B → A → B on a changed Base: the second move to B is its own re-application, so
+    the metric only A's evidence binds is dropped again, in reads and the stamped state. A
+    proposal recorded after every report still gets a distinct re-application per move."""
+    raised = NVD + "/MAC:L"  # on the AC:H Base a raise to critical; without MAC:L, high
+    advisory, finding, on_a, on_b = _moved(
+        engine, raised, proposed_at=T0 + timedelta(days=proposed_days)
+    )
+    new = reader_of(advisory, NEW_BASE)
+
+    def report_on(made: Assessment, days: int) -> None:
+        with SqlTraustUnitOfWork(engine) as uow:
+            seed = Seed(uow)
+            again = seed.assessment(
+                ref=uow.repository_refs.get(made.repository_ref_id),
+                occurred_at=T0 + timedelta(days=days),
+            )
+            seed.occurrence(finding, again, cvss_vector=NVD)
+            uow.commit()
+
+    def restamped() -> Decision | None:
+        with SqlTraustUnitOfWork(engine) as uow:
+            made = state_history.restamp(uow, RATING, finding.id, new)
+            uow.commit()
+        return made
+
+    def stored() -> str | None:
+        table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+        with engine.connect() as conn:
+            return conn.exec_driver_sql(
+                f"SELECT current_severity FROM {table} WHERE id = '{finding.id}'"
+            ).scalar()
+
+    first = restamped()  # on B
+    assert first is not None and first.challenged_cvss_vector == NEW_BASE
+    report_on(on_a, 2)
+    back = restamped()
+    assert back is not None and back.challenged_cvss_vector == raised.replace(NVD, NEW_BASE)
+    assert stored() == "critical"
+    report_on(on_b, 3)
+    second = restamped()
+    assert second is not None and second.id != first.id
+    assert second.challenged_cvss_vector == NEW_BASE
+    assert stored() == "high"
+    with SqlTraustUnitOfWork(engine) as uow:
+        rows = uow.decision_divergences.list_for_decisions({second.id})
+        [shown] = FindingViewQuery(RATING, cvss=new).views(uow, [uow.findings.get(finding.id)])
+    assert [(d.metric, d.reason) for d in rows] == [("MAC", "commit_mismatch")]
+    assert shown.cvss.challenge.decision_id == second.id
+    assert [(d.metric, d.prior_value) for d in shown.cvss.challenge.dropped] == [("MAC", "L")]
+    assert shown.effective_severity == Severity.HIGH
+    assert restamped() is None  # the same report again re-applies nothing
+
+
+def test_returning_to_an_earlier_base_and_commit_reapplies_again(engine: Engine) -> None:
+    """B2 on commit B, then B3 on A, then B2 on B again: the last is its own re-application,
+    never suppressed by the first one's identical vector and commit."""
+    advisory, finding, on_a, on_b = _moved(engine, LOCAL)
+    b3 = NVD.replace("PR:N", "PR:L")
+
+    def reported_on(made: Assessment, days: int) -> None:
+        with SqlTraustUnitOfWork(engine) as uow:
+            seed = Seed(uow)
+            again = seed.assessment(
+                ref=uow.repository_refs.get(made.repository_ref_id),
+                occurred_at=T0 + timedelta(days=days),
+            )
+            seed.occurrence(finding, again, cvss_vector=NVD)
+            uow.commit()
+
+    def restamped(base: str) -> Decision | None:
+        with SqlTraustUnitOfWork(engine) as uow:
+            made = state_history.restamp(uow, RATING, finding.id, reader_of(advisory, base))
+            uow.commit()
+        return made
+
+    first = restamped(NEW_BASE)  # B2, reported on B
+    assert first is not None and first.challenged_cvss_vector == NEW_BASE
+    reported_on(on_a, 2)
+    middle = restamped(b3)  # B3, reported on A: binds, MAV kept
+    assert middle is not None and middle.challenged_cvss_vector == b3 + "/MAV:L"
+    reported_on(on_b, 3)
+    last = restamped(NEW_BASE)  # B2 on B again
+    assert last is not None and last.id not in {first.id, middle.id}
+    assert last.challenged_cvss_vector == NEW_BASE
+    with SqlTraustUnitOfWork(engine) as uow:
+        folded = Disposition.fold(finding.id, uow.decisions.list_for_finding(finding.id))
+    assert folded.challenge is not None
+    assert (folded.challenge.decision_id, folded.challenge.vector) == (last.id, NEW_BASE)
+    assert restamped(NEW_BASE) is None
