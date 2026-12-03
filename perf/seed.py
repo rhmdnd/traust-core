@@ -472,7 +472,8 @@ def _name() -> str:
     # the upgrade channel's scripts too: a changed script must rebuild the rig, never be
     # refused against one that applied its earlier text
     channel = [u.sha256 for u in contracts.shipped_db_upgrades(Dialect.POSTGRES)]
-    steps = [*ddl, *channel, *SEED, *ANALYZED, inspect.getsource(_stamp_layers)]
+    migrations = [m.sha256 for m in data_migrations.ENTRIES]
+    steps = [*ddl, *channel, *migrations, *SEED, *ANALYZED, inspect.getsource(_stamp_layers)]
     digest = hashlib.sha256("\n".join(steps).encode()).hexdigest()[:12]
     return f"traust_perf_{digest}"
 

@@ -9,8 +9,13 @@ def test_kind_line_formats_p50_p95_p99_n():
 
 
 def test_kind_line_dashes_where_the_run_measured_none():
-    stats = {"p50_ms": None, "p95_ms": None, "p99_ms": None, "n": 0}
+    stats = {"p50_ms": None, "p95_ms": None, "p99_ms": None, "n": None}
     assert (
         run.kind_line("claim", stats)
-        == "claim      p50       - ms  p95       - ms  p99       - ms  n=0"
+        == "claim      p50       - ms  p95       - ms  p99       - ms  n=-"
     )
+
+
+def test_kind_line_keeps_a_measured_zero():
+    stats = {"p50_ms": None, "p95_ms": None, "p99_ms": None, "n": 0}
+    assert run.kind_line("claim", stats).endswith("n=0")

@@ -26,7 +26,7 @@ from pathlib import Path
 
 import sqlalchemy as sa
 
-from perf.progress import phase
+from perf.progress import phase, say
 from perf.seed import seeded_database
 from traust_core.v1.context import Config, Context
 
@@ -149,7 +149,10 @@ def run_k6(
         "MODE": mode,
     }
     with phase(f"k6 {script.name}"):
-        return subprocess.run([k6, "run", str(script)], env=env, check=False).returncode
+        code = subprocess.run([k6, "run", str(script)], env=env, check=False).returncode
+    if code:
+        say(f"k6 {script.name} exited {code}: a threshold was crossed or the run failed")
+    return code
 
 
 def reset_queue(url: sa.URL) -> int:
@@ -188,7 +191,7 @@ def kind_line(kind: str, stats: dict[str, float | int | None]) -> str:
 
     return (
         f"{kind:10s} p50 {ms(stats.get('p50_ms'))}  p95 {ms(stats.get('p95_ms'))}"
-        f"  p99 {ms(stats.get('p99_ms'))}  n={stats.get('n') or 0}"
+        f"  p99 {ms(stats.get('p99_ms'))}  n={'-' if stats.get('n') is None else stats['n']}"
     )
 
 

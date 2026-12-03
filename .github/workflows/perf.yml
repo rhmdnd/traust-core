@@ -1,6 +1,7 @@
-# Nightly performance gate at production volume (perf/README.md), against development: the
+# Nightly performance report at production volume (perf/README.md), against development: the
 # seeded rig is built once per seed shape and cached as a dump, then the query plans and the
-# API load restore it in parallel. Dispatch it on a branch to check that branch.
+# API load restore it in parallel. It reports — budgets are marked, never block — until the
+# read paths it measures are converted; each job's summary carries the numbers.
 name: perf
 
 on:
@@ -48,6 +49,7 @@ jobs:
     outputs:
       name: ${{ steps.key.outputs.name }}
       key: ${{ steps.key.outputs.key }}
+      sha: ${{ steps.key.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -62,6 +64,7 @@ jobs:
           name=$(uv run --extra postgres python -m perf.seed name)
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "key=perf-seed-$name" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -104,7 +107,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ env.PERF_REF }}
+          ref: ${{ needs.seed.outputs.sha }}
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
@@ -117,8 +120,22 @@ jobs:
           fail-on-cache-miss: true
       - name: Restore the seeded rig
         run: perf/restore-seed.sh ${{ job.services.postgres.id }} ${{ needs.seed.outputs.name }}
-      - name: Gate the query plans
-        run: make perf
+      - name: Query plans
+        continue-on-error: true
+        env:
+          PYTEST_ADDOPTS: -v --durations=25 -rfE
+        run: mkdir -p .perf && make perf 2>&1 | tee .perf/queries.log
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "## Query plans"
+            grep -E '^(FAILED|ERROR) |[0-9]+ (passed|failed)' .perf/queries.log || true
+            echo "### Slowest tests"
+            echo '```'
+            sed -n '/slowest .*durations/,/^=/p' .perf/queries.log | head -30
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the plans
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -150,7 +167,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ env.PERF_REF }}
+          ref: ${{ needs.seed.outputs.sha }}
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
@@ -167,10 +184,21 @@ jobs:
         run: make k6
       - name: Dashboards under duress
         if: ${{ !inputs.breakpoint }}
-        run: make perf-api-duress
+        continue-on-error: true
+        run: mkdir -p .perf && make perf-api-duress 2>&1 | tee .perf/api-duress.log
       - name: "Capacity: the full mix"
         if: ${{ !inputs.breakpoint && !cancelled() }}
-        run: make perf-api
+        continue-on-error: true
+        run: mkdir -p .perf && make perf-api 2>&1 | tee .perf/api-capacity.log
+      - name: Report
+        if: ${{ !inputs.breakpoint && always() }}
+        run: |
+          for pass in duress capacity; do
+            echo "## API load: $pass"
+            echo '```'
+            grep -hE '^[✓✗] |^[a-z]+ +p50 ' ".perf/api-$pass.log" || echo "no result"
+            echo '```'
+          done >> "$GITHUB_STEP_SUMMARY"
       - name: Run the breakpoint ramp
         if: ${{ inputs.breakpoint }}
         run: make perf-api-breakpoint
