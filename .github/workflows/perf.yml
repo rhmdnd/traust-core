@@ -1,6 +1,6 @@
-# Nightly performance gate at production volume (perf/README.md): the query plans and the
-# API load as two parallel jobs. Not a per-PR check — seeding is slow; dispatch it on a
-# feature branch to validate the suite before it lands.
+# Nightly performance gate at production volume (perf/README.md), against development: the
+# seeded rig is built once per seed shape and cached as a dump, then the query plans and the
+# API load restore it in parallel. Dispatch it on a branch to check that branch.
 name: perf
 
 on:
@@ -20,14 +20,19 @@ concurrency:
   group: perf
   cancel-in-progress: false
 
+env:
+  # schedules fire from main; the nightly measures what is landing
+  PERF_REF: ${{ github.event_name == 'schedule' && 'development' || github.ref }}
+  TRAUST_TEST_DATABASE_URL: postgresql+psycopg://traust:traust-test-only@127.0.0.1:5432/traust_test
+
 jobs:
-  queries:
-    name: query plans
+  seed:
+    name: seeded rig
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9
         env:
           POSTGRES_USER: traust
           POSTGRES_PASSWORD: traust-test-only
@@ -40,21 +45,83 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
-      # Matches the Makefile default; psycopg (v3) driver.
-      TRAUST_TEST_DATABASE_URL: postgresql+psycopg://traust:traust-test-only@127.0.0.1:5432/traust_test
+    outputs:
+      name: ${{ steps.key.outputs.name }}
+      key: ${{ steps.key.outputs.key }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PERF_REF }}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --frozen --extra postgres
+      - id: key
+        run: |
+          name=$(uv run --extra postgres python -m perf.seed name)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "key=perf-seed-$name" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .perf/seed.dump
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - name: Seed the rig and dump it
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          uv run --extra postgres python -m perf.seed build
+          mkdir -p .perf
+          docker exec ${{ job.services.postgres.id }} \
+            pg_dump -U traust -Fc -Z1 -d ${{ steps.key.outputs.name }} > .perf/seed.dump
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .perf/seed.dump
+          key: ${{ steps.key.outputs.key }}
+
+  queries:
+    name: query plans
+    needs: seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9
+        env:
+          POSTGRES_USER: traust
+          POSTGRES_PASSWORD: traust-test-only
+          POSTGRES_DB: traust_test
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size=1g
+          --health-cmd "pg_isready -U traust"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PERF_REF }}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --frozen --extra postgres
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .perf/seed.dump
+          key: ${{ needs.seed.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Restore the seeded rig
+        run: perf/restore-seed.sh ${{ job.services.postgres.id }} ${{ needs.seed.outputs.name }}
       - name: Gate the query plans
         run: make perf
       - name: Upload the plans
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: perf-queries-report
           path: .perf/report.md
@@ -62,6 +129,7 @@ jobs:
 
   api:
     name: api load
+    needs: seed
     runs-on: ubuntu-latest
     timeout-minutes: 40
     services:
@@ -79,16 +147,22 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
-      # Matches the Makefile default; psycopg (v3) driver.
-      TRAUST_TEST_DATABASE_URL: postgresql+psycopg://traust:traust-test-only@127.0.0.1:5432/traust_test
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PERF_REF }}
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --frozen --extra postgres --extra rest
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .perf/seed.dump
+          key: ${{ needs.seed.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Restore the seeded rig
+        run: perf/restore-seed.sh ${{ job.services.postgres.id }} ${{ needs.seed.outputs.name }}
       - name: Fetch k6
         run: make k6
       - name: Dashboards under duress

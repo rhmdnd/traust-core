@@ -536,3 +536,15 @@ def _drop(url: str, name: str) -> None:
     with admin.connect() as conn:
         conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
     admin.dispose()
+
+
+if __name__ == "__main__":
+    import sys
+
+    match sys.argv[1:]:
+        case ["name"]:
+            print(_name())
+        case ["build"]:
+            seeded_database(os.environ["TRAUST_TEST_DATABASE_URL"]).dispose()
+        case _:
+            sys.exit("usage: python -m perf.seed name|build")
