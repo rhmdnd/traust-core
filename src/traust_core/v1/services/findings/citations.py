@@ -91,10 +91,10 @@ def citations(links: tuple[str, ...], rationale: str | None) -> list[tuple[str, 
 EVIDENCE_CITATION = re.compile(r"([\w.\-]+(?:/[\w.\-]+)*):(\d{1,6})(?:-\d{1,6})?")
 
 
-def challenge_citations(challenged: Any) -> list[tuple[str, int, str]]:
+def challenge_citations(challenged: Any) -> list[tuple[str, int | None, str]]:
     """(path, line, where) each changed metric of a challenged vector cites (D10, D13): a
     citation that doesn't resolve refuses the whole verdict's lint, so the proposal isn't
-    admitted. One that doesn't parse is cited at line 0, which never resolves."""
+    admitted. One that doesn't parse has no line, and is a defect."""
     if challenged is None:
         return []
     found = []
@@ -104,11 +104,13 @@ def challenge_citations(challenged: Any) -> list[tuple[str, int, str]]:
                 continue
             where = f"challenged_vector.{metric.metric}"
             m = EVIDENCE_CITATION.fullmatch(evidence.citation or "")
-            found.append((m[1], int(m[2]), where) if m else (evidence.citation or "", 0, where))
+            found.append((m[1], int(m[2]), where) if m else (evidence.citation or "", None, where))
     return found
 
 
-def _defect(files: CitationFiles, path: str, line: int) -> str | None:
+def _defect(files: CitationFiles, path: str, line: int | None) -> str | None:
+    if line is None:
+        return f"{path!r}: not a path:line citation"
     matches = files.matches(path)
     if not matches:
         return f"{path}:{line}: file not found under the checkout"

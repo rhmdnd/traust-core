@@ -31,6 +31,7 @@ from traust_core.v1.models.vocabulary import (
     DecisionReason,
     DispositionAssurance,
     DispositionResolution,
+    DivergenceReason,
     EvidenceGrade,
     FindingKind,
     OwaspImpactBasis,
@@ -844,15 +845,6 @@ class DecisionApprover(AppendOnly):
 
     decision_id: UUID
     approver: str
-
-
-class DivergenceReason(StrEnum):
-    """Why a re-application no longer carries a metric of the decision that admitted the
-    vector (contracts divergence-reason)."""
-
-    COMMIT_MISMATCH = "commit_mismatch"
-    VERSION_MISMATCH = "version_mismatch"
-    METRIC_ABSENT = "metric_absent"
 
 
 class DecisionDivergence(AppendOnly):

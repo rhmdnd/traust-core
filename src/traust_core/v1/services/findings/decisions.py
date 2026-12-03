@@ -23,6 +23,7 @@ from traust_core.v1.models.artifacts import (
     FindingClaimArtifact,
     ImpactAnalysisArtifact,
     ReportArtifact,
+    SchemaView,
     ThreatModelArtifact,
     TriageArtifact,
     ValidationArtifact,
@@ -1444,7 +1445,7 @@ class FindingDecisions:
         assessment: Assessment,
         artifact: Artifact,
         outcome: ValidationFindingOutcome,
-        row: Any = None,
+        row: SchemaView,
     ) -> tuple[Decision | None, bool]:
         if (
             outcome.soundness_flag
@@ -1475,7 +1476,7 @@ class FindingDecisions:
                     outcome.evidence_grade,
                     replay=(assessment.id, artifact.id),
                 )
-                if row is not None and outcome.verdict == ValidationVerdict.CONFIRMED
+                if outcome.verdict == ValidationVerdict.CONFIRMED
                 else None
             ),
             occurred_at=assessment.occurred_at,

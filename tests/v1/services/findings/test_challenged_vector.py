@@ -39,13 +39,17 @@ from traust_core.v1.models.findings import (
     Decision,
     Disposition,
     DispositionChallenge,
-    DivergenceReason,
     Finding,
     Occurrence,
     RecordDecision,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
-from traust_core.v1.models.vocabulary import ActorKind, DispositionAssurance, Severity
+from traust_core.v1.models.vocabulary import (
+    ActorKind,
+    DispositionAssurance,
+    DivergenceReason,
+    Severity,
+)
 from traust_core.v1.repositories import InMemoryObjectStore, ObjectKey
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings import challenge as challenged
@@ -130,6 +134,7 @@ def test_a_challenge_is_refused_unless_every_changed_metric_is_cited(p: NS, why:
     with pytest.raises(challenged.ChallengeRefused) as refused:
         admit(p)
     assert why in str(refused.value)
+    assert isinstance(refused.value, ValidationError)  # the shared error family
 
 
 @pytest.mark.parametrize("kind", ["kev", "epss", "threat_model", "vote_count", "preconditions"])
@@ -543,8 +548,11 @@ def test_a_challenged_citation_is_parsed_as_a_field_and_an_unparseable_one_never
     )
     assert challenge_citations(p) == [
         ("Makefile", 12, "challenged_vector.MAV"),
-        ("see the handler", 0, "challenged_vector.MPR"),  # line 0: always a lint defect
+        ("see the handler", None, "challenged_vector.MPR"),  # no line: a lint defect
     ]
+    from traust_core.v1.services.findings.citations import _defect
+
+    assert _defect(None, "see the handler", None) == "'see the handler': not a path:line citation"  # type: ignore[arg-type]
 
 
 def test_an_advisory_finding_with_no_authority_kept_is_still_environmental() -> None:
@@ -744,16 +752,17 @@ def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
         seed.decision(finding, assessment_id=first.id, challenged_cvss_vector=LOCAL, actor=None)
         uow.commit()
     reader = NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}))
-    uow = SqlTraustUnitOfWork(engine)
-    intake = FindingIntake(
-        uow,
-        IdentityPolicy(),
-        TaxonomyPolicy(),
-        rating=RATING,
-        cvss=reader,  # type: ignore[arg-type]
-        ledger=lambda batch: LedgerService(batch, LedgerConfig()),
-    )
-    intake.restamp_advisories({advisory.id})
+    with SqlTraustUnitOfWork(engine) as uow:  # the restamp batches run once this commits
+        intake = FindingIntake(
+            uow,
+            IdentityPolicy(),
+            TaxonomyPolicy(),
+            rating=RATING,
+            cvss=reader,  # type: ignore[arg-type]
+            ledger=lambda batch: LedgerService(batch, LedgerConfig()),
+        )
+        intake.restamp_advisories({advisory.id})
+        uow.commit()
     with SqlTraustUnitOfWork(engine) as uow:
         [reapplied] = [
             d for d in uow.decisions.list_for_finding(finding.id) if d.actor == challenged.REAPPLIER
@@ -897,16 +906,18 @@ def test_a_reapplication_whose_proof_fails_is_never_committed(engine: Engine) ->
 
         def seal(self, repository_id: Any) -> None: ...
 
-    intake = FindingIntake(
-        SqlTraustUnitOfWork(engine),
-        IdentityPolicy(),
-        TaxonomyPolicy(),
-        rating=RATING,
-        cvss=reader_of(advisory, NEW_BASE),
-        ledger=Refusing,  # type: ignore[arg-type]
-    )
-    with pytest.raises(IntegrityError):
+    with SqlTraustUnitOfWork(engine) as uow:  # the refused proof surfaces at commit
+        intake = FindingIntake(
+            uow,
+            IdentityPolicy(),
+            TaxonomyPolicy(),
+            rating=RATING,
+            cvss=reader_of(advisory, NEW_BASE),
+            ledger=Refusing,  # type: ignore[arg-type]
+        )
         intake.restamp_advisories({advisory.id})
+        with pytest.raises(IntegrityError):
+            uow.commit()
     with SqlTraustUnitOfWork(engine) as uow:
         rows = uow.decisions.list_for_finding(finding.id)
     assert not [d for d in rows if d.actor == challenged.REAPPLIER]
@@ -971,12 +982,6 @@ def test_every_write_refuses_a_decision_carrying_a_severity_and_a_vector(engine:
         )
         with pytest.raises(ValidationError, match="carries no severity"):
             state_history.stamp(draft, uow, RATING)
-
-
-def test_the_reasons_are_the_contracts_divergence_vocabulary() -> None:
-    from traust_core.v1 import contracts
-
-    assert set(DivergenceReason) == set(contracts.enum_values("divergence-reason"))
 
 
 def test_a_divergence_the_admitting_vector_lacks_is_an_integrity_error() -> None:

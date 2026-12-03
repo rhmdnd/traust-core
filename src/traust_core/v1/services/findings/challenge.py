@@ -25,18 +25,17 @@ from decimal import Decimal
 from typing import Literal, Protocol
 from uuid import UUID
 
-from traust_core.v1.errors import IntegrityError
+from traust_core.v1.errors import IntegrityError, ValidationError
 from traust_core.v1.models.cvss import challenge_severity_of, cvss_challenge_score
 from traust_core.v1.models.findings import (
     REAPPLIER,
     Decision,
     DecisionDivergence,
     DispositionChallenge,
-    DivergenceReason,
     DroppedMetric,
     judgement_order,
 )
-from traust_core.v1.models.vocabulary import Severity
+from traust_core.v1.models.vocabulary import DivergenceReason, Severity
 
 _BASE = {
     "3": ("AV", "AC", "PR", "UI", "S", "C", "I", "A"),
@@ -98,7 +97,7 @@ Basis = Literal["environmental", "corrected_base"]
 Status = Literal["applied", "awaiting_signoff"]
 
 
-class ChallengeRefused(Exception):
+class ChallengeRefused(ValidationError):
     """A proposal Core doesn't admit, and why; the verdict it rode on still records."""
 
 
