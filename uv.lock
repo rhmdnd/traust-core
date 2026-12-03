@@ -1800,7 +1800,7 @@ wheels = [
 [[package]]
 name = "traust-contracts"
 version = "0.1.0"
-source = { git = "https://github.com/traust-security/traust-contracts.git?rev=46e9d00d3cc80a3eede20fe6587beb6bd12cc025#46e9d00d3cc80a3eede20fe6587beb6bd12cc025" }
+source = { git = "https://github.com/traust-security/traust-contracts.git?rev=2f39a9a931c967dd5651eb42d5556ef145bd59dc#2f39a9a931c967dd5651eb42d5556ef145bd59dc" }
 dependencies = [
     { name = "jsonschema", extra = ["format-nongpl"] },
     { name = "pydantic" },
@@ -1871,7 +1871,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "referencing", specifier = ">=0.30" },
     { name = "sqlalchemy", specifier = ">=2.0" },
-    { name = "traust-contracts", git = "https://github.com/traust-security/traust-contracts.git?rev=46e9d00d3cc80a3eede20fe6587beb6bd12cc025" },
+    { name = "traust-contracts", git = "https://github.com/traust-security/traust-contracts.git?rev=2f39a9a931c967dd5651eb42d5556ef145bd59dc" },
     { name = "traust-ledger", git = "https://github.com/traust-security/traust-ledger.git?rev=95fd75ed9b7f548322f528f1fd99263ed6733960" },
     { name = "tree-sitter", specifier = "==0.26.0" },
     { name = "tree-sitter-go", specifier = "==0.25.0" },
