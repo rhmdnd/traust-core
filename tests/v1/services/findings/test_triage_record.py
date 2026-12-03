@@ -151,7 +151,8 @@ def test_each_verdict_becomes_a_decision_or_a_review_item(engine: Engine) -> Non
     }
 
     assert set(made) == {tp.id, hard.id, fp.id}
-    assert (made[tp.id].validity, made[tp.id].severity) == ("confirmed", "high")
+    # precondition counts never change a severity (D10): the word stays in the artifact
+    assert (made[tp.id].validity, made[tp.id].severity) == ("confirmed", None)
     assert (made[hard.id].validity, made[hard.id].severity) == ("confirmed", None)
     with SqlTraustUnitOfWork(engine) as uow:
         assert uow.findings.get(hard.id).kind == "weakness"
@@ -421,7 +422,7 @@ def test_record_uses_serialized_findings_instead_of_mutable_views(
 
     [made] = decisions(engine, objects).record(s.assessment_id, doc, PROVENANCE, CHECKOUT)
 
-    assert (made.finding_id, made.validity, made.severity) == (finding.id, "confirmed", "high")
+    assert (made.finding_id, made.validity, made.severity) == (finding.id, "confirmed", None)
     with SqlTraustUnitOfWork(engine) as uow:
         assert uow.findings.get(finding.id).kind == "vulnerability"
         assert uow.findings.get(stranger.id).kind is None
@@ -716,7 +717,7 @@ def test_interrupted_record_retry_keeps_all_admitted_kinds(
     assert {d.id for d in original_decisions} <= {d.id for d in made}
     assert {(d.finding_id, d.validity, d.severity) for d in made} == {
         (weak.id, "confirmed", None),
-        (vulnerability.id, "confirmed", "high"),
+        (vulnerability.id, "confirmed", None),  # D10: no severity from preconditions
     }
     assert pending(engine, pending_weakness) == [("undetermined_finding", False)]
     assert objects.get(objects.stat(ObjectKey.parse(artifact.uri))) == doc.payload

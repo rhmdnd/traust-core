@@ -34,6 +34,7 @@ from traust_core.v1.models.findings import (
     Cwe,
     Decision,
     DecisionApprover,
+    DecisionDivergence,
     Finding,
     FindingCwe,
     FindingExternalRef,
@@ -392,6 +393,21 @@ class Seed:
 
     def decision_approver(self, decision: Decision | None = None, **kw: Any) -> DecisionApprover:
         return self._add("decision_approver", self.new_decision_approver(decision, **kw))
+
+    def new_decision_divergence(
+        self, decision: Decision | None = None, **kw: Any
+    ) -> DecisionDivergence:
+        values = {
+            "decision_id": saved_id(decision or self.decision()),
+            "metric": f"M{self._next()}",
+            "reason": "commit_mismatch",
+        }
+        return DecisionDivergence(**{**values, **kw})
+
+    def decision_divergence(
+        self, decision: Decision | None = None, **kw: Any
+    ) -> DecisionDivergence:
+        return self._add("decision_divergence", self.new_decision_divergence(decision, **kw))
 
     def new_review_item(self, finding: Finding | None = None, **kw: Any) -> ReviewItem:
         values = {"finding_id": saved_id(finding or self.finding()), "status": "pending"}

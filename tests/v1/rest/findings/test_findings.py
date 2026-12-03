@@ -94,6 +94,7 @@ def test_a_scored_finding_sends_its_computed_band_not_a_word(
             "reason": "precedence",
         },
         "conflict": False,
+        "challenge": None,
     }
 
 

@@ -16,6 +16,11 @@ from traust_core.v1.repositories.traust.findings.decision_approver import (
     DecisionApproverRepository,
     SqlDecisionApproverRepository,
 )
+from traust_core.v1.repositories.traust.findings.decision_divergence import (
+    DECISION_DIVERGENCE,
+    DecisionDivergenceRepository,
+    SqlDecisionDivergenceRepository,
+)
 from traust_core.v1.repositories.traust.findings.finding import (
     FINDING,
     FindingRepository,
@@ -59,6 +64,7 @@ TABLES = (
     FINDING_EXTERNAL_REF,
     DECISION,
     DECISION_APPROVER,
+    DECISION_DIVERGENCE,
     REVIEW_ITEM,
     LOCATION_HASH,
 )
@@ -75,6 +81,7 @@ class FindingsUnitOfWork(UnitOfWork, Protocol):
     finding_external_refs: FindingExternalRefRepository
     decisions: DecisionRepository
     decision_approvers: DecisionApproverRepository
+    decision_divergences: DecisionDivergenceRepository
     review_items: ReviewItemRepository
     location_hashes: LocationHashRepository
 
@@ -83,6 +90,7 @@ __all__ = [
     "TABLES",
     "CweRepository",
     "DecisionApproverRepository",
+    "DecisionDivergenceRepository",
     "DecisionRepository",
     "FindingCweRepository",
     "FindingExternalRefRepository",
@@ -93,6 +101,7 @@ __all__ = [
     "ReviewItemRepository",
     "SqlCweRepository",
     "SqlDecisionApproverRepository",
+    "SqlDecisionDivergenceRepository",
     "SqlDecisionRepository",
     "SqlFindingCweRepository",
     "SqlFindingExternalRefRepository",

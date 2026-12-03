@@ -1158,7 +1158,17 @@ class ContainerFindingsView:
                 reported=True,
                 document=f"occurrence:{latest.id}",
             )
-            label = self._rating.severity_label(latest, view.disposition, picked.chosen)
+            advisory = view.finding.advisory_id is not None
+            label = self._rating.severity_label(
+                latest, view.disposition, picked.chosen, advisory=advisory
+            )
+            challenge = self._rating.challenge_state(
+                latest,
+                view.disposition,
+                picked.chosen,
+                view.cvss.challenge.dropped if view.cvss and view.cvss.challenge else (),
+                advisory=advisory,
+            )
             selected = view.model_copy(
                 update={
                     "occurrence": latest,
@@ -1166,7 +1176,7 @@ class ContainerFindingsView:
                     "effective_severity": label.severity,
                     # the chain describes the occurrence the row shows — never the
                     # repository-wide latest the unselected view folded
-                    "cvss": finding_cvss(latest, label, picked),
+                    "cvss": finding_cvss(latest, label, picked, challenge),
                     "sla_due": None,
                 }
             )
@@ -6161,7 +6171,7 @@ def _sla_profile(
     for repository, clock, owners in clocked:
         view = clock.view
         severity = view.effective_severity
-        cvss = view.cvss_score
+        cvss = view.effective_cvss_score
         floored = floor is not None and cvss is not None and cvss >= floor.threshold
         if severity not in profile.slas and not floored:
             counts["out_of_profile_scope"] += 1

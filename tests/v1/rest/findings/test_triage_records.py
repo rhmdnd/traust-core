@@ -180,7 +180,7 @@ def test_native_triage_records_kind_and_review_without_changing_evidence_bytes(
     decisions = receipt["decisions"]
     assert {(d["finding_id"], d["validity"], d["severity"], d["actor"]) for d in decisions} == {
         (str(world.findings[0].id), "confirmed", None, None),
-        (str(world.findings[1].id), "confirmed", "high", None),
+        (str(world.findings[1].id), "confirmed", None, None),  # D10: severity never moves
     }
     with SqlTraustUnitOfWork(world.context.database) as uow:
         assert [uow.findings.get(f.id).kind for f in world.findings] == [
