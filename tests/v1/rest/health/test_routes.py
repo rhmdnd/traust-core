@@ -79,3 +79,42 @@ def test_readyz_names_the_channel_when_the_store_is_behind(
     assert body["checks"]["object_store"] == "ok"
     # the unauthenticated body never echoes the migration names
     assert "0002_future_change" not in response.text
+
+
+def test_readyz_reports_ready_with_s3_configured(tmp_path, monkeypatch) -> None:
+    # The S3 artifacts branch: artifacts_path() raises when s3 is set, so the
+    # local path must never be computed — the probe goes HEAD against the
+    # bucket instead. A regression here made every S3 deployment 503 forever.
+    from fastapi.testclient import TestClient
+
+    from traust_core.v1.context import ArtifactsConfig, Config, Context
+    from traust_core.v1.context.config import S3ArtifactsConfig
+    from traust_core.v1.rest.app import create_app
+    from traust_core.v1.services.identity import IdentityConfig
+
+    head_calls: list[str] = []
+
+    class FakeStore:
+        def exists(self, key) -> bool:
+            head_calls.append(str(key))
+            return False
+
+    artifacts = ArtifactsConfig(
+        s3=S3ArtifactsConfig(
+            bucket="reports",
+            endpoint_url="https://s3.us-east-1.amazonaws.com",
+            access_key_env="AWS_ACCESS_KEY_ID",
+            secret_key_env="AWS_SECRET_ACCESS_KEY",
+        )
+    )
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    context = Context(
+        Config(home=tmp_path, identity=IdentityConfig(trust_local=True), artifacts=artifacts)
+    )
+    monkeypatch.setattr(Context, "object_store", property(lambda self: FakeStore()))
+    with TestClient(create_app(context), raise_server_exceptions=False) as client:
+        response = client.get("/v1/readyz")
+    assert response.status_code == 200
+    assert response.json()["checks"]["object_store"] == "ok"
+    assert head_calls == [".healthz-probe"]
