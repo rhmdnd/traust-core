@@ -51,6 +51,7 @@ from traust_core.v1.models.findings import (
     FindingClock,
     FindingDimension,
     FindingEvidence,
+    FindingExposure,
     FindingFilter,
     FindingFix,
     FindingRollup,
@@ -238,6 +239,12 @@ def _compare_text(left: str, right: str) -> int:
 # The listing's own order, newest first: the default `order` of every `list_in` call.
 # A frozen value, safe to share as an argument default (ruff B008's own escape).
 _NEWEST_WINDOW = FindingWindow()
+
+_EXPOSURE_STATES: Mapping[str, tuple[FindingState, ...]] = {
+    FindingExposure.OPEN: (FindingState.OPEN, FindingState.HARDENING),
+    FindingExposure.CLOSED: (FindingState.RESOLVED, FindingState.ACCEPTED),
+    FindingExposure.FALSE_POSITIVE: (FindingState.FALSE_POSITIVE,),
+}
 
 
 @dataclass
@@ -666,7 +673,11 @@ class FindingService:
         CVSS tiebreak, CVSS with unscored last, title, or the finding id — as one bounded
         top-K fold: every batch is folded and released, only the K best rows are held,
         and no cursor follows (a deeper window is a wider `limit`, the consumer's paging
-        decision, not a second walk core repeats)."""
+        decision, not a second walk core repeats).
+
+        A sort whose keys the finding row stamps (severity, cvss) — asked of the current
+        answer, with only cuts the stamp answers — picks the page's ids in one ordered
+        SQL read and builds views for those ids alone."""
         after = page.position()
         if not filter.repository_ids:
             return Page(items=(), next=None)
@@ -696,6 +707,27 @@ class FindingService:
                     assert last.created_at is not None and last.id is not None
                     after = (last.created_at, last.id)
             return Page.of(kept[:scan], page.limit, key=_cursor)
+
+        if (
+            filter.as_of is None
+            and order.column in (FindingSort.CVSS, FindingSort.SEVERITY)
+            and filter.exposure in (None, *_EXPOSURE_STATES)
+        ):
+            states = None if filter.exposure is None else _EXPOSURE_STATES[filter.exposure]
+            with self._uow as uow:
+                ids = uow.findings.window_ids_for_repositories(
+                    filter.repository_ids,
+                    order.column,
+                    order.direction,
+                    page.limit,
+                    states=states,
+                    severities=filter.severity or None,
+                )
+                views = (
+                    self._views.views(uow, uow.findings.list_by_ids(ids), as_of=None) if ids else []
+                )
+            held = {view.finding.id: view for view in views}
+            return Page(items=tuple(held[finding_id] for finding_id in ids), next=None)
 
         def survivors() -> Iterator[FindingView]:
             """Every view the filter keeps, one bounded fold batch at a time, released —
