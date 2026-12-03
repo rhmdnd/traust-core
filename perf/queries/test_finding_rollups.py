@@ -8,9 +8,12 @@ from datetime import UTC, datetime
 from math import ceil
 from uuid import UUID
 
+import sqlalchemy as sa
+from sqlalchemy.engine import Engine
+
 from perf.conftest import Clocked
 from perf.harness import Profile
-from perf.seed import DECISIONS, HOT_REPOSITORY
+from perf.seed import HOT_REPOSITORY
 from traust_core.v1.models.common import PageRequest, TimeBucket
 from traust_core.v1.models.findings import FindingDimension, FindingFilter, ReviewFilter
 from traust_core.v1.providers.clock import FixedClock
@@ -45,6 +48,7 @@ def _service(uow: SqlTraustUnitOfWork) -> FindingService:
         clock=FixedClock(datetime.now(UTC)),
         objects=InMemoryObjectStore(),
         review=review,
+        rating=RatingPolicy(RatingConfig()),
     )
     return FindingService(
         uow,
@@ -79,12 +83,16 @@ def queue(filter: Callable[[SqlTraustUnitOfWork], ReviewFilter]) -> Callable[...
 
 
 def test_summary_and_timeline_of_the_hot_repository_read_each_table_in_bounded_batches(
-    explained: Profile, clocked: Clocked
+    engine: Engine, hot_repository: UUID, explained: Profile, clocked: Clocked
 ) -> None:
-    # every 25th seeded decision's finding lands on the hot repository (~10k findings), and the
-    # facts load reads each table in bind-limit batches (500 ids), so the statement count is a
-    # handful of tables times the chunk count — never one per finding
-    hot_findings = ceil(DECISIONS / 25 / BINDS)
+    # the facts load reads each table in bind-limit batches, so the statement count is a
+    # handful of tables times the batch count — never one per finding
+    with engine.connect() as conn:
+        findings = conn.execute(
+            sa.text("SELECT count(*) FROM traust.finding WHERE repository_id = :r"),
+            {"r": hot_repository},
+        ).scalar_one()
+    hot_findings = ceil(findings / BINDS)
     for call in (summary, timeline):
         got = explained(call)
         assert len(got) <= 5 * hot_findings + 8, [e.sql for e in got]

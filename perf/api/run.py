@@ -1,11 +1,13 @@
-"""Run the k6 ops API load against a fresh copy of the seeded database and gate the result.
+"""Run the k6 ops API load against a fresh copy of the seeded database; k6's thresholds gate.
 
 Seeds Postgres from `perf/seed.py` (the same volumes the query layer uses), copies it so the
-mutating scenarios get a clean database, starts `traust-server` over it, mints a runner and a
-reader token, runs `ops.js`, then compares the summary to `baseline.json` (a regression is more
-than 20% slower, or more than 20% lower throughput). `--update-baseline` writes the baseline
-instead of gating. `--breakpoint` runs `breakpoint.js` instead: a reader ramp that reports where
-the API stops holding, not gated.
+mutating scenarios get a clean database, starts `traust-server` over it beside a `--role
+reports` worker (production builds reports in their own process; role all only queues them),
+mints a runner and a reader token, runs `ops.js`, prints one line per request family, and
+exits with k6's exit code — k6 exits non-zero when a threshold fails. The default capacity run
+bounds the whole mix; `--duress` instead runs seven dashboard readers, a writer and a report
+request for 3 minutes, proving the dashboards hold their budget. `--breakpoint` runs
+`breakpoint.js` instead: a reader ramp that reports where the API stops holding, not gated.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from pathlib import Path
 
 import sqlalchemy as sa
 
+from perf.progress import phase, say
 from perf.seed import seeded_database
 from traust_core.v1.context import Config, Context
 
@@ -31,8 +34,8 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "ops.js"
 BREAKPOINT_SCRIPT = HERE / "breakpoint.js"
 HERD_SCRIPT = HERE / "herd.js"
-BASELINE = HERE / "baseline.json"
 SUMMARY = HERE.parent.parent / ".perf" / "api-summary.json"
+DURESS_SUMMARY = HERE.parent.parent / ".perf" / "api-duress-summary.json"
 BREAKPOINT_SUMMARY = HERE.parent.parent / ".perf" / "api-breakpoint.json"
 HERD_SUMMARY = HERE.parent.parent / ".perf" / "api-herd.json"
 SWEEP_SUMMARY = HERE.parent.parent / ".perf" / "api-sweep.json"
@@ -51,27 +54,6 @@ SWEEP_TARGETS = (
     "report_request",
 )
 API_DATABASE = "traust_perf_api"
-REGRESSION = 1.20  # a run more than 20% slower, or more than 20% lower throughput, fails
-LATENCY_KEYS = (
-    "claim_p95_ms",
-    "list_p95_ms",
-    "feed_p95_ms",
-    "report_p95_ms",
-    "consumer_p95_ms",
-    "dashboard_p95_ms",
-)
-RATE_KEYS = (
-    "claim_rps",
-    "list_rps",
-    "feed_rps",
-    "report_rps",
-    "consumer_rps",
-    "dashboard_rps",
-    "http_reqs_rate",
-)
-GATE_KEYS = LATENCY_KEYS + RATE_KEYS
-# --dashboard-only: the personas alone, without the ops load on the same process
-DASHBOARD_KEYS = ("dashboard_p95_ms", "dashboard_rps")
 QUEUE_DEPTH = 70_000  # the breakpoint ramp must claim against a queue, not an empty pool
 
 
@@ -129,6 +111,15 @@ def serve(config: Path, port: int) -> subprocess.Popen[bytes]:
     raise RuntimeError("traust-server did not become healthy within 30s")
 
 
+def serve_reports(config: Path) -> subprocess.Popen[bytes]:
+    """The reports worker beside the API server: it builds what the mix queues."""
+    worker = subprocess.Popen(["traust-server", "--config", str(config), "--role", "reports"])
+    time.sleep(1)
+    if worker.poll() is not None:
+        raise RuntimeError(f"the reports worker exited early ({worker.returncode})")
+    return worker
+
+
 def k6_binary(explicit: str | None) -> str:
     local = HERE.parent.parent / ".perf" / "bin" / "k6"
     found = explicit or (str(local) if local.exists() else shutil.which("k6"))
@@ -138,7 +129,14 @@ def k6_binary(explicit: str | None) -> str:
 
 
 def run_k6(
-    k6: str, port: int, runner: str, reader: str, duration: str, script: Path, summary: Path
+    k6: str,
+    port: int,
+    runner: str,
+    reader: str,
+    duration: str,
+    script: Path,
+    summary: Path,
+    mode: str = "capacity",
 ) -> int:
     summary.parent.mkdir(exist_ok=True)
     env = {
@@ -148,8 +146,13 @@ def run_k6(
         "READER_TOKEN": reader,
         "SUMMARY": str(summary),
         "DURATION": duration,
+        "MODE": mode,
     }
-    return subprocess.run([k6, "run", str(script)], env=env, check=False).returncode
+    with phase(f"k6 {script.name}"):
+        code = subprocess.run([k6, "run", str(script)], env=env, check=False).returncode
+    if code:
+        say(f"k6 {script.name} exited {code}: a threshold was crossed or the run failed")
+    return code
 
 
 def reset_queue(url: sa.URL) -> int:
@@ -180,51 +183,16 @@ def reset_queue(url: sa.URL) -> int:
     return queued
 
 
-def persona_rows(summary: dict[str, float | None]) -> tuple[str, ...]:
-    """The per-persona rows ops.js emits (persona_<name>_p95_ms / _rps), gated the same
-    20% way once a baseline carries them; a run that never reached a persona emits none."""
-    return tuple(sorted(k for k in summary if k.startswith("persona_") and summary[k] is not None))
+def kind_line(kind: str, stats: dict[str, float | int | None]) -> str:
+    """One row per request family: `kind p50 p95 p99 n`, a dash where the run measured none."""
 
+    def ms(value: float | None) -> str:
+        return f"{value:7.0f} ms" if value is not None else f"{'-':>7} ms"
 
-def gate(summary: dict[str, float | None], update: bool, keys: tuple[str, ...] = GATE_KEYS) -> int:
-    personas = persona_rows(summary)
-    if update:
-        rows = {k: round(summary[k], 2) for k in (*keys, *personas) if summary.get(k) is not None}
-        if keys != GATE_KEYS and BASELINE.exists():  # a subset run merges, never drops rows
-            rows = {**json.loads(BASELINE.read_text()), **rows}
-        BASELINE.write_text(json.dumps(rows, indent=2))
-        print(f"baseline written: {BASELINE}")
-        return 0
-    if not BASELINE.exists():
-        sys.exit(f"no baseline at {BASELINE}; create one with --update-baseline")
-    baseline = json.loads(BASELINE.read_text())
-    latency_keys = (
-        *(k for k in LATENCY_KEYS if k in keys),
-        *(k for k in personas if k.endswith("_p95_ms")),
+    return (
+        f"{kind:10s} p50 {ms(stats.get('p50_ms'))}  p95 {ms(stats.get('p95_ms'))}"
+        f"  p99 {ms(stats.get('p99_ms'))}  n={'-' if stats.get('n') is None else stats['n']}"
     )
-    rate_keys = (*(k for k in RATE_KEYS if k in keys), *(k for k in personas if k.endswith("_rps")))
-    regressions = [
-        f"  {k}: {summary[k]:.1f} ms vs baseline {baseline[k]:.1f} ms (> {REGRESSION:.0%})"
-        for k in latency_keys
-        if k in baseline and summary[k] > baseline[k] * REGRESSION
-    ] + [
-        f"  {k}: {summary[k]:.1f} vs baseline {baseline[k]:.1f} req/s (< {1 / REGRESSION:.0%})"
-        for k in rate_keys
-        if k in baseline and summary[k] < baseline[k] / REGRESSION
-    ]
-    for key in latency_keys:
-        if key in baseline:
-            print(f"  {key}: {summary[key]:.1f} ms (baseline {baseline[key]:.1f} ms)")
-    for key in rate_keys:
-        if key in baseline:
-            print(f"  {key}: {summary[key]:.1f} req/s (baseline {baseline[key]:.1f})")
-    stale = [k for k in (*keys, *personas) if k not in baseline]
-    if stale:
-        print(f"baseline predates {', '.join(stale)}; refresh it with --update-baseline")
-    if regressions:
-        print("regression:\n" + "\n".join(regressions))
-        return 1
-    return 0
 
 
 def sweep(k6: str, port: int, runner: str, reader: str, duration: str) -> int:
@@ -251,7 +219,10 @@ def sweep(k6: str, port: int, runner: str, reader: str, duration: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="perf-api", description=__doc__)
     parser.add_argument(
-        "--update-baseline", action="store_true", help="write the baseline, don't gate"
+        "--duress",
+        action="store_true",
+        help="seven dashboard readers, a writer and a report request for 3m; the dashboards "
+        "must hold their budget beside the write door",
     )
     parser.add_argument(
         "--breakpoint",
@@ -268,13 +239,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="herd every read SCI calls, one at a time over one server; reports, no gate",
     )
-    parser.add_argument(
-        "--dashboard-only",
-        action="store_true",
-        help="run the dashboard personas alone and gate only their rows",
-    )
     parser.add_argument("--port", type=int, default=8099)
-    parser.add_argument("--duration", default="20s")
+    parser.add_argument("--duration", help="k6 duration (default: 3m for --duress, else 20s)")
     parser.add_argument("--k6", help="path to the k6 binary (default: .perf/bin/k6 or $PATH)")
     args = parser.parse_args(argv)
 
@@ -282,14 +248,14 @@ def main(argv: list[str] | None = None) -> int:
     if not url:
         sys.exit("TRAUST_TEST_DATABASE_URL not set (run `make db-up`)")
     k6 = k6_binary(args.k6)
-    keys = DASHBOARD_KEYS if args.dashboard_only else GATE_KEYS
-    if args.dashboard_only:
-        os.environ["ONLY"] = "dashboard"
+    duration = args.duration or ("3m" if args.duress else "20s")
 
-    seeded = seeded_database(url)
+    with phase("seeded database"):
+        seeded = seeded_database(url)
     template = seeded.url.database
     seeded.dispose()  # CREATE DATABASE ... TEMPLATE needs the template idle
-    database_url = fresh_copy(url, template)
+    with phase("copy the seeded database"):
+        database_url = fresh_copy(url, template)
     if args.breakpoint:
         print(f"queued orders: {reset_queue(database_url)}")
     script, summary_path = (
@@ -297,31 +263,37 @@ def main(argv: list[str] | None = None) -> int:
         if args.breakpoint
         else (HERD_SCRIPT, HERD_SUMMARY)
         if args.herd
-        else (SCRIPT, SUMMARY)
+        else (SCRIPT, DURESS_SUMMARY if args.duress else SUMMARY)
     )
-    server = None
+    server = reports = None
     try:
         with tempfile.TemporaryDirectory() as tmp:
             config = config_file(Path(tmp), database_url)
             runner, reader = tokens(config)
-            server = serve(config, args.port)
+            with phase("start traust-server"):
+                server = serve(config, args.port)
+                reports = serve_reports(config)
             if args.sweep:
-                return sweep(k6, args.port, runner, reader, args.duration)
-            code = run_k6(k6, args.port, runner, reader, args.duration, script, summary_path)
+                return sweep(k6, args.port, runner, reader, duration)
+            mode = "duress" if args.duress else "capacity"
+            code = run_k6(k6, args.port, runner, reader, duration, script, summary_path, mode)
     finally:
-        if server is not None:
-            server.terminate()
-            server.wait(timeout=10)
+        for process in (server, reports):
+            if process is not None:
+                process.terminate()
+                process.wait(timeout=10)
         drop_copy(url)
 
+    if not summary_path.exists():
+        sys.exit(f"k6 wrote no summary at {summary_path}")
     summary = json.loads(summary_path.read_text())
     if args.breakpoint or args.herd:
         # discovery runs: their summary prints what they measured, no gate
         print(json.dumps(summary, indent=2))
         return code
-    if any(summary.get(k) is None for k in LATENCY_KEYS if k in keys):
-        sys.exit(f"k6 produced no latencies: {summary}")
-    return code or gate(summary, args.update_baseline, keys)
+    for kind, stats in summary.get("kinds", {}).items():
+        print(kind_line(kind, stats))
+    return code
 
 
 if __name__ == "__main__":

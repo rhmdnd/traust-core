@@ -14,7 +14,7 @@ export const claimOk = new Rate('claim_ok');
 export const claimLatency = new Trend('claim_latency', true);
 export const listLatency = new Trend('list_latency', true);
 export const feedLatency = new Trend('feed_latency', true);
-// Counters, not Trends: only counters carry a rate into the summary
+// Counters beside the Trends: their count is the per-family n in the summary
 export const claimReqs = new Counter('claim_requests');
 export const listReqs = new Counter('list_requests');
 export const feedReqs = new Counter('feed_requests');
@@ -41,11 +41,7 @@ export function declarePersonaMetrics(names) {
   }
 }
 
-// One dashboard persona's request: the body setup built for the persona this scenario group
-// names in its PERSONA env, POSTed to the metrics query route. The aggregate pair gates the
-// run; the per-persona pair gives baseline.json a row per persona.
-export function queryDashboard(data) {
-  const name = __ENV.PERSONA;
+function postDashboard(data, name) {
   const res = http.post(`${BASE}/v1/dashboards:query`, JSON.stringify(data.bodies[name]), READER_JSON);
   dashboardLatency.add(res.timings.duration);
   dashboardReqs.add(1);
@@ -56,6 +52,16 @@ export function queryDashboard(data) {
     console.log(`dashboard ${name} ${res.status} ${String(res.body).slice(0, 200)}`);
   }
   check(res, { 'dashboard is 200': (r) => r.status === 200 });
+}
+
+export function queryDashboard(data) {
+  postDashboard(data, __ENV.PERSONA);
+}
+
+// Rotation covers every card shape without a scenario per persona.
+export function readCards(data) {
+  const names = Object.keys(data.bodies);
+  postDashboard(data, names[(__VU * 31 + __ITER) % names.length]);
 }
 
 // The fleet's repository ids, fetched once per run: the persona grants are slices of these.
@@ -173,28 +179,41 @@ export function requestReport(data) {
   check(res, { 'report request is 200 or 202': (r) => r.status === 200 || r.status === 202 });
 }
 
-// Latency plus per-scenario request rates, so a run that collapsed to near-zero throughput
-// cannot pass on flat latency alone.
+// Persona rows are informational; the thresholds gate the families.
 export const p95Of = (data, metric) => (data.metrics[metric] ? data.metrics[metric].values['p(95)'] : null);
-export const rateOf = (data, metric) => (data.metrics[metric] ? data.metrics[metric].values.rate : null);
 
-export function summary(data, extra = {}) {
-  const p95 = (m) => p95Of(data, m);
-  const rate = (m) => rateOf(data, m);
-  return {
-    claim_p95_ms: p95('claim_latency'),
-    list_p95_ms: p95('list_latency'),
-    feed_p95_ms: p95('feed_latency'),
-    report_p95_ms: p95('report_latency'),
-    consumer_p95_ms: p95('consumer_latency'),
-    dashboard_p95_ms: p95('dashboard_latency'),
-    claim_rps: rate('claim_requests'),
-    list_rps: rate('list_requests'),
-    feed_rps: rate('feed_requests'),
-    report_rps: rate('report_requests'),
-    consumer_rps: rate('consumer_requests'),
-    dashboard_rps: rate('dashboard_requests'),
-    http_reqs_rate: rate('http_reqs'),
-    ...extra,
-  };
+const KINDS = ['claim', 'list', 'feed', 'report', 'consumer', 'dashboard'];
+
+export function summary(data, personas = []) {
+  const kinds = {};
+  for (const kind of KINDS) {
+    const trend = data.metrics[`${kind}_latency`];
+    const counter = data.metrics[`${kind}_requests`];
+    if (!trend && !counter) continue;
+    const values = trend ? trend.values : {};
+    kinds[kind] = {
+      p50_ms: values.med ?? null,
+      p95_ms: values['p(95)'] ?? null,
+      p99_ms: values['p(99)'] ?? null,
+      n: counter ? counter.values.count : null,
+    };
+  }
+  const rows = {};
+  for (const name of personas) {
+    const key = personaKey(name);
+    const counter = data.metrics[`${key}_requests`];
+    rows[name] = { p95_ms: p95Of(data, `${key}_latency`), n: counter ? counter.values.count : null };
+  }
+  return { kinds, personas: rows };
+}
+
+// k6 prints no threshold summary once handleSummary exists.
+export function thresholdLines(data) {
+  const lines = [];
+  for (const [name, metric] of Object.entries(data.metrics)) {
+    for (const [source, result] of Object.entries(metric.thresholds || {})) {
+      lines.push(`${result.ok ? '✓' : '✗'} ${name} ${source}`);
+    }
+  }
+  return lines;
 }

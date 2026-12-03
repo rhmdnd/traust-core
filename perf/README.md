@@ -40,6 +40,6 @@ Not in CI per PR (seeding is slow); run it when a query changes.
 |---|---|---|
 | query | does each repository query use its index at volume? | `queries/` (this) |
 | duress | do the dashboard reads hold their budget beside the write door, a rescan, and the steady spread? | `load.py`, `test_load.py` (`make perf-load`) |
-| API | does `traust serve` hold the runners and a year of data (p95, throughput)? | `api/`, k6, nightly, committed baseline (performance harness, XWING-2441) |
+| API | does `traust serve` hold the runners and a year of data (p95, throughput)? | `api/`, k6, nightly, fixed budgets (performance harness, XWING-2441) |
 
 Both layers seed from `seed.py`. API scenarios commit, so they run against a fresh copy of the seeded database per run.

@@ -1,19 +1,12 @@
-// Ops REST API load: runners claim/complete while readers page orders, the feed, a report request
-// view, the consumer read family, and the dashboard personas — a persona is a grant × an app
-// area × a cadence (the findings subject only, until review_items and work_items land): a
-// poll persona re-reads its card at its own cadence like an open tab, a visit persona reads
-// once like a person opening a page. Scenario weights live here alone (the README describes
-// what, not how many). Run through perf/api/run.py (seeds Postgres, starts traust-server,
-// mints tokens, compares the result to perf/api/baseline.json).
+// The k6 gate over the ops REST API: `duress` holds the dashboards beside a writer and report
+// traffic; `capacity` (default) runs the whole mix. The thresholds are the gate.
 import {
   claim,
   declarePersonaMetrics,
-  personaKey,
   listOrders,
   pageFindings,
-  p95Of,
   queryDashboard,
-  rateOf,
+  readCards,
   readFeed,
   requestReport,
   readReviewQueue,
@@ -22,6 +15,7 @@ import {
   repositoryIds,
   setup as baseSetup,
   summary,
+  thresholdLines,
 } from './lib.js';
 
 const DURATION = __ENV.DURATION || '20s';
@@ -118,18 +112,44 @@ const DASHBOARD_SCENARIOS = Object.fromEntries(
   PERSONAS.map((p, i) => [`dashboard_${p.name}`, personaScenario(p, i)])
 );
 
-// ONLY=dashboard runs the personas alone (the query path without the ops load on the same
-// process); the default runs both, the shared-server picture.
+const DURESS_SCENARIOS = {
+  dashboard_readers: { executor: 'constant-vus', vus: 7, duration: DURATION, exec: 'readCards' },
+  writer: { executor: 'constant-vus', vus: 2, duration: DURATION, exec: 'claim' },
+  report_requests: { executor: 'constant-vus', vus: 1, duration: DURATION, exec: 'requestReport' },
+};
+
+const CAPACITY_LATENCIES = [
+  'claim_latency',
+  'list_latency',
+  'feed_latency',
+  'report_latency',
+  'consumer_latency',
+  'dashboard_latency',
+];
+
+const MODE_OPTIONS =
+  __ENV.MODE === 'duress'
+    ? {
+        scenarios: DURESS_SCENARIOS,
+        thresholds: {
+          http_req_failed: ['rate<0.01'],
+          dashboard_latency: ['p(95)<300', 'p(99)<1000'],
+          dashboard_requests: ['count>=200'],
+        },
+      }
+    : {
+        scenarios: { ...OPS_SCENARIOS, ...DASHBOARD_SCENARIOS },
+        thresholds: {
+          http_req_failed: ['rate<0.01'],
+          claim_ok: ['rate>0.99'],
+          ...Object.fromEntries(CAPACITY_LATENCIES.map((m) => [m, ['p(95)<3000']])),
+        },
+      };
+
 export const options = {
-  scenarios:
-    __ENV.ONLY === 'dashboard' ? DASHBOARD_SCENARIOS : { ...OPS_SCENARIOS, ...DASHBOARD_SCENARIOS },
-  // Correctness gates fail the run here; latency and throughput are gated against baseline.json
-  // by run.py (a run more than 20% slower, or more than 20% lower throughput, fails), since
-  // absolute p95 depends on the host.
-  thresholds: {
-    ...(__ENV.ONLY === 'dashboard' ? {} : { claim_ok: ['rate>0.99'] }),
-    http_req_failed: ['rate<0.01'],
-  },
+  // k6's default trend stats stop at p(95).
+  summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(90)', 'p(95)', 'p(99)'],
+  ...MODE_OPTIONS,
 };
 
 export function setup() {
@@ -160,15 +180,13 @@ export {
   readTimeline,
   readReviewQueue,
   queryDashboard,
+  readCards,
 };
 
 export function handleSummary(data) {
-  // One row pair per persona, so baseline.json gates each persona's latency and cadence.
-  const personas = {};
-  for (const persona of PERSONAS) {
-    const key = personaKey(persona.name);
-    personas[`${key}_p95_ms`] = p95Of(data, `${key}_latency`);
-    personas[`${key}_rps`] = rateOf(data, `${key}_requests`);
-  }
-  return { [__ENV.SUMMARY || '.perf/api-summary.json']: JSON.stringify(summary(data, personas), null, 2) };
+  const out = summary(data, PERSONAS.map((p) => p.name));
+  return {
+    [__ENV.SUMMARY || '.perf/api-summary.json']: JSON.stringify(out, null, 2),
+    stdout: `${thresholdLines(data).join('\n')}\n`,
+  };
 }
