@@ -230,6 +230,11 @@ def without(vector: str, metrics: Iterable[str]) -> str:
     return str(Vector(parsed.prefix, {m: v for m, v in parsed.metrics.items() if m not in gone}))
 
 
+def has_environmental(vector: str) -> bool:
+    parsed = Vector.parse(vector)
+    return parsed is not None and bool(parsed.environmental())
+
+
 def same_base(vector: str, base: str) -> bool:
     old, new = Vector.parse(vector), Vector.parse(base)
     if old is None or new is None or old.major != new.major:

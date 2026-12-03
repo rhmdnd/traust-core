@@ -264,9 +264,14 @@ class RatingPolicy:
         base = authority.vector if authority is not None else None
         if base is None and occurrence is not None:
             base = occurrence.cvss_vector
+        # an Environmental challenge is over an advisory's published Base vector: the authority's,
+        # else (no authority statement kept) the advisory's own, as the report states it
+        environmental = authority is not None or challenged.has_environmental(
+            disposition.challenge.vector
+        )
         return challenged.resolve(
             disposition.challenge,
-            advisory=authority is not None,
+            advisory=environmental,
             base_vector=base,
             published=self._published(occurrence, disposition, chosen).severity,
             dropped=dropped,

@@ -86,17 +86,25 @@ def citations(links: tuple[str, ...], rationale: str | None) -> list[tuple[str, 
     return [c for c in found() if c[:2] not in seen and not seen.add(c[:2])]
 
 
+# a challenged metric's citation is a structured field, not prose: any path, extensionless
+# files (Makefile:12) included
+EVIDENCE_CITATION = re.compile(r"([\w.\-]+(?:/[\w.\-]+)*):(\d{1,6})(?:-\d{1,6})?")
+
+
 def challenge_citations(challenged: Any) -> list[tuple[str, int, str]]:
     """(path, line, where) each changed metric of a challenged vector cites (D10, D13): a
     citation that doesn't resolve refuses the whole verdict's lint, so the proposal isn't
-    admitted."""
+    admitted. One that doesn't parse is cited at line 0, which never resolves."""
     if challenged is None:
         return []
     found = []
     for metric in challenged.metrics:
         for evidence in metric.evidence:
-            if evidence.kind == "citation" and (m := CITATION.fullmatch(evidence.citation)):
-                found.append((m[1], int(m[2]), f"challenged_vector.{metric.metric}"))
+            if evidence.kind != "citation":
+                continue
+            where = f"challenged_vector.{metric.metric}"
+            m = EVIDENCE_CITATION.fullmatch(evidence.citation or "")
+            found.append((m[1], int(m[2]), where) if m else (evidence.citation or "", 0, where))
     return found
 
 

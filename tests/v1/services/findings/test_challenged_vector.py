@@ -497,3 +497,22 @@ def test_restamp_records_a_reapplication_with_its_dropped_metrics(engine: Engine
             )
             == 1
         )
+
+
+def test_a_challenged_citation_is_parsed_as_a_field_and_an_unparseable_one_never_resolves() -> None:
+    from traust_core.v1.services.findings.citations import challenge_citations
+
+    p = proposal(
+        LOCAL,
+        cited("MAV", "L", {"kind": "citation", "citation": "Makefile:12"}),
+        cited("MPR", "H", {"kind": "citation", "citation": "see the handler"}),
+    )
+    assert challenge_citations(p) == [
+        ("Makefile", 12, "challenged_vector.MAV"),
+        ("see the handler", 0, "challenged_vector.MPR"),  # line 0: always a lint defect
+    ]
+
+
+def test_an_advisory_finding_with_no_authority_kept_is_still_environmental() -> None:
+    state = RATING.challenge_state(occurrence(NVD), folded(LOCAL, LOCAL), None)
+    assert state is not None and state.basis == "environmental"
