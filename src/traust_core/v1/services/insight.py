@@ -6178,7 +6178,7 @@ def _sla_profile(
     for repository, clock, owners in clocked:
         view = clock.view
         severity = view.effective_severity
-        cvss = view.cvss_score
+        cvss = view.effective_cvss_score
         floored = floor is not None and cvss is not None and cvss >= floor.threshold
         if severity not in profile.slas and not floored:
             counts["out_of_profile_scope"] += 1

@@ -1518,13 +1518,19 @@ class FindingCvss(Model):
     selected: SelectedCvss | None = None
     conflict: bool = False
     challenge: CvssChallenge | None = None
-    # the score the finding counts at, as `RatingPolicy.counted_score` decides (SLA, risk)
+    # the score behind the effective severity, as `RatingPolicy.counted_score` decides
     counted: Decimal | None = Field(default=None, exclude=True)
 
     @property
     def effective_score(self) -> Decimal | None:
-        """The score the finding counts at (`RatingPolicy.counted_score`)."""
+        """The score behind the effective severity: an applied challenge's, else the published
+        one. The SLA floor and the risk weight read it."""
         return self.counted
+
+    @property
+    def published_score(self) -> Decimal | None:
+        """The score `effective_source` stated: the selected authority's, else the report's."""
+        return self.selected.score if self.selected is not None else self.score
 
     @property
     def effective_source(self) -> CvssSource | None:
@@ -1571,7 +1577,15 @@ class FindingView(Model):
 
     @property
     def cvss_score(self) -> Decimal | None:
-        """The score it counts at: the selected statement's, else the occurrence's own."""
+        """The published score `cvss_source` stated; an applied challenge's own score is
+        `cvss.challenge.score`, never this."""
+        if self.cvss is not None:
+            return self.cvss.published_score
+        return self.occurrence.cvss_score if self.occurrence is not None else None
+
+    @property
+    def effective_cvss_score(self) -> Decimal | None:
+        """The score behind `effective_severity`: what the SLA floor and the risk weight read."""
         if self.cvss is not None:
             return self.cvss.effective_score
         return self.occurrence.cvss_score if self.occurrence is not None else None

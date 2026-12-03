@@ -307,6 +307,7 @@ class FindingCensus:
         )
         challenge = self._rating.challenge_state(occurrence, disposition, chosen, advisory=advisory)
         score = self._rating.counted_score(occurrence, chosen, challenge)
+        published = self._rating.counted_score(occurrence, chosen)  # who `cvss_source` names
         folded = claim_fold(claims.get(finding_id, ()), as_of)
         category = categories.get(finding_id)
         if folded is not None and folded.claim is not None:
@@ -326,7 +327,7 @@ class FindingCensus:
             unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
             not_affected=disposition is not None and disposition.validity == Validity.NOT_AFFECTED,
             title=folded.title if folded is not None else title,
-            cvss_score=score,
+            cvss_score=published,
             sla_due=due,
             cvss_source=(
                 chosen.source

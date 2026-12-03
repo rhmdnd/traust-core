@@ -1589,7 +1589,7 @@ class _Replay:
         if state is FindingState.OPEN:
             self.opened[severity] += 1
         if state in (FindingState.OPEN, FindingState.ACCEPTED):
-            weight = self.service._rating.risk_weight(view.cvss_score, severity)
+            weight = self.service._rating.risk_weight(view.effective_cvss_score, severity)
         self.states[state] += 1
         self.standing[finding_id] = (state, severity, weight)
 

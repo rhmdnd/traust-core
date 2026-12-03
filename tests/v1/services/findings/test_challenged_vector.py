@@ -1108,3 +1108,54 @@ def test_returning_to_an_earlier_base_and_commit_reapplies_again(engine: Engine)
     assert folded.challenge is not None
     assert (folded.challenge.decision_id, folded.challenge.vector) == (last.id, NEW_BASE)
     assert restamped(NEW_BASE) is None
+
+
+def test_views_serve_the_published_score_while_sla_and_risk_follow_the_applied_challenge(
+    engine: Engine,
+) -> None:
+    """Owner decisions (2026-12-03): `cvss_score` is the published score `cvss_source` stated;
+    the applied challenge's own score is `cvss.challenge.score`; the SLA due date and the risk
+    index follow the score behind the effective severity, the challenge's."""
+    from tests.v1.services.findings.test_reads import service as findings
+    from traust_core.v1.models.common import TimeBucket
+    from traust_core.v1.models.findings import FindingFilter
+    from traust_core.v1.services.findings.census import FindingCensus
+    from traust_core.v1.services.findings.rating import CvssFloor, SlaConfig
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        assessment = seed.assessment(occurred_at=T0)
+        finding = seed.finding(fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest())
+        seed.occurrence(finding, assessment, cvss_vector=NVD, cvss_score=Decimal("9.8"))
+        seed.decision(
+            finding, assessment_id=assessment.id, challenged_cvss_vector=CORRECTED, actor=None
+        )
+        seed.decision(
+            finding,
+            assessment_id=None,
+            actor="human:analyst@example.com",
+            challenged_cvss_vector=CORRECTED,
+            occurred_at=T0 + timedelta(hours=1),
+        )
+        uow.commit()
+    floored = RatingPolicy(
+        RatingConfig(sla=SlaConfig(cvss_floor=CvssFloor(threshold=Decimal("9.0"), resolve_days=7)))
+    )
+    unfloored = floored.sla_due(Severity.HIGH, T0, None)  # the challenge's band, no floor
+    with SqlTraustUnitOfWork(engine) as uow:
+        [shown] = FindingViewQuery(floored).views(uow, [uow.findings.get(finding.id)])
+        [row] = [
+            r
+            for batch in FindingCensus(floored, None, None).rows(uow, [finding.repository_id])
+            for r in batch
+            if r.finding_id == finding.id
+        ]
+    assert (shown.cvss_score, shown.cvss_source) == (Decimal("9.8"), CvssSource.SCANNER)
+    assert shown.cvss.challenge.score == Decimal("7.2")
+    assert (shown.effective_severity, shown.effective_cvss_score) == (Severity.HIGH, Decimal("7.2"))
+    assert shown.sla_due == unfloored != T0 + timedelta(days=7)  # 7.2 is under the 9.0 floor
+    assert (row.cvss_score, row.sla_due) == (Decimal("9.8"), unfloored)
+    *_, point = findings(engine).timeline(
+        FindingFilter(repository_id=finding.repository_id), TimeBucket.MONTH
+    )
+    assert point.risk_index == 7.2  # the challenge's score, never the served 9.8
