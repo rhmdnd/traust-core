@@ -22,7 +22,6 @@ make db-up && uv run --extra postgres --extra rest python -m perf.api.run --swee
 | `lib.js` | the scenarios and summary both scripts share (endpoints, metrics, the per-kind and per-persona numbers) |
 | `run.py` | copies the seeded database (`../seed.py`) so the mutating scenarios get a clean one, starts `traust-server` over it beside a `--role reports` worker (production builds reports in their own process; role all only queues them), mints a runner and a reader token, runs k6, prints one line per request family (`kind p50 p95 p99 n`), and exits with k6's code; `--duress` runs the duress mode for 3m by default; `--breakpoint` resets the order queue to ~70k queued first, so the ramp claims against a queue, not an empty pool |
 
-The nightly `perf-api` workflow runs the gate on a Postgres service; `workflow_dispatch` runs it on
-demand. While the rewrite lives on `development` (not the default branch), the schedule cannot fire
-from here, so `perf-api-schedule.yml` on `main` dispatches this workflow nightly on `development`.
-Fixing a slow query is a separate PR on the owning repository or a contracts index, not here.
+The nightly `perf` workflow runs the gate on a Postgres service; `workflow_dispatch` runs it on
+demand. Fixing a slow query is a separate PR on the owning repository or a contracts index, not
+here.
