@@ -10,6 +10,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
 from traust_core.v1.models.dashboard import Subject
+from traust_core.v1.models.remediation import STEP
 
 # The estate join: a repository ships in any number of products (release
 # components name refs), so a finding fans out to one row per product that
@@ -51,10 +52,37 @@ _REVIEW_SELECT = """
         f.current_state AS state, f.current_severity AS severity
 """
 
-_SELECTS = {Subject.FINDINGS: _FINDING_SELECT, Subject.REVIEW_ITEMS: _REVIEW_SELECT}
+# max() keeps the first maximal reason in judgement order, so equal steps rank by it.
+_STEP_CASE = " ".join(
+    ("CASE d.reason", *(f"WHEN '{status}' THEN {step}" for status, step in STEP.items()), "END")
+)
+_REASONS = ", ".join(f"'{status}'" for status in STEP)
+
+_WORK_ITEM_SELECT = """
+    SELECT a.id, rr.repository_id, said.reason AS status
+"""
+_WORK_ITEM_SOURCE = f"""FROM assessment a
+    JOIN repository_ref rr ON rr.id = a.repository_ref_id
+    JOIN (
+        SELECT assessment_id, reason,
+            ROW_NUMBER() OVER (
+                PARTITION BY assessment_id
+                ORDER BY {_STEP_CASE} DESC, occurred_at, created_at, id
+            ) AS rn
+        FROM decision d
+        WHERE d.reason IN ({_REASONS})
+    ) said ON said.assessment_id = a.id AND said.rn = 1
+    WHERE a.kind = 'remediation'"""
+
+_SELECTS = {
+    Subject.FINDINGS: _FINDING_SELECT,
+    Subject.REVIEW_ITEMS: _REVIEW_SELECT,
+    Subject.WORK_ITEMS: _WORK_ITEM_SELECT,
+}
 _SOURCES = {
     Subject.FINDINGS: "FROM finding f",
     Subject.REVIEW_ITEMS: "FROM review_item r JOIN finding f ON f.id = r.finding_id",
+    Subject.WORK_ITEMS: _WORK_ITEM_SOURCE,
 }
 
 

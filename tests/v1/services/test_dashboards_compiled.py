@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.dialects import postgresql, sqlite
 
-from traust_core.v1.models.dashboard import DashboardQuery, Dimension, Subject
+from traust_core.v1.models.dashboard import DashboardQuery, Dimension
 from traust_core.v1.repositories.traust.findings.dashboard_facts import _facts_sql
 from traust_core.v1.services.dashboards import DashboardService, catalog
 from traust_core.v1.services.portfolio import PortfolioPolicy, PortfolioService
@@ -107,6 +107,19 @@ def _adversarial() -> list[DashboardQuery]:
             where={"product": ("alpha", "beta")},
             order=({"by": "findings", "desc": True},),
         ),
+        DashboardQuery(
+            subject="work_items",
+            measures=("work_items",),
+            group_by=("status", "repository"),
+            where={"status": _PAYLOADS},
+            order=({"by": "work_items", "desc": True}, {"by": "status"}),
+        ),
+        DashboardQuery(
+            subject="work_items",
+            measures=("work_items",),
+            repository_ids=(uuid4(),),
+            group_by=("repository",),
+        ),
     ]
 
 
@@ -124,26 +137,27 @@ def _clause(query: DashboardQuery, sql: str) -> str:
     """The part the request produced: everything after the fixed facts CTE."""
     products = Dimension.PRODUCT in (*query.group_by, *query.where)
     scoped = bool(query.repository_ids or query.product_ids or query.team_ids)
-    facts = _facts_sql(Subject.FINDINGS, products, scoped)
+    facts = _facts_sql(query.subject, products, scoped)
     assert sql.startswith(facts)
     return sql[len(facts) :]
 
 
 def _catalog_tokens(dialect: str) -> set[str]:
     """Every identifier token the catalog can put in a statement, for the dialect."""
-    dimensions, measures = catalog.SERVED[Subject.FINDINGS]
-    expressions = [
-        expression
-        for products in (False, True)
-        for expression in (
-            *catalog.aggregates(tuple(measures), dialect, products=products),
-            *(
-                catalog.order_key(by, desc, dialect, products=products)
-                for by in (*dimensions, *measures)
-                for desc in (False, True)
-            ),
+    expressions = []
+    for dimensions, measures in catalog.SERVED.values():
+        expressions.extend(
+            expression
+            for products in (False, True)
+            for expression in (
+                *catalog.aggregates(tuple(measures), dialect, products=products),
+                *(
+                    catalog.order_key(by, desc, dialect, products=products)
+                    for by in (*dimensions, *measures)
+                    for desc in (False, True)
+                ),
+            )
         )
-    ]
     return {
         token.lower()
         for expression in expressions
