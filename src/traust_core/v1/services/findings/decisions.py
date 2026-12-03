@@ -811,6 +811,7 @@ class FindingDecisions:
         kinds: frozenset[str],
         verified: Callable[[challenged.Evidence], bool],
         grade: EvidenceGrade | str | None = None,
+        replay: tuple[UUID | None, UUID | None] | None = None,
     ) -> str | None:
         """The challenged vector Core admits for `finding`, else None (the verdict still
         records). It challenges the published statement: the selected authority's vector for
@@ -819,6 +820,12 @@ class FindingDecisions:
         if proposal is None:
             return None
         assert finding.id is not None
+        if replay is not None:
+            # the same document recorded again: what its first recording admitted, never a
+            # fresh judgement against state that recording itself changed
+            for held in uow.decisions.list_for_finding(finding.id):
+                if (held.assessment_id, held.artifact_id) == replay:
+                    return held.cvss_vector
         occurrence, chosen = state_history.published(
             uow, finding.id, finding.advisory_id, self._cvss
         )
@@ -856,11 +863,16 @@ class FindingDecisions:
         return vector
 
     def _impact_bound(
-        self, uow: TraustUnitOfWork, ref_id: UUID | None, finding: Finding, evidence: Any
+        self,
+        uow: TraustUnitOfWork,
+        ref_id: UUID | None,
+        finding: Finding,
+        evidence: challenged.Evidence,
     ) -> bool:
         """An impact row bound to the same finding, commit and dependency version (D10): the
-        impact-analysis artifact the evidence names, recorded on this commit for this finding's
-        advisory, analysing this module at this installed version."""
+        impact-analysis artifact the evidence names, whose assessment reported this finding
+        (so its advisory) on this commit, analysing this module at this installed version.
+        Anything unreadable, missing or tampered is unbound, never an aborted recording."""
         try:
             artifact = self._log.get_artifact(UUID(str(evidence.impact_artifact)))
             analysed = self._log.get(artifact.assessment_id)
@@ -870,16 +882,15 @@ class FindingDecisions:
             return False
         try:  # an IMPACT assessment also holds below-range packets and verdicts
             doc = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
-        except (DocumentError, ValidationError):
+        except (DocumentError, ValidationError, NotFoundError, IntegrityError):
             return False
-        named = uow.advisories.find_by_identifier(doc.metadata.cve)
-        wanted = uow.advisories.get(finding.advisory_id)
+        assert finding.id is not None and analysed.id is not None
         return challenged.impact_row_binds(
             evidence,
             ref_id=ref_id,
             analysed_ref=analysed.repository_ref_id,
-            same_advisory=named is not None
-            and (named.alias_of_id or named.id) == (wanted.alias_of_id or wanted.id),
+            # the analysis filed this very finding: the same advisory and package identity
+            same_advisory=uow.occurrences.find(finding.id, analysed.id) is not None,
             module=doc.metadata.module,
             versions={row.version for row in doc.repos if row.version},
         )
@@ -925,6 +936,7 @@ class FindingDecisions:
                         if e.kind == "citation"
                         else self._impact_bound(uow, ref_id, finding, e)
                     ),
+                    replay=(triage_id, artifact_id),
                 )
                 if verdict.verdict == "true_positive"
                 else None
@@ -1449,6 +1461,7 @@ class FindingDecisions:
                     challenged.VALIDATION_EVIDENCE,
                     lambda e: e.step_id in {step.step_id for step in row.steps},
                     outcome.evidence_grade,
+                    replay=(assessment.id, artifact.id),
                 )
                 if row is not None and outcome.verdict == ValidationVerdict.CONFIRMED
                 else None
@@ -1513,6 +1526,7 @@ class FindingDecisions:
                         e.crasher == crasher and e.sha256 == digest
                     ),
                     EvidenceGrade("E0"),
+                    replay=(assessment.id, artifact_id),
                 )
                 decision, created = self._run_statement(
                     uow,

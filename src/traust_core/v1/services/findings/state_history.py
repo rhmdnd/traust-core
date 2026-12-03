@@ -247,16 +247,16 @@ def reapply(
     disposition = Disposition.fold(finding_id, vectors)
     challenge = disposition.challenge
     occurrence, chosen = published(uow, finding_id, finding.advisory_id, cvss)
-    if (
-        challenge is None
-        or chosen is None
-        or chosen.source is CvssSource.SCANNER
-        or challenged.same_base(challenge.vector, chosen.vector)
-    ):
+    authority = chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
+    # the published Base: the authority's, else the report's own copy (as reads resolve it)
+    base = authority.vector if authority is not None else None
+    if base is None and occurrence is not None:
+        base = occurrence.cvss_vector
+    if challenge is None or base is None or challenged.same_base(challenge.vector, base):
         return None
     proposal = next(d for d in decisions if d.id == challenge.decision_id)
     bound = challenge_bound_in(uow, disposition, occurrence, decisions)
-    vector, structural, unbound = challenged.reapplied(challenge.vector, chosen.vector, bound=bound)
+    vector, structural, unbound = challenged.reapplied(challenge.vector, base, bound=bound)
     reported = AssessmentLog(uow).get(occurrence.assessment_id) if occurrence is not None else None
     seen = reported.repository_ref_id if reported is not None else None
     # as of the report that triggered it, never the wall clock: a proposal recorded later for
@@ -270,7 +270,7 @@ def reapply(
         actor=REAPPLIER,
         cvss_vector=vector,
         rationale=(
-            f"re-applied {challenge.vector} on the published Base vector {chosen.vector}"
+            f"re-applied {challenge.vector} on the published Base vector {base}"
             + (
                 f"; dropped {', '.join(d.metric for d in [*structural, *unbound])}"
                 if structural or unbound

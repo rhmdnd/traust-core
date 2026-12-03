@@ -610,3 +610,63 @@ def test_a_wrong_impact_artifact_is_unbound_never_an_error(engine: Engine) -> No
     )
     with SqlTraustUnitOfWork(engine) as uow:
         assert service._impact_bound(uow, impact.repository_ref_id, finding, evidence) is False
+
+
+def test_missing_impact_bytes_are_unbound_never_an_error(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        finding = seed.finding(advisory_id=advisory.id, advisory_match="confirmed")
+        impact = seed.assessment(kind="impact")
+        artifact = seed.artifact(impact, kind="impact-analysis")  # no bytes in the store
+        uow.commit()
+    evidence = NS(
+        kind="impact_row", impact_artifact=str(artifact.id), module="m", installed_version="1"
+    )
+    with SqlTraustUnitOfWork(engine) as uow:
+        bound = decisions(engine)._impact_bound(uow, impact.repository_ref_id, finding, evidence)
+    assert bound is False
+
+
+def test_a_replayed_triage_records_what_it_first_admitted(engine: Engine) -> None:
+    assessment, finding = reported(engine, NVD)
+    first = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
+    with SqlTraustUnitOfWork(engine) as uow:  # a stronger challenge lands in between
+        Seed(uow).decision(
+            finding,
+            assessment_id=assessment,
+            cvss_vector=NVD.replace("PR:N", "PR:L"),
+            evidence_grade="E0",
+            actor=None,
+        )
+        uow.commit()
+        before = len(uow.decisions.list_for_finding(finding.id))
+    again = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert len(uow.decisions.list_for_finding(finding.id)) == before
+    assert (again.id, again.cvss_vector) == (first.id, CORRECTED)
+
+
+def test_with_no_authority_kept_a_new_reported_base_reapplies_and_records(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        first = seed.assessment()
+        finding = seed.finding(
+            advisory_id=advisory.id,
+            advisory_match="confirmed",
+            fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+        )
+        seed.occurrence(finding, first, cvss_vector=NVD)
+        seed.decision(finding, assessment_id=first.id, cvss_vector=LOCAL, actor=None)
+        later = seed.assessment(
+            ref=uow.repository_refs.get(first.repository_ref_id), occurred_at=T0 + timedelta(days=1)
+        )
+        seed.occurrence(finding, later, cvss_vector=NEW_BASE)
+        uow.commit()
+    with SqlTraustUnitOfWork(engine) as uow:
+        state_history.restamp(uow, RATING, finding.id)
+        uow.commit()
+        rows = uow.decisions.list_for_finding(finding.id)
+    reapplied = [d for d in rows if d.actor == state_history.REAPPLIER]
+    assert [d.cvss_vector for d in reapplied] == [NEW_BASE + "/MAV:L"]  # same commit: kept

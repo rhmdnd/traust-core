@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Protocol
 
 import pydantic
 
@@ -190,6 +190,13 @@ def finding_cvss(
     )
 
 
+class Scored(Protocol):
+    """What `counted_score` reads of a report: an `Occurrence`, or a census row."""
+
+    @property
+    def cvss_score(self) -> Decimal | None: ...
+
+
 class RatingPolicy:
     def __init__(self, config: RatingConfig) -> None:
         self._config = config
@@ -250,7 +257,7 @@ class RatingPolicy:
 
     @staticmethod
     def counted_score(
-        occurrence: Any,
+        occurrence: Scored | None,
         chosen: CvssScore | None,
         challenge: challenged.ChallengeState | None = None,
     ) -> Decimal | None:
