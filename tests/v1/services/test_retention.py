@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
+import importlib
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
-from traust_core.v1.errors import NotFoundError, RepositoryError
+from traust_core.v1.errors import NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories import InMemoryObjectStore
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore
-from traust_core.v1.services.retention import ArtifactRetention
+from traust_core.v1.services.retention import _CURSOR, ArtifactRetention
 
 engine, uow, seed = table_fixtures.engine, table_fixtures.uow, table_fixtures.seed
+retention_module = importlib.import_module("traust_core.v1.services.retention")
 
 LIVENESS = "repo-liveness"
 BUILDS = "insight-builds"
@@ -40,6 +42,18 @@ def _retention(
     **windows: timedelta,
 ) -> ArtifactRetention:
     return ArtifactRetention(store, uow, FixedClock(at), windows)
+
+
+class _CountingStore(InMemoryObjectStore):
+    """An in-memory store that counts existence probes: a pass's cost is its probes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.probes = 0
+
+    def exists(self, key: ObjectKey) -> bool:
+        self.probes += 1
+        return super().exists(key)
 
 
 def _after(row: Artifact, by: timedelta) -> datetime:
@@ -170,6 +184,7 @@ def test_a_store_refusal_stops_the_kind_and_the_next_pass_retries(
 
     stopped = retention.prune(LIVENESS)
     assert stopped is not None and stopped.deleted == 1
+    assert stopped.stopped == "RepositoryError" and not stopped.complete
     assert store.exists(ObjectKey.parse(second.uri))
 
     healed = InMemoryObjectStore()
@@ -235,3 +250,202 @@ def test_a_missing_document_reads_as_not_found_never_as_unverified_bytes(
 
     with pytest.raises(NotFoundError):
         store.stat(ObjectKey.parse(old.uri))
+
+
+def test_a_probe_failure_stops_its_kind_and_the_sweep_keeps_going(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    class Unreachable(InMemoryObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.deleted: list[str] = []
+
+        def exists(self, key: ObjectKey) -> bool:
+            if key.value.startswith("artifacts/insight-builds/"):
+                raise RepositoryError(f"head {key} failed")
+            return super().exists(key)
+
+        def delete(self, key: ObjectKey) -> None:
+            self.deleted.append(key.value)
+            super().delete(key)
+
+    store = Unreachable()
+    builds = _imported(seed, store, "artifacts/insight-builds/old.json", kind=BUILDS)
+    apart()
+    liveness = _imported(seed, store, "artifacts/repo-liveness/old.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK, BUILDS: WEEK})
+
+    swept = retention.sweep()
+
+    assert not swept.complete
+    assert [pruned.kind for pruned in swept.kinds] == [BUILDS, LIVENESS]
+    assert [pruned.stopped for pruned in swept.kinds] == ["RepositoryError", None]
+    assert [pruned.deleted for pruned in swept.kinds] == [0, 1]
+    assert store.deleted == [liveness.uri]  # the failed kind's bytes were never touched
+    assert builds.uri not in store.deleted
+
+
+def test_an_absent_store_fails_the_kind_instead_of_pruning_nothing(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    class Lost(InMemoryObjectStore):
+        def ready(self) -> None:
+            raise RepositoryError("the artifact volume is not there")
+
+    store = Lost()
+    old = _imported(seed, store, "artifacts/repo-liveness/old.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+
+    pruned = retention.prune(LIVENESS)
+
+    assert pruned is not None and pruned.stopped == "RepositoryError" and pruned.deleted == 0
+    assert store.exists(ObjectKey.parse(old.uri))  # nothing was pruned on a suspicion
+
+
+def test_a_pass_resumes_where_the_last_one_stopped(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+    """The rows' bytes are gone for good, so a pass must not re-walk them: append-only rows can
+    never be marked pruned, which is why the pass leaves a cursor in the store."""
+    store = _CountingStore()
+    old = _imported(seed, store, "artifacts/repo-liveness/old.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+
+    assert retention.prune(LIVENESS).deleted == 1
+    store.probes = 0
+
+    second = retention.prune(LIVENESS)
+
+    assert second is not None and second.deleted == 0
+    assert store.probes == 0  # the already-pruned rows are never probed again
+    assert not store.exists(ObjectKey.parse(old.uri))
+
+
+def test_a_full_pass_walks_the_kind_again_from_its_oldest_row(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    store = _CountingStore()
+    old = _imported(seed, store, "artifacts/repo-liveness/old.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+    assert retention.prune(LIVENESS).deleted == 1
+    store.put(ObjectKey.parse(old.uri), b"{}")  # a restored volume: the bytes came back
+
+    assert retention.prune(LIVENESS).deleted == 0  # the cursor says this row is done
+    assert retention.prune(LIVENESS, full=True).deleted == 1  # --full says do not trust it
+
+
+def test_an_unreadable_cursor_costs_a_walk_and_nothing_else(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    store = InMemoryObjectStore()
+    _imported(seed, store, "artifacts/repo-liveness/old.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+    assert retention.prune(LIVENESS).deleted == 1
+    store.put(ObjectKey.parse(_CURSOR.format(kind=LIVENESS)), b"not json")
+
+    assert retention.prune(LIVENESS).deleted == 0  # the row is already pruned
+    assert retention.prune(LIVENESS, full=True).deleted == 0
+
+
+def test_protection_is_refreshed_for_each_page(
+    uow: SqlTraustUnitOfWork, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row that a surviving reference claims between two pages is kept: the protected set is
+    read per page, not once for the whole pass."""
+    store = InMemoryObjectStore()
+    first_page = _imported(seed, store, "artifacts/repo-liveness/first.json")
+    apart()
+    claimed = _imported(seed, store, "artifacts/repo-liveness/claimed.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+    pages = [[], [claimed.uri]]
+
+    def kept(kind: str, cutoff: datetime) -> set[str]:
+        return set(pages.pop(0))
+
+    monkeypatch.setattr(ArtifactRetention, "_kept", staticmethod(kept))
+    monkeypatch.setattr(retention_module, "_BATCH", 1)
+
+    pruned = retention.prune(LIVENESS)
+
+    assert pruned is not None and pruned.retained == 1
+    assert not store.exists(ObjectKey.parse(first_page.uri))
+    assert store.exists(ObjectKey.parse(claimed.uri))
+
+
+def test_a_key_that_escapes_the_store_is_counted_never_deleted(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    class Escaping(InMemoryObjectStore):
+        blobs = property(lambda self: self._blobs)  # what the store still holds, escaping key too
+
+        def exists(self, key: ObjectKey) -> bool:
+            if key.value.endswith("escaped.json"):
+                raise ValidationError(f"object key {key} resolves outside the store")
+            return super().exists(key)
+
+    store = Escaping()
+    escaped = _imported(seed, store, "artifacts/repo-liveness/escaped.json")
+    apart()
+    good = _imported(seed, store, "artifacts/repo-liveness/good.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+
+    pruned = retention.prune(LIVENESS)
+
+    assert pruned is not None and pruned.complete and pruned.unreadable == 1
+    assert pruned.deleted == 1
+    assert ObjectKey.parse(good.uri) not in store.blobs  # the addressable row went
+    assert ObjectKey.parse(escaped.uri) in store.blobs  # the escaping row was never touched
+
+
+def test_a_cursor_that_cannot_be_saved_never_fails_the_pass(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    class ReadOnly(InMemoryObjectStore):
+        def put(self, key: ObjectKey, data: bytes):
+            if key.value.startswith("state/"):
+                raise RepositoryError(f"put {key} failed")
+            return super().put(key, data)
+
+    store = ReadOnly()
+    old = _imported(seed, store, "artifacts/repo-liveness/old.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+
+    pruned = retention.prune(LIVENESS)
+
+    assert pruned is not None and pruned.complete and pruned.deleted == 1
+    assert not store.exists(ObjectKey.parse(old.uri))
+
+
+def test_a_cursor_the_store_refuses_costs_a_full_walk_and_never_a_failure(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    class NoCursor(InMemoryObjectStore):
+        def stat(self, key: ObjectKey):
+            if key.value.startswith("state/"):
+                raise RepositoryError(f"stat {key} failed")
+            return super().stat(key)
+
+    store = NoCursor()
+    old = _imported(seed, store, "artifacts/repo-liveness/old.json")
+    apart()
+    anchor = _imported(seed, store, "artifacts/repo-liveness/anchor.json")
+    retention = _retention(uow, store, _after(anchor, WEEK), **{LIVENESS: WEEK})
+
+    pruned = retention.prune(LIVENESS)
+
+    assert pruned is not None and pruned.complete and pruned.deleted == 1
+    assert not store.exists(ObjectKey.parse(old.uri))

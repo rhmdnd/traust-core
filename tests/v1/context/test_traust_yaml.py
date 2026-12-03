@@ -531,3 +531,23 @@ def test_a_kind_no_artifact_type_has_is_refused_without_echoing_the_key(tmp_path
     message = str(raised.value)
     assert "names 1 kind(s) no artifact type has" in message
     assert "pasted-credential-name" not in message
+
+
+@pytest.mark.parametrize("window", ["999999999999999999999d", "9999999999d", "99999999m"])
+def test_a_window_the_clock_cannot_subtract_is_refused_without_echoing_it(
+    tmp_path: Path, window: str
+) -> None:
+    """A window past the clock's range would fail the sweep, not the file: it fails the file."""
+    home = _home(tmp_path, f"retention:\n  artifacts:\n    repo-liveness: {window}\n")
+    with pytest.raises(ConfigError) as raised:
+        Config.from_home(home)
+    message = str(raised.value)
+    assert "out of range" in message
+    assert window not in message
+
+
+def test_the_longest_window_a_century_still_loads(tmp_path: Path) -> None:
+    config = Config.from_home(
+        _home(tmp_path, "retention:\n  artifacts:\n    repo-liveness: 36500d\n")
+    )
+    assert config.retention.artifacts["repo-liveness"] == timedelta(days=36_500)

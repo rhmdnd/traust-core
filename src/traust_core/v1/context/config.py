@@ -352,13 +352,20 @@ class RecordingConfig(_Model):
 
 _WINDOW = re.compile(r"^([1-9][0-9]*)([mhd])$")
 _WINDOW_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
+_MAX_WINDOW = timedelta(days=36_500)  # a century: past any deployment, inside datetime's range
 
 
 def _window(value: object) -> object:
     """`7d`/`24h`/`30m` as a timedelta: traust.yaml's duration vocabulary (the pack's)."""
-    if isinstance(value, str) and (matched := _WINDOW.fullmatch(value)):
-        return timedelta(**{_WINDOW_UNITS[matched[2]]: int(matched[1])})
-    return value
+    if not (isinstance(value, str) and (matched := _WINDOW.fullmatch(value))):
+        return value
+    try:
+        window = timedelta(**{_WINDOW_UNITS[matched[2]]: int(matched[1])})
+    except OverflowError:  # digits past timedelta's own range
+        raise ValueError("retention.artifacts window is out of range") from None
+    if window > _MAX_WINDOW:  # a cutoff it cannot subtract would fail the sweep, not the file
+        raise ValueError("retention.artifacts window is out of range")
+    return window
 
 
 RetentionWindow = Annotated[timedelta, pydantic.BeforeValidator(_window)]

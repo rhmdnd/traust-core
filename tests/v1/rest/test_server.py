@@ -127,4 +127,53 @@ def test_sweep_prints_what_each_configured_kind_gave_back(
 
 
 def _stub(swept: Sweep) -> ArtifactRetention:
-    return cast(ArtifactRetention, SimpleNamespace(sweep=lambda: swept))
+    return cast(ArtifactRetention, SimpleNamespace(sweep=lambda **_: swept))
+
+
+def test_sweep_fails_the_command_when_a_kind_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A scheduler reads the exit status: a pass that stopped on a store failure is not success."""
+    config = tmp_path / "traust.yaml"
+    config.write_text(f"home: {tmp_path}\nretention:\n  artifacts:\n    repo-liveness: 7d\n")
+    swept = Sweep(
+        kinds=(
+            Pruned(
+                kind="repo-liveness",
+                window=timedelta(days=7),
+                deleted=3,
+                retained=0,
+                unreadable=0,
+                stopped="RepositoryError",
+            ),
+        )
+    )
+    monkeypatch.setattr(Context, "retention", lambda self, uow: _stub(swept))
+
+    with pytest.raises(SystemExit) as raised:
+        server.main(["--config", str(config), "sweep"])
+
+    assert raised.value.code == 1
+    assert capsys.readouterr().out.strip().endswith("stopped on RepositoryError")
+
+
+def test_sweep_passes_full_through_to_the_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "traust.yaml"
+    config.write_text(f"home: {tmp_path}\nretention:\n  artifacts:\n    repo-liveness: 7d\n")
+    asked: list[bool] = []
+
+    def sweep(*, full: bool = False) -> Sweep:
+        asked.append(full)
+        return Sweep()
+
+    monkeypatch.setattr(
+        Context,
+        "retention",
+        lambda self, uow: cast(ArtifactRetention, SimpleNamespace(sweep=sweep)),
+    )
+
+    server.main(["--config", str(config), "sweep", "--full"])
+
+    assert asked == [True]
