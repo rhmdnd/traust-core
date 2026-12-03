@@ -90,9 +90,12 @@ SERVED: dict[Subject, tuple[frozenset[Dimension], frozenset[Measure]]] = {
         frozenset({Dimension.REPOSITORY, Dimension.STATUS}),
         frozenset({Measure.WORK_ITEMS}),
     ),
+    Subject.REPOSITORIES: (frozenset(), frozenset({Measure.REPOSITORIES})),
 }
 
-_FACTS: frozenset[Subject] = frozenset({Subject.FINDINGS, Subject.REVIEW_ITEMS, Subject.WORK_ITEMS})
+_FACTS: frozenset[Subject] = frozenset(
+    {Subject.FINDINGS, Subject.REVIEW_ITEMS, Subject.WORK_ITEMS, Subject.REPOSITORIES}
+)
 
 
 def require(

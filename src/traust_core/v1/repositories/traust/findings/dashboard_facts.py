@@ -74,15 +74,21 @@ _WORK_ITEM_SOURCE = f"""FROM assessment a
     ) said ON said.assessment_id = a.id AND said.rn = 1
     WHERE a.kind = 'remediation'"""
 
+_REPOSITORY_SELECT = """
+    SELECT r.id, r.id AS repository_id
+"""
+
 _SELECTS = {
     Subject.FINDINGS: _FINDING_SELECT,
     Subject.REVIEW_ITEMS: _REVIEW_SELECT,
     Subject.WORK_ITEMS: _WORK_ITEM_SELECT,
+    Subject.REPOSITORIES: _REPOSITORY_SELECT,
 }
 _SOURCES = {
     Subject.FINDINGS: "FROM finding f",
     Subject.REVIEW_ITEMS: "FROM review_item r JOIN finding f ON f.id = r.finding_id",
     Subject.WORK_ITEMS: _WORK_ITEM_SOURCE,
+    Subject.REPOSITORIES: "FROM repository r",
 }
 
 

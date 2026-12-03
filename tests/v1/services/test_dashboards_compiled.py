@@ -120,6 +120,9 @@ def _adversarial() -> list[DashboardQuery]:
             repository_ids=(uuid4(),),
             group_by=("repository",),
         ),
+        DashboardQuery(
+            subject="repositories", measures=("repositories",), repository_ids=(uuid4(),)
+        ),
     ]
 
 
