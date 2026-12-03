@@ -172,6 +172,38 @@ def cvss_computed_score(vector: str) -> Decimal | None:
     return _v3_base_score(vector)
 
 
+def cvss_challenge_score(vector: str) -> Decimal | None:
+    """The score FIRST's formula computes for a challenged vector (D9, D13): a 3.x vector's
+    environmental score (its base score when it modifies nothing), a 4.0 vector's score over
+    the whole vector; None when the vector doesn't parse. Never a stated score."""
+    if (version := _version(vector)) is None:
+        return None
+    if version == "4.0":
+        return _v4_base_score(vector) if _in_spec_order(vector, version) else None
+    try:
+        return (
+            CVSS3(vector).environmental_score
+            if vector.startswith(("CVSS:3.0/", "CVSS:3.1/"))
+            else None
+        )
+    except CVSSError:
+        return None
+
+
+def challenge_severity_of(vector: str | None) -> Severity | None:
+    """FIRST's qualitative rating of `cvss_challenge_score` (CVSS "None" reads informational),
+    or None when the vector doesn't parse."""
+    if not isinstance(vector, str) or (version := _version(vector)) is None:
+        return None
+    if version == "4.0":
+        return severity_of(vector)
+    try:
+        label = CVSS3(vector).severities()[2]
+    except CVSSError:
+        return None
+    return Severity.INFORMATIONAL if label == "None" else Severity(label.lower())
+
+
 def _v3_base_score(vector: str) -> Decimal | None:
     """FIRST's 3.0/3.1 formula, each version's own rounding (Red Hat's `cvss`)."""
     if not vector.startswith(("CVSS:3.0/", "CVSS:3.1/")):

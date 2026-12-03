@@ -1,0 +1,499 @@
+"""The challenged vector (CVSS plan D9, D10, D13; owner decisions D17 and D18, 2026-12-02).
+
+Triage, live validation and fuzzing propose changed CVSS metrics, each citing its evidence.
+Core scores the vector with its calculator (never a stated score), admits it only on evidence
+bound to the same finding, commit and dependency version, and applies it by direction: a raise
+at once, a lowering after a person's countersign. A changed published Base vector re-applies
+the cited environmental metrics, rescored, D17 re-checked, unbound metrics dropped and recorded.
+KEV, EPSS and threat-model matches never change a severity.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace as NS
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.engine import Engine
+
+from tests.v1.conftest import SQL_BACKENDS, contract_db
+from tests.v1.repositories.tables.conftest import Seed
+from tests.v1.services.findings.test_triage_record import CHECKOUT, PROVENANCE, decisions, triage
+from traust_core.v1.errors import ForbiddenError, ValidationError
+from traust_core.v1.models.cvss import (
+    CvssScore,
+    CvssSource,
+    challenge_severity_of,
+    cvss_challenge_score,
+)
+from traust_core.v1.models.findings import (
+    CvssMetricDropReason,
+    Decision,
+    Disposition,
+    DispositionChallenge,
+    Occurrence,
+    RecordDecision,
+)
+from traust_core.v1.models.identity import IdentitySource, Principal
+from traust_core.v1.models.vocabulary import ActorKind, DispositionAssurance, Severity
+from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.findings import challenge as challenged
+from traust_core.v1.services.findings import state_history
+from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy, finding_cvss
+from traust_core.v1.services.findings.views import FindingViewQuery
+
+RATING = RatingPolicy(RatingConfig())
+T0 = datetime(2026, 12, 2, 9, tzinfo=UTC)
+NVD = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 9.8 critical, the published Base
+LOCAL = NVD + "/MAV:L"  # 8.4 high: the listener binds loopback only
+HIGHER = "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:L/A:N"  # the plan's case 12: 4.2 medium
+
+
+def cited(metric: str, value: str, *evidence: dict[str, Any]) -> NS:
+    return NS(
+        metric=metric,
+        value=value,
+        rationale="tied to the cited evidence under FIRST's definition",
+        evidence=[NS(**{"citation": None, **e}) for e in evidence] or [],
+    )
+
+
+def proposal(vector: str, *metrics: NS, **stated: Any) -> NS:
+    return NS(vector=vector, metrics=list(metrics), **stated)
+
+
+CITE = {"kind": "citation", "citation": "entry.c:47"}
+
+
+def admit(p: NS, *, current: str = NVD, advisory: bool = True, **kw: Any) -> str:
+    return challenged.admit(
+        p,
+        current=current,
+        advisory=advisory,
+        kinds=kw.get("kinds", challenged.TRIAGE_EVIDENCE),
+        verified=kw.get("verified", lambda e: True),
+    )
+
+
+# --- the calculator (D9) ---------------------------------------------------------------
+
+
+def test_the_calculator_scores_the_plans_case_and_an_environmental_vector() -> None:
+    assert (cvss_challenge_score(HIGHER), challenge_severity_of(HIGHER)) == (
+        Decimal("4.2"),
+        Severity.MEDIUM,
+    )
+    assert (cvss_challenge_score(LOCAL), challenge_severity_of(LOCAL)) == (
+        Decimal("8.4"),
+        Severity.HIGH,
+    )
+
+
+def test_a_stated_score_is_ignored_and_the_vector_rescored() -> None:
+    p = proposal(LOCAL, cited("MAV", "L", CITE), score=1.0, severity="low")
+    vector = admit(p)
+    assert vector == LOCAL
+    assert challenged.score(vector) == Decimal("8.4")  # never the stated 1.0
+
+
+# --- admission (D10, D13) --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("p", "why"),
+    [
+        (proposal(LOCAL), "uncited metric MAV"),
+        (proposal(LOCAL, cited("MAV", "A", CITE)), "listed as A"),
+        (proposal(LOCAL + "/MPR:H", cited("MAV", "L", CITE)), "uncited metric MPR"),
+        (proposal(NVD, cited("MAV", "L", CITE)), "changes nothing"),
+        (
+            proposal(NVD.replace("AV:N", "AV:L"), cited("AV", "L", CITE)),
+            "published Base vector stands",
+        ),
+        # exploit maturity is KEV- and EPSS-shaped: never a metric a challenge changes
+        (proposal(NVD + "/E:U", cited("E", "U", CITE)), "E: an advisory's published Base"),
+        (proposal("CVSS:3.1/AV:N/MAV:Q", cited("MAV", "Q", CITE)), "can't score"),
+    ],
+)
+def test_a_challenge_is_refused_unless_every_changed_metric_is_cited(p: NS, why: str) -> None:
+    with pytest.raises(challenged.ChallengeRefused) as refused:
+        admit(p)
+    assert why in str(refused.value)
+
+
+@pytest.mark.parametrize("kind", ["kev", "epss", "threat_model", "vote_count", "preconditions"])
+def test_kev_epss_and_threat_model_matches_are_never_evidence(kind: str) -> None:
+    p = proposal(LOCAL, cited("MAV", "L", {"kind": kind}))
+    for kinds in (
+        challenged.TRIAGE_EVIDENCE,
+        challenged.VALIDATION_EVIDENCE,
+        challenged.FUZZ_EVIDENCE,
+    ):
+        with pytest.raises(challenged.ChallengeRefused, match="can't cite"):
+            admit(p, kinds=kinds)
+
+
+def test_a_producer_cites_only_its_own_evidence_and_only_verified_evidence() -> None:
+    fuzz = proposal(LOCAL, cited("MAV", "L", {"kind": "fuzz_reproducer"}))
+    with pytest.raises(challenged.ChallengeRefused, match="can't cite"):
+        admit(fuzz)  # triage can't cite a reproducer
+    assert admit(fuzz, kinds=challenged.FUZZ_EVIDENCE) == LOCAL
+    with pytest.raises(challenged.ChallengeRefused, match="doesn't verify"):
+        admit(proposal(LOCAL, cited("MAV", "L", CITE)), verified=lambda e: False)
+
+
+def test_a_finding_with_no_advisory_corrects_its_base_vector_only() -> None:
+    corrected = NVD.replace("PR:N", "PR:H")
+    assert admit(proposal(corrected, cited("PR", "H", CITE)), advisory=False) == corrected
+    with pytest.raises(challenged.ChallengeRefused, match="Base metrics only"):
+        admit(proposal(LOCAL, cited("MAV", "L", CITE)), advisory=False)
+
+
+IMPACT = NS(kind="impact_row", module="example.test/lib", installed_version="1.2.3")
+
+
+@pytest.mark.parametrize(
+    ("change", "binds"),
+    [
+        ({}, True),
+        ({"analysed_ref": uuid4()}, False),  # evidence on a different commit
+        ({"versions": {"1.2.4"}}, False),  # a different dependency version
+        ({"module": "example.test/other"}, False),
+        ({"same_advisory": False}, False),
+    ],
+)
+def test_an_impact_row_binds_to_the_same_commit_version_and_advisory(
+    change: dict[str, Any], binds: bool
+) -> None:
+    ref = uuid4()
+    facts = {
+        "ref_id": ref,
+        "analysed_ref": ref,
+        "same_advisory": True,
+        "module": "example.test/lib",
+        "versions": {"1.2.3"},
+    }
+    assert challenged.impact_row_binds(IMPACT, **{**facts, **change}) is binds
+
+
+# --- the effect (D17) ------------------------------------------------------------------
+
+
+def authority(vector: str = NVD) -> CvssScore:
+    score = cvss_challenge_score(vector)
+    return CvssScore(
+        source=CvssSource.NIST, version="3.1", vector=vector, score=score, document="nvd:x"
+    )
+
+
+def folded(vector: str, *countersigned: str) -> Disposition:
+    return Disposition(
+        finding_id=uuid4(),
+        assurance=DispositionAssurance.CLAIMED,
+        challenge=DispositionChallenge(
+            vector=vector, decision_id=uuid4(), countersigned=countersigned
+        ),
+    )
+
+
+def occurrence(vector: str | None = NVD) -> Occurrence:
+    return Occurrence(
+        finding_id=uuid4(), assessment_id=uuid4(), severity="high", cvss_vector=vector
+    )
+
+
+def test_a_lowering_waits_for_a_countersign_and_the_published_band_stands() -> None:
+    label = RATING.severity_label(occurrence(), folded(LOCAL), authority())
+    assert (label.severity, label.basis) == (Severity.CRITICAL, "authority")
+    state = RATING.challenge_state(occurrence(), folded(LOCAL), authority())
+    assert state is not None and state.status == challenged.AWAITING_SIGNOFF
+
+
+def test_a_countersigned_lowering_applies_with_basis_environmental() -> None:
+    label = RATING.severity_label(occurrence(), folded(LOCAL, LOCAL), authority())
+    assert (label.severity, label.basis) == (Severity.HIGH, "environmental")
+
+
+def test_a_raise_applies_at_once() -> None:
+    base = occurrence(HIGHER)  # 4.2 medium
+    stronger = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+    applied = RATING.severity_label(base, folded(stronger), None)
+    assert (applied.severity, applied.basis) == (Severity.CRITICAL, "corrected_base")
+
+
+def test_the_authoritys_base_score_stays_visible_beside_an_applied_challenge() -> None:
+    picked = NS(scores=(authority(),), chosen=authority())
+    label = RATING.severity_label(occurrence(), folded(LOCAL, LOCAL), authority())
+    state = RATING.challenge_state(occurrence(), folded(LOCAL, LOCAL), authority())
+    cvss = finding_cvss(occurrence(), label, picked, state)  # type: ignore[arg-type]
+    assert cvss is not None and cvss.selected is not None
+    assert (cvss.selected.score, cvss.challenge.score) == (Decimal("9.8"), Decimal("8.4"))
+    assert cvss.effective_score == Decimal("8.4")  # the SLA floor follows the severity's score
+
+
+def test_kev_and_epss_never_change_the_effective_severity() -> None:
+    # no exploitability input reaches the label: the OWASP risk rating reads KEV / EPSS, the
+    # severity never does
+    plain = RATING.severity_label(occurrence(), None, authority())
+    assert plain.severity == Severity.CRITICAL
+    assert "kev" not in RatingPolicy.severity_label.__code__.co_varnames
+    assert "epss" not in RatingPolicy.severity_label.__code__.co_varnames
+
+
+# --- re-application on a new published Base (D18) --------------------------------------
+
+NEW_BASE = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 8.1 high
+
+
+def test_a_new_base_reapplies_the_cited_metrics_and_rechecks_d17() -> None:
+    countersigned = folded(LOCAL, LOCAL)
+    state = RATING.challenge_state(occurrence(), countersigned, authority(NEW_BASE))
+    assert state is not None
+    assert state.vector == NEW_BASE + "/MAV:L"
+    assert state.score == cvss_challenge_score(NEW_BASE + "/MAV:L")
+    # 7.0 high against the new published 8.1 high: not lower, so it applies at once
+    assert state.status == challenged.APPLIED
+    assert state.dropped == ()
+
+
+def test_a_reapplied_lowering_below_the_new_published_band_waits_again() -> None:
+    lowered = NVD + "/MAV:P/MPR:H"
+    countersigned = folded(lowered, lowered)  # countersigned on the old Base
+    state = RATING.challenge_state(occurrence(), countersigned, authority(NEW_BASE))
+    assert state is not None
+    assert challenge_severity_of(state.vector) != Severity.HIGH
+    assert state.status == challenged.AWAITING_SIGNOFF  # the countersign was of another vector
+
+
+def test_a_metric_whose_evidence_no_longer_binds_is_dropped_and_recorded() -> None:
+    state = RATING.challenge_state(
+        occurrence(), folded(LOCAL, LOCAL), authority(NEW_BASE), bound=False
+    )
+    assert state is not None
+    assert state.vector == NEW_BASE  # nothing left: the published Base stands
+    assert [(d.metric, d.prior_value, d.reason) for d in state.dropped] == [
+        ("MAV", "L", CvssMetricDropReason.DIFFERENT_COMMIT)
+    ]
+
+
+def test_a_new_version_drops_what_it_has_no_metric_for() -> None:
+    v4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    vector, dropped = challenged.reapply(LOCAL, v4)
+    assert vector == v4
+    assert [(d.metric, d.reason) for d in dropped] == [
+        ("MAV", CvssMetricDropReason.METRIC_NOT_IN_VERSION)
+    ]
+
+
+# --- the fold and admission ------------------------------------------------------------
+
+
+def statement(
+    vector: str, *, grade: str | None = None, actor: str | None = None, at: int = 0
+) -> Decision:
+    return Decision(
+        id=uuid4(),
+        finding_id=FINDING,
+        assessment_id=None if actor else uuid4(),
+        actor=actor,
+        statement_key=f"k-{uuid4()}",
+        evidence_grade=grade,
+        cvss_vector=vector,
+        occurred_at=T0 + timedelta(minutes=at),
+    )
+
+
+FINDING = uuid4()
+PERSON = Principal(
+    identity="analyst@example.com",
+    kind=ActorKind.HUMAN,
+    display="analyst",
+    verified_by=IdentitySource.OIDC,
+)
+
+
+def test_weaker_evidence_cannot_override_a_stronger_challenge() -> None:
+    validated = statement(LOCAL, grade="E0")
+    triaged = statement(NVD + "/MAV:P", at=1)  # ungraded triage
+    with pytest.raises(ValidationError, match="challenged vector"):
+        Disposition.admit([validated], triaged, None, T0)
+    folded_ = Disposition.fold(FINDING, [validated, statement(NVD + "/MAV:A", grade="E0", at=2)])
+    assert folded_.challenge is not None and folded_.challenge.vector == NVD + "/MAV:A"
+
+
+def test_a_person_countersigns_the_pending_vector_and_never_types_one() -> None:
+    machine = statement(LOCAL)
+    signed = statement(LOCAL, actor="human:analyst@example.com", at=1)
+    fold = Disposition.fold(FINDING, [machine, signed])
+    assert fold.challenge is not None
+    assert (fold.challenge.decision_id, fold.challenge.countersigned) == (machine.id, (LOCAL,))
+    person = PERSON
+    typed = statement(NVD + "/MAV:P", actor=person.ref, at=2).model_copy(
+        update={"rationale": "my own vector, typed in"}
+    )
+    with pytest.raises(ForbiddenError, match="countersigns"):
+        Disposition.admit([machine], typed, person, T0 + timedelta(minutes=3))
+
+
+# --- end to end: triage records a challenge -------------------------------------------
+
+
+@pytest.fixture(params=SQL_BACKENDS)
+def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
+    with contract_db(request.param, tmp_path) as eng:
+        yield eng
+
+
+def reported(engine: Engine, vector: str) -> tuple[Any, Any]:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        assessment = seed.assessment()
+        finding = seed.finding(fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest())
+        seed.occurrence(finding, assessment, cvss_vector=vector)
+        uow.commit()
+    return assessment.id, finding
+
+
+def view(engine: Engine, finding: Any) -> Any:
+    with SqlTraustUnitOfWork(engine) as uow:
+        return FindingViewQuery(RATING).views(uow, [uow.findings.get(finding.id)])[0]
+
+
+CORRECTED = NVD.replace("PR:N", "PR:H")  # 7.2 high: exploitation needs an administrator
+
+
+def triaged(engine: Engine, finding: Any, assessment: Any, challenge: dict[str, Any]) -> Decision:
+    doc = triage(
+        (finding, {"verdict": "true_positive", "severity": "low", "challenged_vector": challenge})
+    )
+    made = decisions(engine).record(assessment, doc, PROVENANCE, CHECKOUT)
+    return next(d for d in made if d.finding_id == finding.id)
+
+
+def challenge(vector: str, *metrics: tuple[str, str, str]) -> dict[str, Any]:
+    return {
+        "vector": vector,
+        "metrics": [
+            {
+                "metric": m,
+                "value": v,
+                "rationale": "the handler requires an administrator session first",
+                "evidence": [{"kind": "citation", "citation": c}],
+            }
+            for m, v, c in metrics
+        ],
+    }
+
+
+def test_a_cited_lowering_is_admitted_rescored_and_waits_for_a_countersign(engine: Engine) -> None:
+    assessment, finding = reported(engine, NVD)
+    made = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
+    assert (made.cvss_vector, made.severity) == (CORRECTED, None)  # the word "low" is ignored
+    shown = view(engine, finding)
+    assert shown.effective_severity == Severity.CRITICAL  # D17: the lowering waits
+    assert shown.cvss.challenge.status == "awaiting_signoff"
+    assert shown.cvss.challenge.score == Decimal("7.2")
+
+    person = PERSON
+    service = decisions(engine)
+    with pytest.raises(ForbiddenError, match="countersigns"):
+        service.decide(
+            RecordDecision(
+                finding_id=finding.id,
+                rationale="a vector of my own, typed in",
+                cvss_vector=NVD.replace("PR:N", "PR:L"),
+            ),
+            person,
+        )
+    service.decide(
+        RecordDecision(
+            finding_id=finding.id,
+            rationale="the cited guard holds: an admin session is required",
+            cvss_vector=CORRECTED,
+        ),
+        person,
+    )
+    shown = view(engine, finding)
+    assert (shown.effective_severity, shown.cvss.basis) == (Severity.HIGH, "corrected_base")
+    assert shown.cvss.challenge.status == "applied"
+
+
+def test_a_cited_raise_applies_at_once(engine: Engine) -> None:
+    assessment, finding = reported(engine, HIGHER)
+    raised = HIGHER.replace("AC:H", "AC:L")
+    made = triaged(engine, finding, assessment, challenge(raised, ("AC", "L", "entry.c:47")))
+    assert made.cvss_vector == raised
+    shown = view(engine, finding)
+    assert shown.cvss.challenge.status == "applied"
+    assert shown.effective_severity == challenge_severity_of(raised)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(challenge(CORRECTED, ("PR", "H", "entry.c:9999")), id="citation out of range"),
+        pytest.param(challenge(CORRECTED, ("PR", "H", "missing.c:3")), id="citation not found"),
+        pytest.param(
+            {**challenge(CORRECTED + "/MAV:L", ("PR", "H", "entry.c:47"))}, id="an uncited metric"
+        ),
+    ],
+)
+def test_an_unverified_or_uncited_challenge_is_refused_and_the_verdict_still_records(
+    engine: Engine, bad: dict[str, Any]
+) -> None:
+    assessment, finding = reported(engine, NVD)
+    made = triaged(engine, finding, assessment, bad)
+    assert (made.validity, made.cvss_vector) == ("confirmed", None)
+    assert view(engine, finding).effective_severity == Severity.CRITICAL
+
+
+def test_restamp_records_a_reapplication_with_its_dropped_metrics(engine: Engine) -> None:
+    """D18 on a store: an admitted Environmental vector, then the published Base changes and
+    the finding is reported at a new commit; the restamp records the re-application, every
+    metric dropped (another commit), on the decision."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        first = seed.assessment()
+        finding = seed.finding(
+            advisory_id=advisory.id,
+            advisory_match="confirmed",
+            fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+        )
+        seed.occurrence(finding, first, cvss_vector=NVD)
+        proposed = seed.decision(
+            finding, assessment_id=first.id, cvss_vector=LOCAL, evidence_grade="E1", actor=None
+        )
+        later = seed.assessment(occurred_at=T0 + timedelta(days=1))
+        seed.occurrence(finding, later, cvss_vector=NVD)
+        uow.commit()
+
+    reader = NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}))
+    with SqlTraustUnitOfWork(engine) as uow:
+        state_history.restamp(uow, RATING, finding.id, reader)  # type: ignore[arg-type]
+        uow.commit()
+    with SqlTraustUnitOfWork(engine) as uow:
+        rows = uow.decisions.list_for_finding(finding.id)
+        reapplied = next(d for d in rows if d.actor == state_history.REAPPLIER)
+        dropped = uow.decision_dropped_metrics.list_for_decisions({reapplied.id})
+    assert reapplied.cvss_vector == NEW_BASE
+    assert reapplied.evidence_grade == proposed.evidence_grade
+    assert [(d.metric, d.prior_value, d.reason) for d in dropped] == [
+        ("MAV", "L", "different_commit")
+    ]
+    with SqlTraustUnitOfWork(engine) as uow:  # idempotent: the same base re-applies nothing
+        state_history.restamp(uow, RATING, finding.id, reader)  # type: ignore[arg-type]
+        uow.commit()
+        assert (
+            sum(
+                d.actor == state_history.REAPPLIER
+                for d in uow.decisions.list_for_finding(finding.id)
+            )
+            == 1
+        )

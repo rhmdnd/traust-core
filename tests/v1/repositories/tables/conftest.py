@@ -34,6 +34,7 @@ from traust_core.v1.models.findings import (
     Cwe,
     Decision,
     DecisionApprover,
+    DroppedMetric,
     Finding,
     FindingCwe,
     FindingExternalRef,
@@ -392,6 +393,21 @@ class Seed:
 
     def decision_approver(self, decision: Decision | None = None, **kw: Any) -> DecisionApprover:
         return self._add("decision_approver", self.new_decision_approver(decision, **kw))
+
+    def new_decision_dropped_metric(
+        self, decision: Decision | None = None, **kw: Any
+    ) -> DroppedMetric:
+        values = {
+            "decision_id": saved_id(decision or self.decision()),
+            "metric": f"M{self._next()}",
+            "prior_value": "L",
+            "reason": "different_commit",
+        }
+        return DroppedMetric(**{**values, **kw})
+
+    def decision_dropped_metric(self, decision: Decision | None = None, **kw: Any) -> DroppedMetric:
+        dropped = self.new_decision_dropped_metric(decision, **kw)
+        return self._add("decision_dropped_metric", dropped)
 
     def new_review_item(self, finding: Finding | None = None, **kw: Any) -> ReviewItem:
         values = {"finding_id": saved_id(finding or self.finding()), "status": "pending"}

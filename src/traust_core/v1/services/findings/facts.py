@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -13,6 +13,7 @@ from traust_core.v1.models.cvss import CvssScore
 from traust_core.v1.models.findings import (
     Decision,
     Disposition,
+    DroppedMetric,
     Finding,
     FindingLabel,
     Occurrence,
@@ -43,6 +44,8 @@ class FindingFacts:
     claims: Mapping[UUID, Sequence[ApprovedClaim]] = field(default_factory=dict)
     # every authority's scores by the advisory a finding names: today's, whatever `until` is
     authority: Mapping[UUID, Sequence[CvssScore]] = field(default_factory=dict)
+    # the environmental metrics re-applications dropped (D18), by the decision recording them
+    dropped: Mapping[UUID, Sequence[DroppedMetric]] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -89,6 +92,11 @@ class FindingFacts:
         labels: defaultdict[UUID, list[FindingLabel]] = defaultdict(list)
         for fl in uow.finding_labels.list_for_findings(ids, read_budget=read_budget) if ids else ():
             labels[fl.finding_id].append(fl)
+        dropped: defaultdict[UUID, list[DroppedMetric]] = defaultdict(list)
+        challenged = {d.id for ds in decisions.values() for d in ds if d.id and d.cvss_vector}
+        for row in uow.decision_dropped_metrics.list_for_decisions(challenged):
+            assert row.decision_id is not None
+            dropped[row.decision_id].append(row)
         return cls(
             lines=decision_lines(
                 [d for ds in decisions.values() for d in ds],
@@ -122,7 +130,22 @@ class FindingFacts:
                 if cvss is not None
                 else {}
             ),
+            dropped=dropped,
         )
+
+    def challenge_bound(
+        self, disposition: Disposition | None, occurrence: Occurrence | None
+    ) -> bool:
+        """Whether the finding's challenged vector was made on the commit `occurrence` reports
+        (D18: on another commit a re-application drops every environmental metric)."""
+        return challenge_bound(disposition, occurrence, self.decisions.values(), self.assessments)
+
+    def dropped_metrics(self, disposition: Disposition | None) -> Sequence[DroppedMetric]:
+        """What the re-application holding the finding's challenged vector dropped (D18)."""
+        challenge = disposition.challenge if disposition is not None else None
+        if challenge is None or challenge.decision_id is None:
+            return ()
+        return self.dropped.get(challenge.decision_id, ())
 
     def reported_by(self, finding_id: UUID, as_of: datetime | None) -> list[Occurrence]:
         """The finding's occurrences in assessment order, those assessed after `as_of` left out."""
@@ -150,7 +173,7 @@ class FindingFacts:
             for decision in self.decided_by(finding_id, as_of)
             if any(
                 getattr(decision, field) is not None
-                for field in ("validity", "severity", "resolution")
+                for field in ("validity", "severity", "resolution", "cvss_vector")
             )
         ]
         return Disposition.fold(finding_id, said, self.lines) if said else None
@@ -187,3 +210,24 @@ def decision_lines(
         if qualifies:
             lines[d.id] = ref in on
     return lines
+
+
+def challenge_bound(
+    disposition: Disposition | None,
+    occurrence: Occurrence | None,
+    decisions: Iterable[Sequence[Decision]],
+    assessments: Mapping[UUID, Assessment],
+) -> bool:
+    """The challenge's decision and `occurrence` are on the same commit (repository ref); true
+    when either is unknown (nothing to compare)."""
+    challenge = disposition.challenge if disposition is not None else None
+    if challenge is None or challenge.decision_id is None or occurrence is None:
+        return True
+    decided = next((d for ds in decisions for d in ds if d.id == challenge.decision_id), None)
+    if decided is None:
+        return True
+    ref = decided.repository_ref_id
+    if ref is None and decided.assessment_id in assessments:
+        ref = assessments[decided.assessment_id].repository_ref_id
+    seen = assessments.get(occurrence.assessment_id)
+    return ref is None or seen is None or ref == seen.repository_ref_id

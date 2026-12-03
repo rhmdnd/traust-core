@@ -12,15 +12,25 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from traust_core.v1.models.findings import Decision, Disposition, Occurrence, finding_state, kind_of
+from traust_core.v1.models.cvss import CvssScore, CvssSource
+from traust_core.v1.models.findings import (
+    Decision,
+    Disposition,
+    Occurrence,
+    finding_state,
+    kind_of,
+    statement_key,
+)
 from traust_core.v1.models.vocabulary import DispositionAssurance, Severity
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import AssessmentLog
+from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import decision_lines
+from traust_core.v1.services.findings.facts import challenge_bound, decision_lines
 from traust_core.v1.services.findings.rating import RatingPolicy, rated_occurrence
 from traust_core.v1.services.portfolio import Inventory
 
@@ -73,7 +83,10 @@ def fold(
     judged = [
         d
         for d in decisions
-        if d.validity is not None or d.severity is not None or d.resolution is not None
+        if d.validity is not None
+        or d.severity is not None
+        or d.resolution is not None
+        or d.cvss_vector is not None
     ]
     disposition: Disposition | None = None
     if judged:
@@ -109,14 +122,57 @@ def fold(
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
     )
+    bound = challenge_bound_in(uow, disposition, occurrence, judged)
     return Folded(
         state=finding_state(kind_of(kind, tuple(d.validity for d in decisions)), disposition),
-        severity=rating.effective_severity(occurrence, disposition, picked.chosen),
+        severity=rating.effective_severity(occurrence, disposition, picked.chosen, bound=bound),
         decided=disposition is not None,
         proven=disposition is not None
         and disposition.assurance == DispositionAssurance.EXECUTION_PROVEN,
         unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
     )
+
+
+def published(
+    uow: TraustUnitOfWork,
+    finding_id: UUID,
+    advisory_id: UUID | None,
+    cvss: AdvisoryCvssReader | None = None,
+) -> tuple[Occurrence | None, CvssScore | None]:
+    """The finding's latest report and its selected statement: what a challenged vector
+    challenges (the authority's published vector, else the finding's own)."""
+    occurrence = _latest_report(uow, uow.occurrences.list_for_finding(finding_id))
+    authority = (
+        cvss.read(uow, {advisory_id}).scores.get(advisory_id, ())
+        if cvss is not None and advisory_id is not None
+        else ()
+    )
+    picked = selection(
+        authority,
+        occurrence.cvss_vector if occurrence is not None else None,
+        occurrence.cvss_score if occurrence is not None else None,
+        reported=occurrence is not None,
+        document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
+    )
+    return occurrence, picked.chosen
+
+
+def challenge_bound_in(
+    uow: TraustUnitOfWork,
+    disposition: Disposition | None,
+    occurrence: Occurrence | None,
+    decisions: Sequence[Decision],
+) -> bool:
+    """`facts.challenge_bound`, reading the two assessments it compares."""
+    challenge = disposition.challenge if disposition is not None else None
+    if challenge is None or occurrence is None:
+        return True
+    decided = next((d for d in decisions if d.id == challenge.decision_id), None)
+    wanted = {occurrence.assessment_id} | (
+        {decided.assessment_id} if decided is not None and decided.assessment_id else set()
+    )
+    assessments = {a.id: a for a in AssessmentLog(uow).list_by_ids(wanted) if a.id is not None}
+    return challenge_bound(disposition, occurrence, [decisions], assessments)
 
 
 def _latest_report(uow: TraustUnitOfWork, occurrences: Sequence[Occurrence]) -> Occurrence | None:
@@ -160,9 +216,78 @@ def restamp(
     """Refold one finding and stamp its current answer: after an occurrence, so the
     effective severity follows the most recent report (Q8) under the standing judgment."""
     finding = uow.findings.get(finding_id)
+    if reapply(uow, rating, finding_id, cvss) is not None:
+        return  # the re-application's own stamp is the finding's current answer
     decisions = uow.decisions.list_for_finding(finding_id)
     folded = fold(uow, rating, finding_id, finding.kind, decisions, cvss, finding.advisory_id)
     folded.onto_finding(uow, finding_id)
+
+
+REAPPLIER = "machine:traust-core-rating"
+
+
+def reapply(
+    uow: TraustUnitOfWork,
+    rating: RatingPolicy,
+    finding_id: UUID,
+    cvss: AdvisoryCvssReader | None = None,
+) -> Decision | None:
+    """Record the re-application of the finding's admitted Environmental vector on a changed
+    published Base vector (D18): the cited environmental metrics on the new Base, the drop of
+    each metric whose evidence no longer binds (another commit) or that the new version
+    lacks, as a decision on the commit the finding is now reported at. Its grade is the
+    proposal's, so it stands in the proposal's place; D17 is re-checked when it's read.
+    Nothing is notified: the record is the trail. None when there is nothing to re-apply."""
+    finding = uow.findings.get(finding_id)
+    decisions = uow.decisions.list_for_finding(finding_id)
+    vectors = [d for d in decisions if d.cvss_vector is not None]
+    if not vectors or finding.advisory_id is None:
+        return None
+    disposition = Disposition.fold(finding_id, vectors)
+    challenge = disposition.challenge
+    occurrence, chosen = published(uow, finding_id, finding.advisory_id, cvss)
+    if (
+        challenge is None
+        or chosen is None
+        or chosen.source is CvssSource.SCANNER
+        or challenged.same_base(challenge.vector, chosen.vector)
+    ):
+        return None
+    proposal = next(d for d in decisions if d.id == challenge.decision_id)
+    bound = challenge_bound_in(uow, disposition, occurrence, decisions)
+    vector, structural, unbound = challenged.reapplied(challenge.vector, chosen.vector, bound=bound)
+    seen = (
+        AssessmentLog(uow).get(occurrence.assessment_id).repository_ref_id
+        if occurrence is not None
+        else None
+    )
+    draft = Decision(
+        finding_id=finding_id,
+        repository_ref_id=seen,
+        artifact_id=proposal.artifact_id,
+        evidence_grade=proposal.evidence_grade,
+        actor=REAPPLIER,
+        cvss_vector=vector,
+        rationale=(
+            f"re-applied {challenge.vector} on the published Base vector {chosen.vector}"
+            + (
+                f"; dropped {', '.join(d.metric for d in [*structural, *unbound])}"
+                if structural or unbound
+                else ""
+            )
+        ),
+        occurred_at=datetime.now(UTC),
+        statement_key="pending",
+    )
+    draft = draft.model_copy(update={"statement_key": statement_key(draft)})
+    if any(d.statement_key == draft.statement_key for d in decisions):
+        return None
+    draft = stamp(draft, uow, rating, history=decisions, cvss=cvss)
+    saved = uow.decisions.add_statement(draft)
+    for dropped in [*structural, *unbound]:
+        uow.decision_dropped_metrics.add(dropped.model_copy(update={"decision_id": saved.id}))
+    log.info("finding %s: challenged vector re-applied on a new Base vector", finding_id)
+    return saved
 
 
 def restamp_all(

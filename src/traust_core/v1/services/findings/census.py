@@ -284,7 +284,10 @@ class FindingCensus:
         judged = [
             d
             for d in raw
-            if d.validity is not None or d.severity is not None or d.resolution is not None
+            if d.validity is not None
+            or d.severity is not None
+            or d.resolution is not None
+            or d.cvss_vector is not None
         ]
         disposition = (
             Disposition.fold(finding_id, judged, lines, normalize=_normalized) if judged else None
@@ -302,6 +305,9 @@ class FindingCensus:
         score = chosen.score if chosen is not None else None
         if chosen is None and occurrence is not None:
             score = occurrence.cvss_score
+        challenge = self._rating.challenge_state(occurrence, disposition, chosen)
+        if challenge is not None and challenge.applied:
+            score = challenge.score  # the SLA floor follows the severity's own score
         folded = claim_fold(claims.get(finding_id, ()), as_of)
         category = categories.get(finding_id)
         if folded is not None and folded.claim is not None:

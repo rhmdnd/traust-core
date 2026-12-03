@@ -1,0 +1,288 @@
+"""The challenged vector (CVSS plan D13, owner decisions D17 and D18).
+
+Triage, live validation and fuzzing may challenge a finding's CVSS vector, up or down, by
+proposing changed metrics, each citing its evidence (contracts `challenged_vector`). For an
+advisory-backed finding the proposal is an Environmental vector over the selected authority's
+Base vector, which stands (D7); for a finding with no advisory it is a corrected Base vector.
+
+- `admit` decides whether a proposal is admitted: every changed metric is one this kind of
+  challenge may change, is listed, and every piece of its evidence is of a kind the producer
+  may cite and verifies. It never reads a stated score (D9): the calculator scores the vector.
+- `reapply` re-applies an Environmental proposal's metrics on a new published Base vector
+  (D18).
+- `resolve` is what an admitted challenge does to a finding's severity: a raise applies at
+  once, a lowering waits for a person's countersign (D17).
+
+KEV, EPSS, vote and precondition counts and threat-model matches are never evidence: no
+evidence kind carries them and no exploit-maturity metric can be challenged.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Iterable, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+from traust_core.v1.models.cvss import challenge_severity_of, cvss_challenge_score
+from traust_core.v1.models.findings import CvssMetricDropReason, DispositionChallenge, DroppedMetric
+from traust_core.v1.models.vocabulary import Severity
+
+_BASE = {
+    "3": ("AV", "AC", "PR", "UI", "S", "C", "I", "A"),
+    "4": ("AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA"),
+}
+_ENVIRONMENTAL = {
+    "3": ("CR", "IR", "AR", "MAV", "MAC", "MPR", "MUI", "MS", "MC", "MI", "MA"),
+    "4": (
+        "CR", "IR", "AR", "MAV", "MAC", "MAT", "MPR", "MUI",
+        "MVC", "MVI", "MVA", "MSC", "MSI", "MSA",
+    ),
+}  # fmt: skip
+# FIRST's metric order per major version, so a rebuilt 4.0 vector is in spec order
+_ORDER = {
+    "3": (*_BASE["3"], "E", "RL", "RC", *_ENVIRONMENTAL["3"]),
+    "4": (*_BASE["4"], "E", *_ENVIRONMENTAL["4"], "S", "AU", "R", "V", "RE", "U"),
+}
+_RANK = {s: i for i, s in enumerate((Severity.INFORMATIONAL, Severity.LOW, Severity.MEDIUM,
+                                     Severity.HIGH, Severity.CRITICAL))}  # fmt: skip
+
+# which evidence kinds each producer may cite (contracts metric_evidence)
+TRIAGE_EVIDENCE = frozenset({"citation", "impact_row"})
+VALIDATION_EVIDENCE = frozenset({"validation_step"})
+FUZZ_EVIDENCE = frozenset({"fuzz_reproducer"})
+
+ENVIRONMENTAL = "environmental"
+CORRECTED_BASE = "corrected_base"
+APPLIED = "applied"
+AWAITING_SIGNOFF = "awaiting_signoff"
+
+
+class ChallengeRefused(Exception):
+    """A proposal Core doesn't admit, and why; the verdict it rode on still records."""
+
+
+@dataclass(frozen=True, slots=True)
+class Vector:
+    prefix: str  # "CVSS:3.1"
+    metrics: dict[str, str]
+
+    @property
+    def major(self) -> str:
+        return self.prefix.removeprefix("CVSS:")[0]
+
+    @classmethod
+    def parse(cls, text: str | None) -> Vector | None:
+        if not text or not text.startswith("CVSS:"):
+            return None
+        prefix, *pairs = text.split("/")
+        metrics: dict[str, str] = {}
+        for pair in pairs:
+            name, sep, value = pair.partition(":")
+            if not sep or not name or not value or name in metrics:
+                return None
+            metrics[name] = value
+        vector = cls(prefix, metrics)
+        return vector if vector.major in _ORDER else None
+
+    def environmental(self) -> dict[str, str]:
+        """Its environmental metrics, the not-defined `X` left out."""
+        return {
+            m: v for m, v in self.metrics.items() if m in _ENVIRONMENTAL[self.major] and v != "X"
+        }
+
+    def __str__(self) -> str:
+        order = {m: i for i, m in enumerate(_ORDER[self.major])}
+        pairs = sorted(self.metrics.items(), key=lambda kv: order.get(kv[0], len(order)))
+        return "/".join([self.prefix, *(f"{m}:{v}" for m, v in pairs)])
+
+
+def score(vector: str) -> Decimal | None:
+    return cvss_challenge_score(vector)
+
+
+def band(vector: str) -> Severity | None:
+    return challenge_severity_of(vector)
+
+
+def changed(current: Vector, proposed: Vector) -> dict[str, str]:
+    """The metrics `proposed` changes from `current` (an unstated environmental metric is X)."""
+    names = {*current.metrics, *proposed.metrics}
+    unset = "X"
+    return {
+        m: proposed.metrics.get(m, unset)
+        for m in sorted(names)
+        if proposed.metrics.get(m, unset) != current.metrics.get(m, unset)
+    }
+
+
+def admit(
+    challenged: Any,
+    *,
+    current: str | None,
+    advisory: bool,
+    kinds: frozenset[str],
+    verified: Callable[[Any], bool],
+) -> str:
+    """The proposal's vector when Core admits it, else `ChallengeRefused` with the reason.
+    `current` is the vector it challenges: the selected authority's for an advisory-backed
+    finding, else the finding's own Base vector. `verified` checks one evidence entry."""
+    proposed = Vector.parse(challenged.vector)
+    base = Vector.parse(current)
+    if base is None:
+        raise ChallengeRefused("the finding has no CVSS vector to challenge")
+    if proposed is None or score(challenged.vector) is None:
+        raise ChallengeRefused(f"the calculator can't score {challenged.vector!r}")
+    if proposed.major != base.major:
+        raise ChallengeRefused(f"{proposed.prefix} doesn't challenge a {base.prefix} vector")
+    delta = changed(base, proposed)
+    if not delta:
+        raise ChallengeRefused("the proposed vector changes nothing")
+    allowed = _ENVIRONMENTAL[base.major] if advisory else _BASE[base.major]
+    if wrong := sorted(m for m in delta if m not in allowed):
+        what = (
+            "an advisory's published Base vector stands: only environmental metrics change"
+            if advisory
+            else "a finding with no advisory corrects its Base metrics only"
+        )
+        raise ChallengeRefused(f"{', '.join(wrong)}: {what}")
+    listed = {m.metric: m for m in challenged.metrics}
+    if len(listed) != len(challenged.metrics):
+        raise ChallengeRefused("a metric is listed twice")
+    if uncited := sorted(set(delta) - set(listed)):
+        raise ChallengeRefused(f"uncited metric {', '.join(uncited)}")
+    if extra := sorted(set(listed) - set(delta)):
+        raise ChallengeRefused(f"{', '.join(extra)} is listed but the vector doesn't change it")
+    for name, metric in listed.items():
+        if metric.value != delta[name]:
+            raise ChallengeRefused(
+                f"{name} is listed as {metric.value}, the vector says {delta[name]}"
+            )
+        for evidence in metric.evidence:
+            if evidence.kind not in kinds:
+                raise ChallengeRefused(f"{name}: this producer can't cite {evidence.kind} evidence")
+            if not verified(evidence):
+                raise ChallengeRefused(f"{name}: its {evidence.kind} evidence doesn't verify")
+    return str(proposed)
+
+
+def impact_row_binds(
+    evidence: Any,
+    *,
+    ref_id: UUID | None,
+    analysed_ref: UUID | None,
+    same_advisory: bool,
+    module: str | None,
+    versions: Collection[str],
+) -> bool:
+    """An `impact_row` binds when its analysis is of the same commit the challenge judged, for
+    the finding's advisory, of the module and installed version it names (D10)."""
+    return (
+        ref_id is not None
+        and analysed_ref == ref_id
+        and same_advisory
+        and module == evidence.module
+        and evidence.installed_version in versions
+    )
+
+
+def reapply(vector: str, base: str) -> tuple[str, list[DroppedMetric]]:
+    """`vector`'s environmental metrics on the published Base vector `base` (D18), and the
+    ones the new version has no such metric for (dropped)."""
+    old, new = Vector.parse(vector), Vector.parse(base)
+    assert old is not None and new is not None
+    env = old.environmental()
+    if old.major != new.major:
+        return str(new), [
+            DroppedMetric(
+                metric=m, prior_value=v, reason=CvssMetricDropReason.METRIC_NOT_IN_VERSION
+            )
+            for m, v in env.items()
+        ]
+    kept = {m: v for m, v in new.metrics.items() if m not in _ENVIRONMENTAL[new.major]}
+    return str(Vector(new.prefix, {**kept, **env})), []
+
+
+def reapplied(
+    vector: str, base: str, *, bound: bool
+) -> tuple[str, list[DroppedMetric], list[DroppedMetric]]:
+    """`reapply`, then drop what no longer binds: every piece of challenge evidence (a
+    citation, an impact row, a validation step, a fuzz reproducer) is bound to the commit it
+    was made on, so on another commit every environmental metric drops (D18)."""
+    vector, structural = reapply(vector, base)
+    if bound:
+        return vector, structural, []
+    parsed = Vector.parse(vector)
+    assert parsed is not None
+    unbound = [
+        DroppedMetric(metric=m, prior_value=v, reason=CvssMetricDropReason.DIFFERENT_COMMIT)
+        for m, v in parsed.environmental().items()
+    ]
+    return without(vector, [d.metric for d in unbound]), structural, unbound
+
+
+def without(vector: str, metrics: Iterable[str]) -> str:
+    """`vector` with these environmental metrics dropped (their evidence no longer binds)."""
+    parsed = Vector.parse(vector)
+    assert parsed is not None
+    gone = set(metrics)
+    return str(Vector(parsed.prefix, {m: v for m, v in parsed.metrics.items() if m not in gone}))
+
+
+def same_base(vector: str, base: str) -> bool:
+    old, new = Vector.parse(vector), Vector.parse(base)
+    if old is None or new is None or old.major != new.major:
+        return False
+    keep = _BASE[old.major]
+    return {m: old.metrics.get(m) for m in keep} == {m: new.metrics.get(m) for m in keep}
+
+
+@dataclass(frozen=True, slots=True)
+class ChallengeState:
+    """What an admitted challenge does to the finding's severity now."""
+
+    vector: str
+    score: Decimal | None
+    severity: Severity
+    basis: str
+    status: str
+    decision_id: UUID | None
+    dropped: tuple[DroppedMetric, ...]
+
+    @property
+    def applied(self) -> bool:
+        return self.status == APPLIED
+
+
+def resolve(
+    challenge: DispositionChallenge,
+    *,
+    advisory: bool,
+    base_vector: str | None,
+    published: Severity | None,
+    dropped: Sequence[DroppedMetric] = (),
+    bound: bool = True,
+) -> ChallengeState | None:
+    """The challenge against today's published statement: for an advisory-backed finding,
+    re-applied on the published Base vector (`base_vector`) when that has changed since (D18);
+    scored by the calculator (D9); applied when it doesn't lower the published band or a
+    person countersigned this vector (D17). `bound`: the challenge's evidence is on the
+    finding's current commit; re-applied when it isn't, every environmental metric drops."""
+    vector, lost = challenge.vector, list(dropped)
+    if advisory and base_vector is not None and not same_base(vector, base_vector):
+        vector, structural, unbound = reapplied(vector, base_vector, bound=bound)
+        lost += [*structural, *unbound]
+    rated = band(vector)
+    if rated is None:
+        return None
+    lowers = published is not None and _RANK[rated] < _RANK[published]
+    return ChallengeState(
+        vector=vector,
+        score=score(vector),
+        severity=rated,
+        basis=ENVIRONMENTAL if advisory else CORRECTED_BASE,
+        status=AWAITING_SIGNOFF if lowers and vector not in challenge.countersigned else APPLIED,
+        decision_id=challenge.decision_id,
+        dropped=tuple(lost),
+    )

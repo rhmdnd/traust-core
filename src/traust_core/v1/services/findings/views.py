@@ -235,9 +235,13 @@ class FindingViewQuery:
             reported=scored is not None,
             document=f"occurrence:{scored.id}" if scored is not None else "",
         )
-        label = self._rating.severity_label(scored, disposition, picked.chosen)
+        bound = facts.challenge_bound(disposition, scored)
+        label = self._rating.severity_label(scored, disposition, picked.chosen, bound=bound)
         severity = label.severity
-        cvss = finding_cvss(scored, label, picked)
+        challenge = self._rating.challenge_state(
+            scored, disposition, picked.chosen, facts.dropped_metrics(disposition), bound=bound
+        )
+        cvss = finding_cvss(scored, label, picked, challenge)
         # the reporting assessments' own times — the occurrence→assessment
         # join the census reads for its SLA `first` — computed once here for
         # the view's date fields (facts.at already holds them for the fold)

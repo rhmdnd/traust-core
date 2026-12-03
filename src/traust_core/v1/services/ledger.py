@@ -227,7 +227,10 @@ class LedgerService:
             frontier, size = self._frontier(layer)
             if self._uow.events.last_seq(layer.id) != (size - 1 if size else None):
                 raise IntegrityError(f"ledger layer {layer.id}: its size and its events disagree")
-            payload = canonical_event_bytes(decision.model_dump(mode="json"))
+            dumped = decision.model_dump(mode="json")
+            if dumped.get("cvss_vector") is None:  # an unchallenged decision's bytes never move
+                dumped.pop("cvss_vector", None)
+            payload = canonical_event_bytes(dumped)
             event = self._uow.events.add(
                 Event(layer_id=layer.id, decision_id=decision.id, seq=size, event_payload=payload)
             )

@@ -1159,6 +1159,12 @@ class ContainerFindingsView:
                 document=f"occurrence:{latest.id}",
             )
             label = self._rating.severity_label(latest, view.disposition, picked.chosen)
+            challenge = self._rating.challenge_state(
+                latest,
+                view.disposition,
+                picked.chosen,
+                view.cvss.challenge.dropped if view.cvss and view.cvss.challenge else (),
+            )
             selected = view.model_copy(
                 update={
                     "occurrence": latest,
@@ -1166,7 +1172,7 @@ class ContainerFindingsView:
                     "effective_severity": label.severity,
                     # the chain describes the occurrence the row shows — never the
                     # repository-wide latest the unselected view folded
-                    "cvss": finding_cvss(latest, label, picked),
+                    "cvss": finding_cvss(latest, label, picked, challenge),
                     "sla_due": None,
                 }
             )

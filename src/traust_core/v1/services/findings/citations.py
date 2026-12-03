@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from typing import Any
 
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.artifacts import ArtifactDocument, TriageArtifact
@@ -63,7 +64,10 @@ class VerdictCitations:
             )
             for f in subject.findings
             if f.verdict != "duplicate"
-            for path, line, origin in citations(f.first_links, f.rationale)
+            for path, line, origin in [
+                *citations(f.first_links, f.rationale),
+                *challenge_citations(f.challenged_vector),
+            ]
             if (defect := _defect(context.files, path, line))
         ]
 
@@ -80,6 +84,20 @@ def citations(links: tuple[str, ...], rationale: str | None) -> list[tuple[str, 
 
     seen: set[tuple[str, int]] = set()
     return [c for c in found() if c[:2] not in seen and not seen.add(c[:2])]
+
+
+def challenge_citations(challenged: Any) -> list[tuple[str, int, str]]:
+    """(path, line, where) each changed metric of a challenged vector cites (D10, D13): a
+    citation that doesn't resolve refuses the whole verdict's lint, so the proposal isn't
+    admitted."""
+    if challenged is None:
+        return []
+    found = []
+    for metric in challenged.metrics:
+        for evidence in metric.evidence:
+            if evidence.kind == "citation" and (m := CITATION.fullmatch(evidence.citation)):
+                found.append((m[1], int(m[2]), f"challenged_vector.{metric.metric}"))
+    return found
 
 
 def _defect(files: CitationFiles, path: str, line: int) -> str | None:
