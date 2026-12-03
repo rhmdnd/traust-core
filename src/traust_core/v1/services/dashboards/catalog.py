@@ -53,12 +53,15 @@ def _aggregates(dialect: str, products: bool = False) -> dict[Measure, str]:
         Measure.REPOSITORIES: "count(distinct repository_id)",
         Measure.OLDEST_OPEN_AGE: _AGE_DAYS.get(dialect, _AGE_DAYS["postgresql"]),
         Measure.REVIEW_ITEMS: counted,
+        Measure.CVSS_SUM: "sum(cvss)",
     }
 
 
 # What this build serves; the query schema states the intent, the catalog the
 # present. Subjects and vocabulary beyond these refuse until their facts land.
-_SERVED_MEASURES = frozenset({Measure.FINDINGS, Measure.REPOSITORIES, Measure.OLDEST_OPEN_AGE})
+_SERVED_MEASURES = frozenset(
+    {Measure.FINDINGS, Measure.REPOSITORIES, Measure.OLDEST_OPEN_AGE, Measure.CVSS_SUM}
+)
 _FINDING_DIMENSIONS = frozenset(
     {
         Dimension.REPOSITORY,
@@ -112,6 +115,9 @@ def require(
         raise ValidationError(
             f"the {subject} subject does not measure {', '.join(map(str, unknown))}"
         )
+    if Measure.CVSS_SUM in measures and Dimension.PRODUCT in (*dimensions, *where):
+        # the product join repeats a finding once per shipping product
+        raise ValidationError("cvss_sum does not combine with the product dimension")
     unknown = [d for d in where if d not in served_dims]
     if unknown:
         raise ValidationError(

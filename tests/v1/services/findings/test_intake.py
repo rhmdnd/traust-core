@@ -184,6 +184,29 @@ def test_a_reported_cvss_claim_lands_on_the_occurrence(engine: Engine, target: T
     assert (plain.cvss_vector, plain.cvss_score) == (None, None)
 
 
+def test_acceptance_stamps_the_picked_score(engine: Engine, target: Target) -> None:
+    run = audit(engine, target)
+    result = intake(engine).accept(
+        run,
+        [
+            candidate(
+                target,
+                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                cvss_score=Decimal("7.5"),
+            ),
+            candidate(target, "OPERATOR-abcdef0-002", rule="go.crypto.weak", cwes=("CWE-338",)),
+        ],
+    )
+    table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+    with engine.connect() as conn:
+        stamped = {
+            str(row[0]): None if row[1] is None else Decimal(str(row[1]))
+            for row in conn.exec_driver_sql(f"SELECT id, current_cvss_score FROM {table}")
+        }
+    assert stamped[str(result.findings[Label("OPERATOR-abcdef0-001")])] == Decimal("7.5")
+    assert stamped[str(result.findings[Label("OPERATOR-abcdef0-002")])] is None
+
+
 def test_a_later_scan_matches_by_fingerprint_and_adds_its_own_occurrence(
     engine: Engine, target: Target
 ) -> None:

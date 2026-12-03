@@ -29,7 +29,8 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey
 from traust_core.v1.services import exposure as exposure_module
 from traust_core.v1.services.artifact_publishing import record_artifact
-from traust_core.v1.services.exposure import ADVISORY_CVSS_FEED
+from traust_core.v1.services.exposure import ADVISORY_CVSS_FEED, AdvisoryCvssReader
+from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.insight import _sarif_result
 
 HUMAN = "human:analyst@example.com"
@@ -239,3 +240,71 @@ def test_a_store_outage_reading_the_build_leaves_findings_as_before(
     assert (shown.effective_severity, shown.cvss_score) == (Severity.MEDIUM, Decimal("5.3"))
     monkeypatch.undo()
     assert view(context, finding_id).effective_severity is Severity.CRITICAL  # never kept
+
+
+def stamped(context: Context, finding_id: UUID) -> Decimal | None:
+    table = "finding" if context.database.dialect.name == "sqlite" else "traust.finding"
+    with context.database.connect() as conn:
+        (score,) = conn.exec_driver_sql(
+            f"SELECT current_cvss_score FROM {table} WHERE id = '{finding_id}'"
+        ).one()
+    return None if score is None else Decimal(str(score))
+
+
+def restamp_advisories(context: Context, advisory_ids: list[UUID]) -> None:
+    FindingIntake(
+        SqlTraustUnitOfWork(context.database),
+        IdentityPolicy(),
+        TaxonomyPolicy(),
+        cvss=AdvisoryCvssReader(context.object_store, context.advisory_cvss_cache),
+    ).restamp_advisories(advisory_ids)
+
+
+@pytest.mark.parametrize(
+    ("build", "expected"),
+    [
+        (False, Decimal("5.3")),  # the report's own score, the scanner's
+        (True, Decimal("9.8")),  # the selected authority's
+    ],
+)
+def test_the_stamp_carries_the_score_the_view_counts_at(
+    context: Context, build: bool, expected: Decimal | None
+) -> None:
+    advisory_id, finding_id = reported(context)
+    if build:
+        publish(context, {advisory_id: (stated(CvssSource.NIST, CRITICAL),)})
+    restamp_advisories(context, [advisory_id])
+    shown = view(context, finding_id)
+    assert shown.cvss_score == expected
+    assert stamped(context, finding_id) == expected
+
+
+def test_a_score_its_vector_does_not_compute_still_stamps(context: Context) -> None:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        repo = seed.repository(url="https://github.com/example-org/misstated")
+        finding = seed.finding(repo)
+        seed.occurrence(
+            finding,
+            seed.assessment(seed.repository_ref(repo)),
+            severity="medium",
+            cvss_vector=MEDIUM,
+            cvss_score=Decimal("7.5"),
+        )
+        uow.commit()
+    assert finding.id is not None
+    shown = view(context, finding.id)
+    assert shown.cvss_score == Decimal("7.5")  # the occurrence's own, not the vector's 5.3
+    assert stamped(context, finding.id) == Decimal("7.5")
+
+
+def test_an_unscored_finding_stamps_no_score(context: Context) -> None:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        repo = seed.repository(url="https://github.com/example-org/unscored")
+        finding = seed.finding(repo)
+        seed.occurrence(finding, seed.assessment(seed.repository_ref(repo)), severity="low")
+        uow.commit()
+    assert finding.id is not None
+    assert view(context, finding.id).cvss_score is None
+    assert stamped(context, finding.id) is None

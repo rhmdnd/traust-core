@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from datetime import datetime
+from decimal import Decimal
 from typing import Protocol
 from uuid import UUID
 
@@ -80,8 +81,9 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         severity: str | None,
         decided: bool,
         validity: Validity | None,
+        cvss_score: Decimal | None,
     ) -> None:
-        """Write the fold's state, effective severity, decided and validity onto the row."""
+        """Write the fold's state, effective severity, decided, validity and score onto the row."""
         ...
 
 
@@ -96,6 +98,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
         severity: str | None,
         decided: bool,
         validity: Validity | None,
+        cvss_score: Decimal | None,
     ) -> None:
         # the projection columns stay off the Finding model: a table clause of just them
         current = sa.table(
@@ -105,6 +108,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
             sa.column("current_severity", sa.Text),
             sa.column("current_decided", sa.Boolean),
             sa.column("current_validity", sa.Text),
+            sa.column("current_cvss_score", sa.Numeric),
             schema=self.table.schema,
         )
         stmt = (
@@ -115,6 +119,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
                 current_severity=severity,
                 current_decided=decided,
                 current_validity=validity.value if validity is not None else None,
+                current_cvss_score=cvss_score,
             )
         )
         self._execute(f"stamp finding {finding_id}", stmt)

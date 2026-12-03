@@ -4,7 +4,9 @@ and the refusal of everything the catalog does not serve."""
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -12,14 +14,19 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
+from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.dashboard import DashboardQuery, Subject
+from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.traust.findings.dashboard_facts import _facts_sql
 from traust_core.v1.services.dashboards import DashboardService
 from traust_core.v1.services.portfolio import PortfolioPolicy, PortfolioService
 
 HUMAN = "human:analyst@example.com"
+CRITICAL_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 9.8
+HIGH_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"  # 7.5
+MEDIUM_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"  # 5.3
 
 
 def _seed(engine: Engine) -> dict[str, object]:
@@ -40,6 +47,43 @@ def _seed(engine: Engine) -> dict[str, object]:
         s.occurrence(s.finding(other, title="Elsewhere"), other_audit, severity="critical")
         uow.commit()
         return {"repo": repo.id, "other": other.id}
+
+
+def _seed_scores(engine: Engine) -> dict[str, object]:
+    with SqlTraustUnitOfWork(engine) as uow:
+        s = Seed(uow)
+        repo = s.repository(url="https://github.com/example-org/scored")
+        other = s.repository(url="https://github.com/example-org/scored-elsewhere")
+        audit = s.assessment(s.repository_ref(repo), occurred_at=T0)
+        critical = s.finding(repo, title="Critical")
+        s.occurrence(
+            critical,
+            audit,
+            severity="critical",
+            cvss_vector=CRITICAL_VECTOR,
+            cvss_score=Decimal("9.8"),
+        )
+        accepted = s.finding(repo, title="Accepted")
+        s.occurrence(
+            accepted, audit, severity="high", cvss_vector=HIGH_VECTOR, cvss_score=Decimal("7.5")
+        )
+        s.decision(accepted, validity="confirmed", resolution="risk_accepted", actor=HUMAN)
+        unscored = s.finding(repo, title="Unscored")
+        s.occurrence(unscored, audit, severity="low")
+        other_audit = s.assessment(s.repository_ref(other), occurred_at=T0)
+        elsewhere = s.finding(other, title="Elsewhere")
+        s.occurrence(
+            elsewhere,
+            other_audit,
+            severity="medium",
+            cvss_vector=MEDIUM_VECTOR,
+            cvss_score=Decimal("5.3"),
+        )
+        uow.commit()
+        return {
+            "repo": repo.id,
+            "findings": (critical.id, accepted.id, unscored.id, elsewhere.id),
+        }
 
 
 def _service(engine: Engine) -> DashboardService:
@@ -290,6 +334,13 @@ def test_a_product_filter_counts_a_shared_repository_once(backend: str, tmp_path
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
+@pytest.mark.parametrize("shape", [{"group_by": ("product",)}, {"where": {"product": ("alpha",)}}])
+def test_cvss_sum_refuses_the_product_dimension(backend: str, tmp_path, shape: dict) -> None:
+    with contract_db(backend, tmp_path) as engine, pytest.raises(ValidationError):
+        _service(engine).query(DashboardQuery(subject="findings", measures=("cvss_sum",), **shape))
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
 def test_product_grouping_and_filtering_read_slugs(backend: str, tmp_path) -> None:
     with contract_db(backend, tmp_path) as engine:
         _seed_products(engine)
@@ -395,3 +446,31 @@ def test_validity_separates_a_refuted_claim_from_a_not_affected_finding(
         }
         assert refuted.rows[0].measures["findings"] == 1.0
         assert not_affected.rows[0].measures["findings"] == 2.0
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_cvss_sum_is_the_sum_of_the_views_scores(backend: str, tmp_path) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        seeded = _seed_scores(engine)
+        context = Context(Config(home=tmp_path), clock=FixedClock(T0))
+        context.__dict__["database"] = engine
+        services = context.services()
+        views = [services.findings.get(f) for f in seeded["findings"]]
+        scored = [v for v in views if v.cvss_score is not None]
+
+        def said(**kw: Any) -> float | None:
+            return (
+                services.dashboards.query(
+                    DashboardQuery(subject="findings", measures=("cvss_sum",), **kw)
+                )
+                .rows[0]
+                .measures["cvss_sum"]
+            )
+
+        assert said() == pytest.approx(sum(float(v.cvss_score) for v in scored))
+        assert said(repository_ids=(seeded["repo"],)) == pytest.approx(
+            sum(float(v.cvss_score) for v in scored if v.finding.repository_id == seeded["repo"])
+        )
+        assert said(where={"state": ("accepted",)}) == pytest.approx(
+            sum(float(v.cvss_score) for v in scored if v.state() == "accepted")
+        )

@@ -21,6 +21,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
@@ -459,6 +460,21 @@ def test_a_cited_raise_applies_at_once(engine: Engine) -> None:
     shown = view(engine, finding)
     assert shown.cvss.challenge.status == "applied"
     assert shown.effective_severity == challenge_severity_of(raised)
+
+
+def test_the_stamp_keeps_the_published_score_under_an_applied_challenge(engine: Engine) -> None:
+    assessment, finding = reported(engine, HIGHER)
+    raised = HIGHER.replace("AC:H", "AC:L")
+    triaged(engine, finding, assessment, challenge(raised, ("AC", "L", "entry.c:47")))
+    shown = view(engine, finding)
+    with SqlTraustUnitOfWork(engine) as uow:
+        stamped = uow.connection.execute(
+            sa.text("SELECT current_cvss_score FROM finding WHERE id = :id"),
+            {"id": str(finding.id)},
+        ).scalar_one()
+    assert shown.cvss.challenge.status == "applied"
+    assert (None if stamped is None else Decimal(str(stamped))) == shown.cvss_score
+    assert shown.cvss_score != shown.effective_cvss_score
 
 
 @pytest.mark.parametrize(

@@ -46,6 +46,7 @@ class Measure(StrEnum):
     OLDEST_OPEN_AGE = "oldest_open_age"
     REVIEW_ITEMS = "review_items"
     MEDIAN_OPEN_DAYS = "median_open_days"
+    CVSS_SUM = "cvss_sum"
 
 
 class DashboardOrder(BaseModel):

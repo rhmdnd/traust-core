@@ -13,6 +13,7 @@ import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -34,7 +35,7 @@ from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.cvss import selection
 from traust_core.v1.services.findings.facts import decision_lines
-from traust_core.v1.services.findings.rating import RatingPolicy, rated_occurrence
+from traust_core.v1.services.findings.rating import RatingPolicy, finding_cvss, rated_occurrence
 from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
@@ -54,11 +55,14 @@ class Folded:
     proven: bool
     unverified: bool
     validity: Validity | None
+    cvss_score: Decimal | None
 
     def onto_finding(self, uow: TraustUnitOfWork, finding_id: UUID) -> None:
         """The finding's current answer: what dashboards read, stamped from this fold."""
         severity = self.severity.value if self.severity is not None else None
-        uow.findings.stamp_current(finding_id, self.state, severity, self.decided, self.validity)
+        uow.findings.stamp_current(
+            finding_id, self.state, severity, self.decided, self.validity, self.cvss_score
+        )
 
     def onto(self, draft: Decision) -> Decision:
         return draft.model_copy(
@@ -126,16 +130,19 @@ def fold(
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
     )
+    label = rating.severity_label(
+        occurrence, disposition, picked.chosen, advisory=advisory_id is not None
+    )
+    stated = finding_cvss(occurrence, label, picked)
     return Folded(
         state=finding_state(kind_of(kind, tuple(d.validity for d in decisions)), disposition),
-        severity=rating.effective_severity(
-            occurrence, disposition, picked.chosen, advisory=advisory_id is not None
-        ),
+        severity=label.severity,
         decided=disposition is not None,
         proven=disposition is not None
         and disposition.assurance == DispositionAssurance.EXECUTION_PROVEN,
         unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
         validity=disposition.validity if disposition is not None else None,
+        cvss_score=stated.published_score if stated is not None else None,
     )
 
 
@@ -320,7 +327,7 @@ def restamp_all(
     repository_ids: Collection[UUID],
     cvss: AdvisoryCvssReader | None = None,
 ) -> int:
-    """Stamp every finding's current answer from the fold: data channels 0002 and 0003's
+    """Stamp every finding's current answer from the fold: data channels 0002-0004's
     one-time upgrade path - remove with those entries once every store has applied them."""
     stamped = 0
     for (

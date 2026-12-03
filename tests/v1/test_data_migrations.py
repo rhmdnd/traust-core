@@ -1,8 +1,9 @@
-"""The data channel's validity backfill on a store written before core stamped
-current_validity."""
+"""The data channel's backfills on a store written before core stamped current_validity
+and current_cvss_score."""
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
 
@@ -15,6 +16,8 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
 HUMAN = "human:analyst@example.com"
 ENTRY = "0003_finding_current_validity_backfill"
+CVSS_ENTRY = "0004_finding_current_cvss_backfill"
+HIGH = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
@@ -48,3 +51,50 @@ def test_an_existing_store_gets_every_findings_validity_from_the_fold(
             not_affected.id: ("false_positive", "not_affected"),
             undecided.id: ("open", None),
         }
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_an_existing_store_gets_every_findings_score_from_the_fold(
+    backend: str, tmp_path: Path
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        finding_table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+        with SqlTraustUnitOfWork(engine) as uow:
+            seed = Seed(uow)
+            repository = seed.repository(url="https://github.com/example/backfill-cvss")
+            scored, unscored = seed.finding(repository), seed.finding(repository)
+            run = seed.assessment(seed.repository_ref(repository))
+            seed.occurrence(
+                scored, run, severity="high", cvss_vector=HIGH, cvss_score=Decimal("7.5")
+            )
+            seed.occurrence(unscored, run, severity="low")
+            uow.commit()
+        with engine.begin() as conn:  # the store as 0007 leaves it: rows unstamped, entry pending
+            conn.exec_driver_sql(f"UPDATE {finding_table} SET current_cvss_score = NULL")
+            conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{CVSS_ENTRY}'")
+
+        assert [entry.name for entry in data_migrations.pending(engine)] == [CVSS_ENTRY]
+        applied = data_migrations.run(engine, cvss=None)
+
+        assert [entry.name for entry in applied] == [CVSS_ENTRY]
+        assert data_migrations.run(engine, cvss=None) == []  # applied once, a no-op after
+        with engine.connect() as conn:
+            rows = {
+                UUID(str(row[0])): None if row[1] is None else Decimal(str(row[1]))
+                for row in conn.exec_driver_sql(
+                    f"SELECT id, current_cvss_score FROM {finding_table}"
+                )
+            }
+        assert rows == {scored.id: Decimal("7.5"), unscored.id: None}
+
+        with engine.begin() as conn:  # a crash between work and stamp re-runs the entry
+            conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{CVSS_ENTRY}'")
+        assert [entry.name for entry in data_migrations.run(engine, cvss=None)] == [CVSS_ENTRY]
+        with engine.connect() as conn:
+            again = {
+                UUID(str(row[0])): None if row[1] is None else Decimal(str(row[1]))
+                for row in conn.exec_driver_sql(
+                    f"SELECT id, current_cvss_score FROM {finding_table}"
+                )
+            }
+        assert again == rows
