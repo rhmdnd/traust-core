@@ -157,9 +157,9 @@ def _rated(view: FindingView) -> str:
 
 
 def _scored(view: FindingView) -> float | None:
-    """The finding's CVSS score (`FindingView.cvss_score`) as a number, or None when unscored:
-    the column sorts unscored rows last, the severity tiebreak reads them as zero."""
-    if (score := view.cvss_score) is None:
+    """The score the finding counts at (`FindingView.effective_cvss_score`) as a number, or None
+    when unscored: the column sorts unscored rows last, the severity tiebreak reads them as zero."""
+    if (score := view.effective_cvss_score) is None:
         return None
     try:
         return float(score)

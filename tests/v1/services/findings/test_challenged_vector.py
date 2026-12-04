@@ -462,7 +462,7 @@ def test_a_cited_raise_applies_at_once(engine: Engine) -> None:
     assert shown.effective_severity == challenge_severity_of(raised)
 
 
-def test_the_stamp_keeps_the_published_score_under_an_applied_challenge(engine: Engine) -> None:
+def test_the_stamp_counts_an_applied_challenge(engine: Engine) -> None:
     assessment, finding = reported(engine, HIGHER)
     raised = HIGHER.replace("AC:H", "AC:L")
     triaged(engine, finding, assessment, challenge(raised, ("AC", "L", "entry.c:47")))
@@ -473,8 +473,8 @@ def test_the_stamp_keeps_the_published_score_under_an_applied_challenge(engine: 
             {"id": str(finding.id)},
         ).scalar_one()
     assert shown.cvss.challenge.status == "applied"
-    assert (None if stamped is None else Decimal(str(stamped))) == shown.cvss_score
-    assert shown.cvss_score != shown.effective_cvss_score
+    assert Decimal(str(stamped)) == shown.effective_cvss_score
+    assert shown.effective_cvss_score != shown.cvss_score
 
 
 @pytest.mark.parametrize(

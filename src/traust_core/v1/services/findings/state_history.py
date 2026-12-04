@@ -130,10 +130,10 @@ def fold(
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
     )
-    label = rating.severity_label(
-        occurrence, disposition, picked.chosen, advisory=advisory_id is not None
-    )
-    stated = finding_cvss(occurrence, label, picked)
+    advisory = advisory_id is not None
+    label = rating.severity_label(occurrence, disposition, picked.chosen, advisory=advisory)
+    challenge = rating.challenge_state(occurrence, disposition, picked.chosen, advisory=advisory)
+    stated = finding_cvss(occurrence, label, picked, challenge)
     return Folded(
         state=finding_state(kind_of(kind, tuple(d.validity for d in decisions)), disposition),
         severity=label.severity,
@@ -142,7 +142,7 @@ def fold(
         and disposition.assurance == DispositionAssurance.EXECUTION_PROVEN,
         unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
         validity=disposition.validity if disposition is not None else None,
-        cvss_score=stated.published_score if stated is not None else None,
+        cvss_score=stated.effective_score if stated is not None else None,
     )
 
 
