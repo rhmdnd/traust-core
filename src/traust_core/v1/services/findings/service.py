@@ -187,6 +187,8 @@ class FindingWindow:
     direction: SortDirection = SortDirection.ASC
 
     def less(self, left: FindingView, right: FindingView) -> bool:
+        if self.column == FindingSort.CVSS and (_scored(left) is None) != (_scored(right) is None):
+            return _scored(right) is None
         cmp = self._compare(left, right)
         if cmp != 0:
             return cmp > 0 if self.direction == SortDirection.DESC else cmp < 0
@@ -209,11 +211,9 @@ class FindingWindow:
             return -_compare_score(_scored(left) or 0.0, _scored(right) or 0.0)
         if self.column == FindingSort.CVSS:
             left_score, right_score = _scored(left), _scored(right)
-            if (left_score is None) != (right_score is None):
-                return 1 if left_score is None else -1
-            if left_score is not None and right_score is not None:
-                return _compare_score(left_score, right_score)
-            return 0
+            if left_score is None or right_score is None:
+                return 0
+            return _compare_score(left_score, right_score)
         if self.column == FindingSort.TITLE:
             return _compare_text(left.finding.title, right.finding.title)
         return _compare_text(str(left.finding.id), str(right.finding.id))

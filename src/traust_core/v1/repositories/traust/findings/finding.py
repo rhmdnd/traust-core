@@ -269,7 +269,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
             )
         else:
             order = (
-                c.current_cvss_score.desc().nulls_first()
+                c.current_cvss_score.desc().nulls_last()
                 if descending
                 else c.current_cvss_score.asc().nulls_last(),
             )

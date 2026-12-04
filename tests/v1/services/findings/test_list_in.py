@@ -406,6 +406,19 @@ def test_a_stamped_sorts_page_equals_the_folds_page(
             assert served == fold_page(findings, filter, window, limit)
 
 
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+def test_a_cvss_window_puts_unscored_findings_last(engine: Engine, direction: str) -> None:
+    left, right, made = scored_estate(engine)
+    findings = service(engine)
+    filter = set_of(left, right).model_copy(update={"exposure": "open", "severity": ("critical",)})
+    window = FindingWindow(column="cvss", direction=direction)
+    served = [
+        view.finding.id for view in findings.list_in(filter, PageRequest(limit=10), window).items
+    ]
+    assert served[-1] == made["unscored_critical"].id
+    assert fold_page(findings, filter, window, 10)[-1] == made["unscored_critical"].id
+
+
 @pytest.mark.parametrize("severities", [("critical",), ("high",)])
 def test_the_open_severity_windows_page_equals_the_folds_page(
     engine: Engine, severities: tuple[str, ...]
