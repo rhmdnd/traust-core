@@ -51,6 +51,7 @@ from traust_core.v1.models.findings import (
     FindingClock,
     FindingDimension,
     FindingEvidence,
+    FindingExposure,
     FindingFilter,
     FindingFix,
     FindingRollup,
@@ -156,9 +157,9 @@ def _rated(view: FindingView) -> str:
 
 
 def _scored(view: FindingView) -> float | None:
-    """The finding's CVSS score (`FindingView.cvss_score`) as a number, or None when unscored:
-    the column sorts unscored rows last, the severity tiebreak reads them as zero."""
-    if (score := view.cvss_score) is None:
+    """The score the finding counts at (`FindingView.effective_cvss_score`) as a number, or None
+    when unscored: the column sorts unscored rows last, the severity tiebreak reads them as zero."""
+    if (score := view.effective_cvss_score) is None:
         return None
     try:
         return float(score)
@@ -186,6 +187,8 @@ class FindingWindow:
     direction: SortDirection = SortDirection.ASC
 
     def less(self, left: FindingView, right: FindingView) -> bool:
+        if self.column == FindingSort.CVSS and (_scored(left) is None) != (_scored(right) is None):
+            return _scored(right) is None
         cmp = self._compare(left, right)
         if cmp != 0:
             return cmp > 0 if self.direction == SortDirection.DESC else cmp < 0
@@ -208,11 +211,9 @@ class FindingWindow:
             return -_compare_score(_scored(left) or 0.0, _scored(right) or 0.0)
         if self.column == FindingSort.CVSS:
             left_score, right_score = _scored(left), _scored(right)
-            if (left_score is None) != (right_score is None):
-                return 1 if left_score is None else -1
-            if left_score is not None and right_score is not None:
-                return _compare_score(left_score, right_score)
-            return 0
+            if left_score is None or right_score is None:
+                return 0
+            return _compare_score(left_score, right_score)
         if self.column == FindingSort.TITLE:
             return _compare_text(left.finding.title, right.finding.title)
         return _compare_text(str(left.finding.id), str(right.finding.id))
@@ -238,6 +239,12 @@ def _compare_text(left: str, right: str) -> int:
 # The listing's own order, newest first: the default `order` of every `list_in` call.
 # A frozen value, safe to share as an argument default (ruff B008's own escape).
 _NEWEST_WINDOW = FindingWindow()
+
+_EXPOSURE_STATES: Mapping[str, tuple[FindingState, ...]] = {
+    FindingExposure.OPEN: (FindingState.OPEN, FindingState.HARDENING),
+    FindingExposure.CLOSED: (FindingState.RESOLVED, FindingState.ACCEPTED),
+    FindingExposure.FALSE_POSITIVE: (FindingState.FALSE_POSITIVE,),
+}
 
 
 @dataclass
@@ -666,7 +673,11 @@ class FindingService:
         CVSS tiebreak, CVSS with unscored last, title, or the finding id — as one bounded
         top-K fold: every batch is folded and released, only the K best rows are held,
         and no cursor follows (a deeper window is a wider `limit`, the consumer's paging
-        decision, not a second walk core repeats)."""
+        decision, not a second walk core repeats).
+
+        A sort whose keys the finding row stamps (severity, cvss) — asked of the current
+        answer, with only cuts the stamp answers — picks the page's ids in one ordered
+        SQL read and builds views for those ids alone."""
         after = page.position()
         if not filter.repository_ids:
             return Page(items=(), next=None)
@@ -696,6 +707,27 @@ class FindingService:
                     assert last.created_at is not None and last.id is not None
                     after = (last.created_at, last.id)
             return Page.of(kept[:scan], page.limit, key=_cursor)
+
+        if (
+            filter.as_of is None
+            and order.column in (FindingSort.CVSS, FindingSort.SEVERITY)
+            and filter.exposure in (None, *_EXPOSURE_STATES)
+        ):
+            states = None if filter.exposure is None else _EXPOSURE_STATES[filter.exposure]
+            with self._uow as uow:
+                ids = uow.findings.window_ids_for_repositories(
+                    filter.repository_ids,
+                    order.column,
+                    order.direction,
+                    page.limit,
+                    states=states,
+                    severities=filter.severity or None,
+                )
+                views = (
+                    self._views.views(uow, uow.findings.list_by_ids(ids), as_of=None) if ids else []
+                )
+            held = {view.finding.id: view for view in views}
+            return Page(items=tuple(held[finding_id] for finding_id in ids), next=None)
 
         def survivors() -> Iterator[FindingView]:
             """Every view the filter keeps, one bounded fold batch at a time, released —

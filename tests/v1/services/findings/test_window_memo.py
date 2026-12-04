@@ -37,7 +37,7 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
 
 def window(findings, filter: FindingSetFilter, limit: int = 100) -> list[FindingView]:
     page = findings.list_in(
-        filter, PageRequest(limit=limit), FindingWindow(column=FindingSort.SEVERITY)
+        filter, PageRequest(limit=limit), FindingWindow(column=FindingSort.TITLE)
     )
     assert page.next is None
     return list(page.items)

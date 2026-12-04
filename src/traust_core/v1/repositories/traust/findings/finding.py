@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import datetime
-from typing import Protocol
+from decimal import Decimal
+from typing import Any, Protocol
 from uuid import UUID
 
 import sqlalchemy as sa
 
 from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
 from traust_core.v1.models.common import RecordBudget
-from traust_core.v1.models.findings import Finding
-from traust_core.v1.models.vocabulary import Validity
+from traust_core.v1.models.findings import Finding, FindingSort, SortDirection
+from traust_core.v1.models.vocabulary import Severity, Validity
 from traust_core.v1.repositories.tables import (
     TRAUST,
     MutableRecordRepository,
@@ -65,6 +66,20 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         limit: int,
         after: tuple[datetime, UUID] | None = None,
     ) -> list[Finding]: ...
+    def window_ids_for_repositories(
+        self,
+        repository_ids: Collection[UUID],
+        column: FindingSort,
+        direction: SortDirection,
+        limit: int,
+        *,
+        states: Sequence[str] | None = None,
+        severities: Sequence[str] | None = None,
+    ) -> list[UUID]:
+        """The first `limit` finding ids under the stamped columns' window order — severity
+        rank or CVSS with its unscored placement, the finding id breaking ties."""
+        ...
+
     def list_for_advisory(self, advisory_id: UUID) -> list[Finding]: ...
     def list_by_ids(
         self, finding_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
@@ -80,8 +95,9 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         severity: str | None,
         decided: bool,
         validity: Validity | None,
+        cvss_score: Decimal | None,
     ) -> None:
-        """Write the fold's state, effective severity, decided and validity onto the row."""
+        """Write the fold's state, effective severity, decided, validity and score onto the row."""
         ...
 
 
@@ -96,6 +112,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
         severity: str | None,
         decided: bool,
         validity: Validity | None,
+        cvss_score: Decimal | None,
     ) -> None:
         # the projection columns stay off the Finding model: a table clause of just them
         current = sa.table(
@@ -105,6 +122,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
             sa.column("current_severity", sa.Text),
             sa.column("current_decided", sa.Boolean),
             sa.column("current_validity", sa.Text),
+            sa.column("current_cvss_score", sa.Numeric),
             schema=self.table.schema,
         )
         stmt = (
@@ -115,6 +133,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
                 current_severity=severity,
                 current_decided=decided,
                 current_validity=validity.value if validity is not None else None,
+                current_cvss_score=cvss_score,
             )
         )
         self._execute(f"stamp finding {finding_id}", stmt)
@@ -205,6 +224,58 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
             limit=limit,
             after=after,
         )
+
+    def window_ids_for_repositories(
+        self,
+        repository_ids: Collection[UUID],
+        column: FindingSort,
+        direction: SortDirection,
+        limit: int,
+        *,
+        states: Sequence[str] | None = None,
+        severities: Sequence[str] | None = None,
+    ) -> list[UUID]:
+        current = sa.table(
+            self.table.name,
+            sa.column("id", self.table.c.id.type),
+            sa.column("repository_id", self.table.c.repository_id.type),
+            sa.column("current_state", sa.Text),
+            sa.column("current_severity", sa.Text),
+            sa.column("current_cvss_score", sa.Numeric),
+            schema=self.table.schema,
+        )
+        c = current.c
+        where: list[sa.ColumnElement[bool]] = [
+            c.repository_id.in_(list(dict.fromkeys(repository_ids)))
+        ]
+        if states is not None:
+            where.append(c.current_state.in_(list(states)))
+        if severities is not None:
+            where.append(c.current_severity.in_(list(severities)))
+        rank = sa.case(
+            *(
+                (c.current_severity == severity.value, index)
+                for index, severity in enumerate(Severity)
+            ),
+            else_=len(Severity),
+        )
+        score = sa.func.coalesce(c.current_cvss_score, 0)
+        descending = direction == SortDirection.DESC
+        order: tuple[sa.ColumnElement[Any], ...]
+        if column == FindingSort.SEVERITY:
+            order = (
+                rank.desc() if descending else rank.asc(),
+                score.asc() if descending else score.desc(),
+            )
+        else:
+            order = (
+                c.current_cvss_score.desc().nulls_last()
+                if descending
+                else c.current_cvss_score.asc().nulls_last(),
+            )
+        stmt = sa.select(c.id).where(*where).order_by(*order, c.id.asc()).limit(limit)
+        rows = self._execute(f"window ids for {len(repository_ids)} repositories", stmt).scalars()
+        return [UUID(str(row)) for row in rows]
 
     def list_for_advisory(self, advisory_id: UUID) -> list[Finding]:
         return self._many(

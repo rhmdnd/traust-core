@@ -35,14 +35,15 @@ _ESTATE_SCOPE = " WHERE rr.repository_id IN :estate_repository_ids"
 # The findings subject's facts: one indexed row per finding, read as stored. State,
 # severity, decided and validity are the finding's current answer, stamped by core's write
 # doors from the fold; category is its first category label. NULL severity is unrated,
-# NULL validity no answer.
+# NULL validity no answer, NULL cvss unscored.
 _FINDING_SELECT = """
     SELECT f.id, f.repository_id, f.created_at,
         f.current_state AS state,
         f.current_severity AS severity,
         coalesce(f.category, '<none>') AS category,
         f.current_decided AS decided,
-        f.current_validity AS validity
+        f.current_validity AS validity,
+        f.current_cvss_score AS cvss
 """
 
 # The review_items subject's facts: one row per review item, with its finding's

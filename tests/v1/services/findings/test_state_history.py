@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -190,12 +191,20 @@ def test_restamp_all_stamps_every_finding_decided_or_not(engine: Engine) -> None
         ref = seed.repository_ref(repository)
         audit = seed.assessment(ref, occurred_at=datetime(2026, 1, 1, tzinfo=UTC))
         identified, refuted = seed.finding(repository), seed.finding(repository)
-        for finding in (identified, refuted):  # raw rows: no restamp, as before the stamp
-            uow.occurrences.add(seed.new_occurrence(finding, audit, severity="high"))
+        uow.occurrences.add(
+            seed.new_occurrence(
+                identified,
+                audit,
+                severity="high",
+                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                cvss_score=Decimal("7.5"),
+            )
+        )
+        uow.occurrences.add(seed.new_occurrence(refuted, audit, severity="high"))
         uow.decisions.add(
             seed.new_decision(refuted, validity="false_positive", actor="human:a@example.com")
         )
-        uow.findings.stamp_current(identified.id, "open", None, False, None)  # stale: unrated
+        uow.findings.stamp_current(identified.id, "open", None, False, None, None)  # stale: unrated
         uow.commit()
     rating = RatingPolicy(RatingConfig())
 
@@ -216,6 +225,7 @@ def test_restamp_all_stamps_every_finding_decided_or_not(engine: Engine) -> None
     assert rows[str(identified.id)] == ("open", "high", False)
     assert rows[str(refuted.id)][0] == "false_positive" and bool(rows[str(refuted.id)][2])
     assert _current_validity(engine) == {identified.id: None, refuted.id: "false_positive"}
+    assert _current_cvss(engine) == {identified.id: Decimal("7.5"), refuted.id: None}
 
 
 def _current_validity(engine: Engine) -> dict[UUID, str | None]:
@@ -223,6 +233,40 @@ def _current_validity(engine: Engine) -> dict[UUID, str | None]:
     with engine.connect() as conn:
         rows = conn.exec_driver_sql(f"SELECT id, current_validity FROM {table}").fetchall()
     return {UUID(str(row[0])): row[1] for row in rows}
+
+
+def _current_cvss(engine: Engine) -> dict[UUID, Decimal | None]:
+    table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+    with engine.connect() as conn:
+        rows = conn.exec_driver_sql(f"SELECT id, current_cvss_score FROM {table}").fetchall()
+    return {UUID(str(row[0])): None if row[1] is None else Decimal(str(row[1])) for row in rows}
+
+
+def test_the_decision_door_stamps_the_folds_score_beside_the_state(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repository = seed.repository(url="https://github.com/example/scored")
+        ref = seed.repository_ref(repository)
+        audit = seed.assessment(ref, occurred_at=datetime(2026, 1, 1, tzinfo=UTC))
+        finding = seed.finding(repository)
+        seed.occurrence(
+            finding,
+            audit,
+            severity="high",
+            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+            cvss_score=Decimal("7.5"),
+        )
+        uow.commit()
+    table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+    with engine.begin() as conn:  # the occurrence door's stamp, undone: the decision must redo it
+        conn.exec_driver_sql(f"UPDATE {table} SET current_cvss_score = NULL")
+    assert _current_cvss(engine) == {finding.id: None}
+
+    decisions_service(engine).decide(
+        _say(finding.id, validity="confirmed", evidence_grade="E2"), ALICE
+    )
+
+    assert _current_cvss(engine) == {finding.id: Decimal("7.5")}
 
 
 def test_the_decision_door_stamps_the_folds_validity_beside_the_state(engine: Engine) -> None:
