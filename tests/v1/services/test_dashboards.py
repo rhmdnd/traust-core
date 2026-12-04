@@ -137,14 +137,57 @@ def test_the_catalog_refuses_what_it_does_not_serve(backend: str, tmp_path) -> N
         _seed(engine)
         service = _service(engine)
 
-        with pytest.raises(ValidationError, match="not yet served"):
-            service.query(DashboardQuery(subject="repositories", measures=("repositories",)))
         with pytest.raises(ValidationError, match="does not group by"):
             service.query(
                 DashboardQuery(subject="findings", measures=("findings",), group_by=("sla_status",))
             )
         with pytest.raises(ValidationError, match="does not measure"):
             service.query(DashboardQuery(subject="findings", measures=("median_open_days",)))
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+@pytest.mark.parametrize(("granted", "expected"), [(("repo",), 1.0), (("repo", "other"), 2.0)])
+def test_the_repositories_subject_counts_within_the_grant(
+    backend: str, tmp_path, granted: tuple[str, ...], expected: float
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        seeded = _seed(engine)
+
+        results = _service(engine).query(
+            DashboardQuery(
+                subject="repositories",
+                repository_ids=tuple(seeded[name] for name in granted),
+                measures=("repositories",),
+            )
+        )
+
+        assert results.rows[0].measures["repositories"] == expected
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_the_repositories_subject_counts_the_whole_estate_unscoped(backend: str, tmp_path) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        _seed(engine)
+
+        results = _service(engine).query(
+            DashboardQuery(subject="repositories", measures=("repositories",))
+        )
+
+        assert results.rows[0].measures["repositories"] == 2.0
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+@pytest.mark.parametrize("shape", [{"group_by": ("state",)}, {"where": {"state": ("open",)}}])
+def test_the_repositories_subject_refuses_the_dimensions_it_does_not_serve(
+    backend: str, tmp_path, shape: dict[str, object]
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        _seed(engine)
+
+        with pytest.raises(ValidationError):
+            _service(engine).query(
+                DashboardQuery(subject="repositories", measures=("repositories",), **shape)
+            )
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)

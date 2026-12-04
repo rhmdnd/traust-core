@@ -17,6 +17,7 @@ class Subject(StrEnum):
     FINDINGS = "findings"
     REVIEW_ITEMS = "review_items"
     REPOSITORIES = "repositories"
+    WORK_ITEMS = "work_items"
 
 
 class Dimension(StrEnum):
@@ -47,6 +48,7 @@ class Measure(StrEnum):
     REVIEW_ITEMS = "review_items"
     MEDIAN_OPEN_DAYS = "median_open_days"
     CVSS_SUM = "cvss_sum"
+    WORK_ITEMS = "work_items"
 
 
 class DashboardOrder(BaseModel):

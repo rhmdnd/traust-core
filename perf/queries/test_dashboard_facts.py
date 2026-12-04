@@ -77,6 +77,44 @@ def test_the_dashboard_facts_answer_one_statement_per_card(
     assert seconds < BUDGET_SECONDS
 
 
+def test_the_work_items_subject_answers_one_statement(engine: Engine) -> None:
+    facts = _facts_sql(Subject.WORK_ITEMS, products=False)
+    with engine.connect() as conn:
+        seconds, rows = _timed(
+            conn, sa.text(facts + "SELECT status, count(*) FROM facts GROUP BY 1")
+        )
+        print(f"work items by status, whole estate: {seconds:.3f}s, {rows} statuses")
+        assert rows > 0
+        assert seconds < BUDGET_SECONDS
+        seconds, rows = _timed(
+            conn,
+            sa.text(facts + f"SELECT status, count(*) FROM facts WHERE {GRANTED} GROUP BY 1"),
+            grant=GRANT,
+        )
+    print(f"work items by status, a {GRANT}-repository grant: {seconds:.3f}s, {rows} statuses")
+    assert rows > 0
+    assert seconds < BUDGET_SECONDS
+
+
+def test_the_repositories_subject_answers_a_grant_in_one_statement(engine: Engine) -> None:
+    with engine.connect() as conn:
+        granted = [
+            str(row[0])
+            for row in conn.execute(
+                sa.text("SELECT id FROM traust.repository LIMIT :grant"), {"grant": GRANT}
+            ).all()
+        ]
+        statement = sa.text(
+            _facts_sql(Subject.REPOSITORIES, products=False, scoped=True)
+            + "SELECT count(distinct repository_id) FROM facts"
+            " WHERE repository_id IN :repository_ids"
+        ).bindparams(sa.bindparam("repository_ids", expanding=True))
+        seconds, rows = _timed(conn, statement, repository_ids=granted)
+    print(f"repositories, a {GRANT}-repository grant: {seconds:.3f}s, {rows} rows")
+    assert rows > 0
+    assert seconds < BUDGET_SECONDS
+
+
 def test_the_product_mode_answers_a_small_grant_against_the_estate(engine: Engine) -> None:
     """The service's own product-mode statement: the grant constrains the estate
     association walk before its dedup (SQLite cannot flatten a distinct subquery

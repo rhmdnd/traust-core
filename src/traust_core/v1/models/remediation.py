@@ -256,7 +256,7 @@ class Fork(Model):
 
 
 # Forward-only: a retry after a failed attempt is a new work item.
-_STEP = {
+STEP = {
     "candidate": 0,
     "forked": 1,
     "patched": 2,
@@ -291,7 +291,7 @@ _RESOLUTION: dict[str, str | None] = {
 
 def furthest(statuses: Iterable[str]) -> RemediationStatus:
     """Where a work item stands: steps only move forward, so the furthest one said."""
-    return RemediationStatus(max(statuses, key=_STEP.__getitem__))
+    return RemediationStatus(max(statuses, key=STEP.__getitem__))
 
 
 def resolution_for(status: RemediationStatus) -> DispositionResolution | None:
@@ -331,7 +331,7 @@ class WorkItem(Model):
         if (
             self.status in _FINAL
             or (self.status in OVER and status not in OVER)
-            or (status != RemediationStatus.ABANDONED and _STEP[status] <= _STEP[self.status])
+            or (status != RemediationStatus.ABANDONED and STEP[status] <= STEP[self.status])
         ):
             raise ConflictError(
                 f"work item {self.work_item_id}: {self.status} can't move to {status}"

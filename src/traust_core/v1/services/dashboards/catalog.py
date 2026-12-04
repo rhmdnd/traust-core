@@ -54,6 +54,7 @@ def _aggregates(dialect: str, products: bool = False) -> dict[Measure, str]:
         Measure.OLDEST_OPEN_AGE: _AGE_DAYS.get(dialect, _AGE_DAYS["postgresql"]),
         Measure.REVIEW_ITEMS: counted,
         Measure.CVSS_SUM: "sum(cvss)",
+        Measure.WORK_ITEMS: "count(*)",
     }
 
 
@@ -88,10 +89,16 @@ SERVED: dict[Subject, tuple[frozenset[Dimension], frozenset[Measure]]] = {
         ),
         frozenset({Measure.REVIEW_ITEMS}),
     ),
+    Subject.WORK_ITEMS: (
+        frozenset({Dimension.REPOSITORY, Dimension.STATUS}),
+        frozenset({Measure.WORK_ITEMS}),
+    ),
+    Subject.REPOSITORIES: (frozenset(), frozenset({Measure.REPOSITORIES})),
 }
 
-# The subjects that exist in the facts layer; work_items waits on a stamped status.
-_FACTS: frozenset[Subject] = frozenset({Subject.FINDINGS, Subject.REVIEW_ITEMS})
+_FACTS: frozenset[Subject] = frozenset(
+    {Subject.FINDINGS, Subject.REVIEW_ITEMS, Subject.WORK_ITEMS, Subject.REPOSITORIES}
+)
 
 
 def require(
