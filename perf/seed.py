@@ -26,7 +26,13 @@ from traust_ledger.integrity import (
 
 from perf.progress import narrated, phase, say
 from traust_core.v1 import contracts, data_migrations
-from traust_core.v1.models.cvss import cvss_computed_score, severity_of
+from traust_core.v1.models.cvss import (
+    challenge_severity_of,
+    cvss_challenge_score,
+    cvss_computed_score,
+    severity_of,
+)
+from traust_core.v1.models.findings import REAPPLIER
 from traust_core.v1.repositories import apply_schema, create_database_engine, on_driver_connection
 from traust_core.v1.repositories.sql import Dialect, contract_dialect
 
@@ -116,7 +122,14 @@ CVSS_VECTORS = (
 _CVSS = ", ".join(
     f"('{severity_of(v).value}', '{v}', {cvss_computed_score(v)})" for v in CVSS_VECTORS
 )
-_CVSS_BANDS = ", ".join(f"'{severity_of(v).value}'" for v in CVSS_VECTORS)
+# every CHALLENGED_EVERYth eligible finding carries an admitted challenged vector: a raise
+CHALLENGED_EVERY = 10
+CHALLENGE_PROPOSAL = f"{CVSS_VECTORS[3]}/MAV:N/MC:H/MI:H/MA:H"  # Environmental, over a low report
+CHALLENGE_REAPPLIED = f"{CVSS_VECTORS[2]}/MAV:N/MC:H"  # the proposal, re-applied on a new Base
+_CHALLENGE = ", ".join(
+    f"('{challenge_severity_of(v).value}', '{v}', {cvss_challenge_score(v)})"
+    for v in (CVSS_VECTORS[0], CHALLENGE_PROPOSAL, CHALLENGE_REAPPLIED)
+)
 
 ROUTED = ("full-audit", "diff-scan", "diff-scan-quarterly", "threat-model-review", "deps-lane")
 UNROUTED = ("feeds_cache", "repo_state", "dashboards")
@@ -261,9 +274,7 @@ SEED = (
     JOIN (SELECT id, row_number() OVER (ORDER BY id) n FROM traust.assessment) a
         ON a.n = 1 + (f.n - 1) / {FINDINGS_PER_ASSESSMENT}
     LEFT JOIN (VALUES {_CVSS}) v(band, vector, score)
-        ON v.band = (ARRAY[{_CVSS_BANDS}])
-            [1 + mod(abs(hashtext(md5(f.id::text))), {len(CVSS_VECTORS)})]
-        AND mod(abs(hashtext(f.id::text)), 5) <> 4""",
+        ON v.band = 'high' AND mod(abs(hashtext(f.id::text)), 5) <> 4""",
     """INSERT INTO traust.cwe (identifier, abstraction)
     SELECT 'CWE-' || g, 'base' FROM generate_series(1, 1000) g""",
     """INSERT INTO traust.finding_cwe (finding_id, cwe_id)
@@ -408,6 +419,43 @@ SEED = (
     JOIN (SELECT id, row_number() OVER (ORDER BY md5(id::text)) n FROM traust.advisory) a
         ON a.n = 1 + mod(pick.k - 1, {ADVISORIES})
     WHERE f.id = pick.id""",
+    # a corrected Base raise on a finding with no advisory: a machine's proposal, never a person's
+    f"""INSERT INTO traust.decision (finding_id, statement_key, evidence_grade, actor,
+        challenged_cvss_vector, occurred_at)
+    SELECT f.id, f.fingerprint || ':cvss-challenge', 'E1', 'machine:triage', c.vector,
+        now() - interval '30 days'
+    FROM (SELECT id, fingerprint, advisory_id,
+            mod(split_part(fingerprint, '-', 2)::int, 20) s
+        FROM traust.finding WHERE fingerprint_algo = 'v3') f
+    JOIN (VALUES {_CHALLENGE}) c(band, vector, score) ON c.band = 'critical'
+    WHERE f.s BETWEEN 1 AND 18 AND f.advisory_id IS NULL
+        AND mod(abs(hashtext(f.id::text)), {CHALLENGED_EVERY}) = 0""",
+    # the Environmental pair on an advisory-backed low report: proposal, then core's re-application
+    f"""INSERT INTO traust.decision (finding_id, statement_key, evidence_grade, actor,
+        challenged_cvss_vector, occurred_at)
+    SELECT f.id, f.fingerprint || ':cvss-challenge', 'E1', 'machine:triage', c.vector,
+        now() - interval '20 days'
+    FROM (SELECT id, fingerprint, advisory_id,
+            mod(split_part(fingerprint, '-', 2)::int, 20) s
+        FROM traust.finding WHERE fingerprint_algo = 'v3') f
+    JOIN (VALUES {_CHALLENGE}) c(band, vector, score) ON c.band = 'high'
+    WHERE f.s BETWEEN 12 AND 16 AND f.advisory_id IS NOT NULL
+        AND mod(abs(hashtext(f.id::text)), {CHALLENGED_EVERY}) = 0""",
+    f"""INSERT INTO traust.decision (finding_id, statement_key, evidence_grade, actor,
+        challenged_cvss_vector, occurred_at)
+    SELECT f.id, f.fingerprint || ':cvss-reapplied', 'E1', '{REAPPLIER}', c.vector,
+        now() - interval '10 days'
+    FROM (SELECT id, fingerprint, advisory_id,
+            mod(split_part(fingerprint, '-', 2)::int, 20) s
+        FROM traust.finding WHERE fingerprint_algo = 'v3') f
+    JOIN (VALUES {_CHALLENGE}) c(band, vector, score) ON c.band = 'medium'
+    WHERE f.s BETWEEN 12 AND 16 AND f.advisory_id IS NOT NULL
+        AND mod(abs(hashtext(f.id::text)), {CHALLENGED_EVERY}) = 0""",
+    # the re-application's dropped metrics; their prior values the read takes from the proposal
+    f"""INSERT INTO traust.decision_divergence (decision_id, metric, reason)
+    SELECT d.id, m.metric, 'metric_absent'
+    FROM traust.decision d CROSS JOIN (VALUES ('MI'), ('MA')) m(metric)
+    WHERE d.actor = '{REAPPLIER}' AND d.challenged_cvss_vector = '{CHALLENGE_REAPPLIED}'""",
     """INSERT INTO traust.assessment (repository_ref_id, kind, status, assessor, assessor_version,
         occurred_at)
     SELECT id, 'repo-state', 'completed', 'forge', '1',
@@ -466,6 +514,7 @@ ANALYZED = (
     "traust.finding_external_ref",
     "traust.review_item",
     "traust.decision_approver",
+    "traust.decision_divergence",
     "traust_ledger.events",
     "traust.repository",
     "traust.product",
