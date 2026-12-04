@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import (
     ConfigError,
     ConflictError,
+    DocumentError,
     ForbiddenError,
     IntegrityError,
     NotFoundError,
@@ -20,7 +21,9 @@ from traust_core.v1.errors import (
 )
 from traust_core.v1.models.artifacts import (
     FindingClaimArtifact,
+    ImpactAnalysisArtifact,
     ReportArtifact,
+    SchemaView,
     ThreatModelArtifact,
     TriageArtifact,
     ValidationArtifact,
@@ -33,6 +36,7 @@ from traust_core.v1.models.assessment import (
     AssessmentKind,
 )
 from traust_core.v1.models.common import Provenance
+from traust_core.v1.models.cvss import CvssSource
 from traust_core.v1.models.findings import (
     RATIONALE_MIN_LENGTH,
     REFUTED_VALIDITY,
@@ -89,6 +93,7 @@ from traust_core.v1.rendering import MarkdownRenderer
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog, record_artifact, stored_bytes
+from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
@@ -201,6 +206,13 @@ class FindingDecisions:
             draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
             Disposition.admit([], draft, principal, now)
             history = uow.decisions.list_for_finding(finding.id)
+            if draft.challenged_cvss_vector is not None:
+                pending = Disposition.fold(finding.id, history).challenge
+                if pending is None or pending.vector != draft.challenged_cvss_vector:
+                    raise ForbiddenError(
+                        f"{principal.ref}: a person countersigns the finding's pending "
+                        "challenged vector as proposed, never a vector of their own"
+                    )
             if self._ledger is not None:
                 self._ledger.require_intact(finding.repository_id)
             same = self._same(draft, history)
@@ -737,6 +749,7 @@ class FindingDecisions:
                     finding,
                     verdict,
                     verdict.id in lint_clean,
+                    triage.repository_ref_id,
                 )
                 uow.commit()
             if decision is not None:
@@ -791,6 +804,110 @@ class FindingDecisions:
         )
         return triage, artifact, True
 
+    def _challenge(
+        self,
+        uow: TraustUnitOfWork,
+        finding: Finding,
+        proposal: challenged.ChallengedVector | None,
+        kinds: frozenset[str],
+        verified: Callable[[challenged.Evidence], bool],
+        grade: EvidenceGrade | str | None = None,
+        replay: tuple[UUID | None, UUID | None] | None = None,
+    ) -> str | None:
+        """The challenged vector Core admits for `finding`, else None (the verdict still
+        records). It challenges the published statement: the selected authority's vector for
+        an advisory-backed finding, else the finding's own reported vector (D13). A proposal
+        on weaker evidence (`grade`) never overrides a stronger admitted one."""
+        if proposal is None:
+            return None
+        assert finding.id is not None
+        parsed = challenged.Vector.parse(proposal.vector)
+        if replay is not None and parsed is not None:
+            # the same proposal from the same document recorded again: what its first recording
+            # admitted, never a fresh judgement against state that recording itself changed.
+            # Another row of the document (another proposal) is judged on its own.
+            for held in uow.decisions.list_for_finding(finding.id):
+                if (
+                    held.assessment_id,
+                    held.artifact_id,
+                ) == replay and held.challenged_cvss_vector == str(parsed):
+                    try:  # this row's own evidence still has to hold
+                        challenged.verify_evidence(proposal, kinds=kinds, verified=verified)
+                    except challenged.ChallengeRefused as refused:
+                        log.info(
+                            "finding %s: challenged vector not admitted: %s", finding.id, refused
+                        )
+                        return None
+                    return held.challenged_cvss_vector
+        occurrence, chosen = state_history.published(
+            uow, finding.id, finding.advisory_id, self._cvss
+        )
+        authority = (
+            chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
+        )
+        current = authority.vector if authority is not None else None
+        if current is None and occurrence is not None:
+            current = occurrence.cvss_vector
+        try:
+            vector = challenged.admit(
+                proposal,
+                current=current,
+                advisory=finding.advisory_id is not None,
+                kinds=kinds,
+                verified=verified,
+            )
+        except challenged.ChallengeRefused as refused:
+            log.info("finding %s: challenged vector not admitted: %s", finding.id, refused)
+            return None
+        now = self._clock.now()
+        draft = Decision(
+            finding_id=finding.id,
+            assessment_id=uuid4(),  # a machine statement: Disposition.admit's evidence rule only
+            statement_key="pending",
+            evidence_grade=grade,
+            challenged_cvss_vector=vector,
+            occurred_at=now,
+        )
+        try:
+            Disposition.admit(uow.decisions.list_for_finding(finding.id), draft, None, now)
+        except ValidationError as weaker:
+            log.info("finding %s: challenged vector not admitted: %s", finding.id, weaker)
+            return None
+        return vector
+
+    def _impact_bound(
+        self,
+        uow: TraustUnitOfWork,
+        ref_id: UUID | None,
+        finding: Finding,
+        evidence: challenged.Evidence,
+    ) -> bool:
+        """An impact row bound to the same finding, commit and dependency version (D10): the
+        impact-analysis artifact the evidence names, whose assessment reported this finding
+        (so its advisory) on this commit, analysing this module at this installed version.
+        Anything unreadable, missing or tampered is unbound, never an aborted recording."""
+        try:
+            artifact = self._log.get_artifact(UUID(str(evidence.impact_artifact)))
+            analysed = self._log.get(artifact.assessment_id)
+        except (ValueError, NotFoundError):
+            return False
+        if analysed.kind != AssessmentKind.IMPACT or finding.advisory_id is None:
+            return False
+        try:  # an IMPACT assessment also holds below-range packets and verdicts
+            doc = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
+        except (DocumentError, ValidationError, NotFoundError, IntegrityError):
+            return False
+        assert finding.id is not None and analysed.id is not None
+        return challenged.impact_row_binds(
+            evidence,
+            ref_id=ref_id,
+            analysed_ref=analysed.repository_ref_id,
+            # the analysis filed this very finding: the same advisory and package identity
+            same_advisory=uow.occurrences.find(finding.id, analysed.id) is not None,
+            module=doc.metadata.module,
+            versions={row.version for row in doc.repos if row.version},
+        )
+
     def _record_verdict(
         self,
         uow: TraustUnitOfWork,
@@ -799,9 +916,12 @@ class FindingDecisions:
         finding: Finding,
         verdict: Any,
         lint_clean: bool,
+        ref_id: UUID | None = None,
     ) -> Decision | None:
         """A verdict as a decision, or a review item when nothing was proven (undetermined, or a
-        confirmation static reasoning couldn't settle)."""
+        confirmation static reasoning couldn't settle). Precondition counts never change a
+        severity (D10): a true positive's changed severity is its challenged vector, admitted on
+        lint-verified citations and bound impact rows (D13)."""
         if verdict.verdict == "undetermined" or verdict.verify_verdict == "needs_manual_test":
             reason = (
                 ReviewReason.UNDETERMINED_FINDING
@@ -818,9 +938,20 @@ class FindingDecisions:
             artifact_id=artifact_id,
             statement_key="pending",
             validity=validity,
-            severity=(
-                verdict.severity
-                if verdict.verdict == "true_positive" and verdict.kind != FindingKind.WEAKNESS
+            challenged_cvss_vector=(
+                self._challenge(
+                    uow,
+                    finding,
+                    verdict.challenged_vector,
+                    challenged.TRIAGE_EVIDENCE,
+                    lambda e: (
+                        lint_clean
+                        if e.kind == "citation"
+                        else self._impact_bound(uow, ref_id, finding, e)
+                    ),
+                    replay=(triage_id, artifact_id),
+                )
+                if verdict.verdict == "true_positive"
                 else None
             ),
             rationale=_rationale(verdict),
@@ -1061,8 +1192,14 @@ class FindingDecisions:
                 evidence_ids.append(companion.id)
                 for outcome in scoped:
                     finding = findings[outcome.finding_id]
+                    row = next(
+                        r
+                        for r in doc.validated_findings
+                        if (r.source_report, r.source_id)
+                        == (outcome.source_report, outcome.source_id)
+                    )
                     decision, created = self._record_validation_outcome(
-                        uow, finding, assessment, artifact, outcome
+                        uow, finding, assessment, artifact, outcome, row
                     )
                     new_outcomes += created
                     reasons = list(outcome.review_reasons)
@@ -1308,6 +1445,7 @@ class FindingDecisions:
         assessment: Assessment,
         artifact: Artifact,
         outcome: ValidationFindingOutcome,
+        row: SchemaView,
     ) -> tuple[Decision | None, bool]:
         if (
             outcome.soundness_flag
@@ -1327,6 +1465,20 @@ class FindingDecisions:
             ),
             evidence_grade=outcome.evidence_grade,
             rationale=outcome.rationale,
+            # a live run's challenged vector, each changed metric citing one of its own steps
+            challenged_cvss_vector=(
+                self._challenge(
+                    uow,
+                    finding,
+                    row.challenged_vector,
+                    challenged.VALIDATION_EVIDENCE,
+                    lambda e: e.step_id in {step.step_id for step in row.steps},
+                    outcome.evidence_grade,
+                    replay=(assessment.id, artifact.id),
+                )
+                if outcome.verdict == ValidationVerdict.CONFIRMED
+                else None
+            ),
             occurred_at=assessment.occurred_at,
         )
         return self._run_statement(uow, draft, finding.repository_id)
@@ -1348,10 +1500,16 @@ class FindingDecisions:
         return saved, True
 
     def record_reproduced(
-        self, assessment: Assessment, artifact_id: UUID, reproducers: Mapping[UUID, str | None]
+        self,
+        assessment: Assessment,
+        artifact_id: UUID,
+        reproducers: Mapping[UUID, str | None],
+        challenges: Mapping[UUID, tuple[str, Any]] | None = None,
     ) -> list[Decision]:
         """An execution run's confirmations (finding id -> the kept reproducing input's digest):
-        validity confirmed at E0 on each finding with a reproducer, none without one."""
+        validity confirmed at E0 on each finding with a reproducer, none without one.
+        `challenges` (finding id -> the crasher's id and its challenged vector): admitted when
+        each changed metric cites that crasher's own reproducer (D13)."""
         assert assessment.id is not None
         kept = {f: digest for f, digest in reproducers.items() if digest}
         if not kept:
@@ -1371,6 +1529,18 @@ class FindingDecisions:
                     self._ledger.require_intact(repository_id)
             for finding_id, finding in findings.items():
                 digest = kept[finding_id]
+                crasher, proposal = (challenges or {}).get(finding_id, (None, None))
+                vector = self._challenge(
+                    uow,
+                    finding,
+                    proposal,
+                    challenged.FUZZ_EVIDENCE,
+                    lambda e, crasher=crasher, digest=digest: (
+                        e.crasher == crasher and e.sha256 == digest
+                    ),
+                    EvidenceGrade("E0"),
+                    replay=(assessment.id, artifact_id),
+                )
                 decision, created = self._run_statement(
                     uow,
                     Decision(
@@ -1381,6 +1551,7 @@ class FindingDecisions:
                         validity=Validity.CONFIRMED,
                         evidence_grade=EvidenceGrade("E0"),
                         rationale=f"reproduced by a kept input (sha256 {digest})",
+                        challenged_cvss_vector=vector,
                         occurred_at=assessment.occurred_at,
                     ),
                     finding.repository_id,

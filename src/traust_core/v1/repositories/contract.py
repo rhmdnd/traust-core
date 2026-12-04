@@ -106,6 +106,7 @@ class SqlTraustUnitOfWork(SqlTablesUnitOfWork):
         )
         self.decisions = findings.SqlDecisionRepository(conn, tables)
         self.decision_approvers = findings.SqlDecisionApproverRepository(conn, tables)
+        self.decision_divergences = findings.SqlDecisionDivergenceRepository(conn, tables)
         self.review_items = findings.SqlReviewItemRepository(conn, tables)
         self.run_batches = traust_ops.SqlRunBatchRepository(conn, tables)
         self.run_orders = traust_ops.SqlRunOrderRepository(conn, tables)
@@ -213,6 +214,7 @@ class CensusReads(SqlRepository):
             d.c.created_at,
             d.c.assessment_id,
             d.c.repository_ref_id,
+            d.c.challenged_cvss_vector,
         )
         found: list[CensusDecision] = []
         for batch in batches(repository_ids):

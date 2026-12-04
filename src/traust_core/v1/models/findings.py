@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
@@ -31,6 +31,7 @@ from traust_core.v1.models.vocabulary import (
     DecisionReason,
     DispositionAssurance,
     DispositionResolution,
+    DivergenceReason,
     EvidenceGrade,
     FindingKind,
     OwaspImpactBasis,
@@ -157,6 +158,8 @@ class RecordDecision(Model):
     fixed_repository_ref_id: UUID | None = None
     artifact_id: UUID | None = None
     occurred_at: datetime | None = None
+    # a countersign of a pending challenged vector (D17): the same vector, never a new one
+    challenged_cvss_vector: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class OccurrenceClaim(Model):
@@ -801,6 +804,9 @@ class Decision(AppendOnly):
     ticket: str | None = None
     auto_accept_tier: bool = False
     occurred_at: datetime
+    # an admitted challenged vector (D13): a machine's proposal, a person's countersign of a
+    # pending one (D17) or core's re-application on a new published Base vector (D18)
+    challenged_cvss_vector: str | None = None
 
     # The state projection: stamped at insert, never updated, storage only
     # (serialization-excluded; the repository writes them at insert).
@@ -831,6 +837,7 @@ class CensusDecision(NamedTuple):
     created_at: datetime | None
     assessment_id: UUID | None
     repository_ref_id: UUID | None
+    challenged_cvss_vector: str | None = None
 
 
 class DecisionApprover(AppendOnly):
@@ -838,6 +845,23 @@ class DecisionApprover(AppendOnly):
 
     decision_id: UUID
     approver: str
+
+
+class DecisionDivergence(AppendOnly):
+    """A metric a re-application (D18) no longer carries, and why: only the reason is stored,
+    the metric's prior value is the admitting decision's vector's."""
+
+    decision_id: UUID | None = None
+    metric: str
+    reason: DivergenceReason
+
+
+class DroppedMetric(Model):
+    """A metric a re-application dropped, as the fold reads it: its admitted value and why."""
+
+    metric: str
+    prior_value: str
+    reason: DivergenceReason
 
 
 class Restatement(Model):
@@ -926,6 +950,8 @@ class Restatement(Model):
 
 
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
+# core's own actor for a D18 re-application of an admitted challenged vector
+REAPPLIER = "machine:traust-core-rating"
 _JUDGED = (
     "finding_id",
     "assessment_id",
@@ -940,6 +966,10 @@ def statement_key(decision: Decision) -> StatementKey:
     """Hash normalized judged values without rewriting historical statement keys."""
     decision = Decision.model_validate(dict(decision))
     judged = {k: str(v) if (v := getattr(decision, k)) is not None else None for k in _JUDGED}
+    if decision.challenged_cvss_vector is not None:  # only when set: historical keys never move
+        judged["challenged_cvss_vector"] = decision.challenged_cvss_vector
+    if decision.actor == REAPPLIER:  # each re-application is its own transition, at its time
+        judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
         judged["ticket"] = decision.ticket
@@ -1172,6 +1202,7 @@ def _statements(
         _Statement(d)
         for d in effective_decisions(decisions, normalize)
         if any(getattr(d, field) is not None for field in _JUDGEMENTS)
+        or getattr(d, "challenged_cvss_vector", None) is not None
     ]
 
 
@@ -1199,6 +1230,16 @@ def _on_line(said: Sequence[_Statement], lines: Mapping[UUID | None, bool]) -> l
     return default or [s for s in resolving if s.decision.id not in lines]
 
 
+def refuse_scored_twice(decision: Decision) -> None:
+    """The score contract: a challenged vector is scored by the calculator, so the decision
+    holding it never also carries a severity."""
+    if decision.severity is not None and decision.challenged_cvss_vector is not None:
+        raise ValidationError(
+            f"decision on finding {decision.finding_id}: a challenged CVSS vector carries no "
+            "severity; the calculator scores the vector"
+        )
+
+
 def _admit_statement(
     history: Sequence[Decision], decision: Decision, actor: Principal | None, now: datetime
 ) -> None:
@@ -1208,13 +1249,28 @@ def _admit_statement(
         raise ForbiddenError(f"{actor.ref}: a direct statement needs a verified human")
     if len((decision.rationale or "").strip()) < RATIONALE_MIN_LENGTH:
         raise ValidationError(f"a rationale of at least {RATIONALE_MIN_LENGTH} characters")
-    if all(getattr(decision, field) is None for field in _JUDGEMENTS):
+    if decision.challenged_cvss_vector is None and all(
+        getattr(decision, field) is None for field in _JUDGEMENTS
+    ):
         raise ValidationError("a direct statement selects validity, resolution or severity")
     if decision.occurred_at.tzinfo is None or decision.occurred_at.utcoffset() is None:
         raise ValidationError("a decision occurred_at must include a timezone")
     if decision.occurred_at > now + FUTURE_LIMIT:
         raise ValidationError(f"occurred_at {decision.occurred_at} is more than a day ahead")
     said = _statements(history)
+    if decision.challenged_cvss_vector is not None and history:
+        # D16, D17: a person confirms an evidenced proposal; never types or edits a vector
+        # (with no history this is the shape check; the decision service checks it again
+        # against the finding's history, where an empty one has nothing to countersign)
+        proposal = _proposal(said)
+        if (
+            proposal is None
+            or proposal.decision.challenged_cvss_vector != decision.challenged_cvss_vector
+        ):
+            raise ForbiddenError(
+                f"{actor.ref}: a person countersigns the finding's pending challenged vector "
+                "as proposed, never a vector of their own"
+            )
     if decision.validity in REFUTED_VALIDITY:
         proven = any(s.strength == 0 and s.decision.validity == Validity.CONFIRMED for s in said)
         if proven and any(
@@ -1225,6 +1281,47 @@ def _admit_statement(
                 f"{actor.ref}: execution confirmed this finding; "
                 "a second verified human must concur"
             )
+
+
+def _proposal(said: Sequence[_Statement]) -> _Statement | None:
+    """The challenged vector the statements admitted: a machine's (triage, validation, fuzzing,
+    or core's re-application), strongest evidence first, latest within it. A person's vector
+    statement is only ever a countersign of one."""
+    machine = [
+        s for s in said if getattr(s.decision, "challenged_cvss_vector", None) and not s.human
+    ]
+    if not machine:
+        return None
+    strength = min(s.strength for s in machine)
+    return next(s for s in reversed(machine) if s.strength == strength)
+
+
+class DispositionChallenge(Model):
+    """A finding's admitted challenged vector (D13) as the fold reads it: the vector, the
+    decision holding it, and the vectors a person countersigned since it was proposed (D17).
+    Its score, band and whether it applies are `RatingPolicy`'s (D9)."""
+
+    vector: str
+    decision_id: UUID | None = None
+    countersigned: tuple[str, ...] = ()
+
+    @classmethod
+    def of(cls, said: Sequence[_Statement]) -> DispositionChallenge | None:
+        proposal = _proposal(said)
+        if proposal is None:
+            return None
+        signed = {
+            s.decision.challenged_cvss_vector
+            for s in said
+            if s.human
+            and getattr(s.decision, "challenged_cvss_vector", None)
+            and s.at >= proposal.at
+        }
+        return cls(
+            vector=proposal.decision.challenged_cvss_vector,
+            decision_id=proposal.decision.id,
+            countersigned=tuple(sorted(signed)),
+        )
 
 
 class Disposition(Model):
@@ -1241,6 +1338,8 @@ class Disposition(Model):
     awaiting_signoff: bool = False
     severity: Severity | None = None
     last_decision_at: datetime | None = None
+    # the fold's admitted challenged vector: rating input, served as the view's cvss.challenge
+    challenge: DispositionChallenge | None = Field(default=None, exclude=True)
 
     @classmethod
     def fold(
@@ -1321,12 +1420,14 @@ class Disposition(Model):
             awaiting_signoff=awaiting,
             severity=rated.decision.severity if rated else None,
             last_decision_at=said[-1].at if said else None,
+            challenge=DispositionChallenge.of(said),
         )
 
     @classmethod
     def admit(
         cls, history: Sequence[Decision], decision: Decision, actor: Principal | None, now: datetime
     ) -> Disposition:
+        refuse_scored_twice(decision)
         if decision.assessment_id is None:
             _admit_statement(history, decision, actor, now)
         said = _statements(history)
@@ -1343,6 +1444,16 @@ class Disposition(Model):
                 and draft.strength > current.strength
             ):
                 raise ValidationError(f"weaker or ungraded evidence cannot override {field}")
+        if draft.decision.challenged_cvss_vector is not None and not draft.human:
+            current = _proposal(said)
+            if (
+                current is not None
+                and draft.decision.challenged_cvss_vector != current.decision.challenged_cvss_vector
+                and draft.strength > current.strength
+            ):
+                raise ValidationError(
+                    "weaker or ungraded evidence cannot override a challenged vector"
+                )
         return cls.fold(decision.finding_id, [*history, decision])
 
     def is_open(self) -> bool:
@@ -1365,6 +1476,34 @@ class SeverityBasis(StrEnum):
     JUDGEMENT = "judgement"
     UNRATED = "unrated"
     AUTHORITY = "authority"
+    # an applied challenged vector's band (D13): over an advisory's published Base vector,
+    # or a finding with no advisory's corrected Base vector
+    ENVIRONMENTAL = "environmental"
+    CORRECTED_BASE = "corrected_base"
+
+
+class CvssChallenge(Model):
+    """An admitted challenged vector as consumers render it (contracts `cvss_challenge`): the
+    calculator's score and band, whether it applies or awaits a countersign (D17), and what a
+    re-application dropped (D18)."""
+
+    vector: str
+    score: Decimal | None
+    severity: Severity
+    basis: SeverityBasis
+    status: Literal["applied", "awaiting_signoff"]
+    decision_id: UUID | None
+    dropped: tuple[DroppedMetric, ...] = ()
+
+    @pydantic.field_serializer("score", when_used="json")
+    def _score(self, value: Decimal | None) -> str | None:
+        return None if value is None else canonical_decimal(value)
+
+    @pydantic.field_serializer("dropped", when_used="json")
+    def _dropped(self, value: tuple[DroppedMetric, ...]) -> list[dict[str, str]]:
+        return [
+            {"metric": d.metric, "prior_value": d.prior_value, "reason": d.reason} for d in value
+        ]
 
 
 class FindingCvss(Model):
@@ -1378,17 +1517,27 @@ class FindingCvss(Model):
     authority_scores: tuple[CvssStatement, ...] = ()
     selected: SelectedCvss | None = None
     conflict: bool = False
+    challenge: CvssChallenge | None = None
+    # the score behind the effective severity, as `RatingPolicy.counted_score` decides
+    counted: Decimal | None = Field(default=None, exclude=True)
 
     @property
     def effective_score(self) -> Decimal | None:
-        """The score the finding counts at: the selected statement's, else the occurrence's."""
+        """The score behind the effective severity: an applied challenge's, else the published
+        one. The SLA floor and the risk weight read it."""
+        return self.counted
+
+    @property
+    def published_score(self) -> Decimal | None:
+        """The score `effective_source` stated: the selected authority's, else the report's."""
         return self.selected.score if self.selected is not None else self.score
 
     @property
     def effective_source(self) -> CvssSource | None:
-        if self.selected is not None:
-            return self.selected.source
-        return CvssSource.SCANNER if self.score is not None else None
+        """Who stated `published_score`; None exactly when it is None."""
+        if self.published_score is None:
+            return None
+        return self.selected.source if self.selected is not None else CvssSource.SCANNER
 
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:
@@ -1429,7 +1578,15 @@ class FindingView(Model):
 
     @property
     def cvss_score(self) -> Decimal | None:
-        """The score it counts at: the selected statement's, else the occurrence's own."""
+        """The published score `cvss_source` stated; an applied challenge's own score is
+        `cvss.challenge.score`, never this."""
+        if self.cvss is not None:
+            return self.cvss.published_score
+        return self.occurrence.cvss_score if self.occurrence is not None else None
+
+    @property
+    def effective_cvss_score(self) -> Decimal | None:
+        """The score behind `effective_severity`: what the SLA floor and the risk weight read."""
         if self.cvss is not None:
             return self.cvss.effective_score
         return self.occurrence.cvss_score if self.occurrence is not None else None

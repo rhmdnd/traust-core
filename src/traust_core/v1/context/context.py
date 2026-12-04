@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import UUID
@@ -1035,6 +1035,7 @@ class Context:
         sources = command_source(hosts, clock=self.clock, api=self.forge_api)
         rating = RatingPolicy(self.config.rating)
         cvss = self._advisory_cvss()
+        ledger = None if self.config.ledger is None else LedgerService(uow, self.config.ledger)
         intake = FindingIntake(
             uow,
             IdentityPolicy(),
@@ -1042,8 +1043,10 @@ class Context:
             objects=self.object_store,
             rating=rating,
             cvss=cvss,
+            ledger=None
+            if self.config.ledger is None
+            else partial(LedgerService, config=self.config.ledger),
         )
-        ledger = None if self.config.ledger is None else LedgerService(uow, self.config.ledger)
         identity = self.config.identity
         spend = SpendService(
             uow,

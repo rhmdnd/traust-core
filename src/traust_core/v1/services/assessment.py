@@ -777,6 +777,11 @@ class AssessmentService:
                 recorded,
                 report.id,
                 {taken.findings[Label(c.id)]: c.reproducer.sha256 for c in doc.crashers},
+                {
+                    taken.findings[Label(c.id)]: (c.id, c.challenged_vector)
+                    for c in doc.crashers
+                    if c.challenged_vector is not None
+                },
             )
             uow.commit()
         return recorded

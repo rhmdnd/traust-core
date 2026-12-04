@@ -284,7 +284,10 @@ class FindingCensus:
         judged = [
             d
             for d in raw
-            if d.validity is not None or d.severity is not None or d.resolution is not None
+            if d.validity is not None
+            or d.severity is not None
+            or d.resolution is not None
+            or d.challenged_cvss_vector is not None
         ]
         disposition = (
             Disposition.fold(finding_id, judged, lines, normalize=_normalized) if judged else None
@@ -298,10 +301,13 @@ class FindingCensus:
             reported=occurrence is not None,
             document="occurrence",
         ).chosen
-        severity = self._rating.effective_severity(occurrence, disposition, chosen)
-        score = chosen.score if chosen is not None else None
-        if chosen is None and occurrence is not None:
-            score = occurrence.cvss_score
+        advisory = advisory_id is not None
+        severity = self._rating.effective_severity(
+            occurrence, disposition, chosen, advisory=advisory
+        )
+        challenge = self._rating.challenge_state(occurrence, disposition, chosen, advisory=advisory)
+        score = self._rating.counted_score(occurrence, chosen, challenge)
+        published = self._rating.counted_score(occurrence, chosen)  # who `cvss_source` names
         folded = claim_fold(claims.get(finding_id, ()), as_of)
         category = categories.get(finding_id)
         if folded is not None and folded.claim is not None:
@@ -321,13 +327,13 @@ class FindingCensus:
             unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
             not_affected=disposition is not None and disposition.validity == Validity.NOT_AFFECTED,
             title=folded.title if folded is not None else title,
-            cvss_score=score,
+            cvss_score=published,
             sla_due=due,
             cvss_source=(
-                chosen.source
+                None
+                if published is None
+                else chosen.source
                 if chosen is not None
                 else CvssSource.SCANNER
-                if score is not None
-                else None
             ),
         )

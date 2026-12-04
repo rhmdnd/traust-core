@@ -12,13 +12,26 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from traust_core.v1.models.findings import Decision, Disposition, Occurrence, finding_state, kind_of
+from traust_core.v1.models.cvss import CvssScore, CvssSource
+from traust_core.v1.models.findings import (
+    Decision,
+    DecisionDivergence,
+    Disposition,
+    DroppedMetric,
+    Occurrence,
+    finding_state,
+    kind_of,
+    refuse_scored_twice,
+    statement_key,
+)
 from traust_core.v1.models.vocabulary import DispositionAssurance, Severity, Validity
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import AssessmentLog
+from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.cvss import selection
 from traust_core.v1.services.findings.facts import decision_lines
 from traust_core.v1.services.findings.rating import RatingPolicy, rated_occurrence
@@ -74,7 +87,10 @@ def fold(
     judged = [
         d
         for d in decisions
-        if d.validity is not None or d.severity is not None or d.resolution is not None
+        if d.validity is not None
+        or d.severity is not None
+        or d.resolution is not None
+        or d.challenged_cvss_vector is not None
     ]
     disposition: Disposition | None = None
     if judged:
@@ -112,13 +128,50 @@ def fold(
     )
     return Folded(
         state=finding_state(kind_of(kind, tuple(d.validity for d in decisions)), disposition),
-        severity=rating.effective_severity(occurrence, disposition, picked.chosen),
+        severity=rating.effective_severity(
+            occurrence, disposition, picked.chosen, advisory=advisory_id is not None
+        ),
         decided=disposition is not None,
         proven=disposition is not None
         and disposition.assurance == DispositionAssurance.EXECUTION_PROVEN,
         unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
         validity=disposition.validity if disposition is not None else None,
     )
+
+
+def published(
+    uow: TraustUnitOfWork,
+    finding_id: UUID,
+    advisory_id: UUID | None,
+    cvss: AdvisoryCvssReader | None = None,
+) -> tuple[Occurrence | None, CvssScore | None]:
+    """The finding's latest report and its selected statement: what a challenged vector
+    challenges (the authority's published vector, else the finding's own)."""
+    occurrence = _latest_report(uow, uow.occurrences.list_for_finding(finding_id))
+    authority = (
+        cvss.read(uow, {advisory_id}).scores.get(advisory_id, ())
+        if cvss is not None and advisory_id is not None
+        else ()
+    )
+    picked = selection(
+        authority,
+        occurrence.cvss_vector if occurrence is not None else None,
+        occurrence.cvss_score if occurrence is not None else None,
+        reported=occurrence is not None,
+        document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
+    )
+    return occurrence, picked.chosen
+
+
+def _same_commit(uow: TraustUnitOfWork, proposal: Decision, occurrence: Occurrence | None) -> bool:
+    """The proposal was made on the commit the finding is reported at now."""
+    if occurrence is None:
+        return True
+    log = AssessmentLog(uow)
+    made = proposal.repository_ref_id
+    if made is None and proposal.assessment_id is not None:
+        made = log.get(proposal.assessment_id).repository_ref_id
+    return made is None or made == log.get(occurrence.assessment_id).repository_ref_id
 
 
 def _latest_report(uow: TraustUnitOfWork, occurrences: Sequence[Occurrence]) -> Occurrence | None:
@@ -144,6 +197,7 @@ def stamp(
 ) -> Decision:
     """The single owner of the stored state: the draft and its finding stamped from one fold,
     in one transaction."""
+    refuse_scored_twice(draft)
     history = uow.decisions.list_for_finding(draft.finding_id) if history is None else history
     finding = uow.findings.get(draft.finding_id)
     folded = fold(
@@ -158,13 +212,106 @@ def restamp(
     rating: RatingPolicy,
     finding_id: UUID,
     cvss: AdvisoryCvssReader | None = None,
-) -> None:
+) -> Decision | None:
     """Refold one finding and stamp its current answer: after an occurrence, so the
-    effective severity follows the most recent report (Q8) under the standing judgment."""
+    effective severity follows the most recent report (Q8) under the standing judgment.
+    Returns the D18 re-application it recorded, if any, for the caller to append to the
+    ledger once its transaction commits."""
     finding = uow.findings.get(finding_id)
+    if (reapplied := reapply(uow, rating, finding_id, cvss)) is not None:
+        return reapplied  # the re-application's own stamp is the finding's current answer
     decisions = uow.decisions.list_for_finding(finding_id)
     folded = fold(uow, rating, finding_id, finding.kind, decisions, cvss, finding.advisory_id)
     folded.onto_finding(uow, finding_id)
+    return None
+
+
+_AFTER = timedelta(milliseconds=1)
+
+
+def reapply(
+    uow: TraustUnitOfWork,
+    rating: RatingPolicy,
+    finding_id: UUID,
+    cvss: AdvisoryCvssReader | None = None,
+) -> Decision | None:
+    """Record the re-application of the finding's admitted Environmental vector on a changed
+    published Base vector (D18), always rebuilt from the original admitted proposal: its cited
+    environmental metrics on the current Base, each dropped when its evidence no longer binds
+    (the finding is reported on another commit than the proposal's) or the new version lacks
+    it. With the published Base unchanged the proposal stays in force as admitted, on any
+    commit (owner, 2026-12-03, option A). Recorded only when that differs from the vector in
+    force, as a decision on the commit the finding is now reported at, at the proposal's grade;
+    D17 is re-checked when it's read. Nothing is notified: the record is the trail."""
+    finding = uow.findings.get(finding_id)
+    decisions = uow.decisions.list_for_finding(finding_id)
+    vectors = [d for d in decisions if d.challenged_cvss_vector is not None]
+    if not vectors or finding.advisory_id is None:
+        return None
+    challenge = Disposition.fold(finding_id, vectors).challenge
+    proposal = challenged.admitting(vectors)
+    occurrence, chosen = published(uow, finding_id, finding.advisory_id, cvss)
+    authority = chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
+    # the published Base: the authority's, else the report's own copy (as reads resolve it)
+    base = authority.vector if authority is not None else None
+    if base is None and occurrence is not None:
+        base = occurrence.cvss_vector
+    if challenge is None or proposal is None or base is None:
+        return None
+    original = proposal.challenged_cvss_vector
+    assert original is not None
+    structural: list[DroppedMetric] = []
+    unbound: list[DroppedMetric] = []
+    if challenged.same_base(original, base):
+        vector = original  # the Base it was admitted over: in force as admitted
+    else:
+        bound = _same_commit(uow, proposal, occurrence)
+        vector, structural, unbound = challenged.reapplied(original, base, bound=bound)
+    if vector == challenge.vector:
+        return None
+    reported = AssessmentLog(uow).get(occurrence.assessment_id) if occurrence is not None else None
+    seen = reported.repository_ref_id if reported is not None else None
+    # as of the report that triggered it, never the wall clock: a proposal recorded later for
+    # an earlier run still orders by its own time against this one
+    at = max(proposal.occurred_at, reported.occurred_at) if reported else proposal.occurred_at
+    in_force = next((d for d in decisions if d.id == challenge.decision_id), None)
+    # it replaces the vector in force, so it falls after it at the store's resolution (ms)
+    if in_force is not None and at < in_force.occurred_at + _AFTER:
+        at = in_force.occurred_at + _AFTER
+    draft = Decision(
+        finding_id=finding_id,
+        repository_ref_id=seen,
+        artifact_id=proposal.artifact_id,
+        evidence_grade=proposal.evidence_grade,
+        actor=challenged.REAPPLIER,
+        challenged_cvss_vector=vector,
+        rationale=(
+            f"re-applied {original} on the published Base vector {base}"
+            + (
+                f"; dropped {', '.join(d.metric for d in [*structural, *unbound])}"
+                if structural or unbound
+                else ""
+            )
+        ),
+        occurred_at=at,
+        statement_key="pending",
+    )
+    draft = draft.model_copy(update={"statement_key": statement_key(draft)})
+    if any(d.statement_key == draft.statement_key for d in decisions):
+        return None
+    draft = stamp(draft, uow, rating, history=decisions, cvss=cvss)
+    saved = uow.decisions.add_statement(draft)  # a concurrent restamp's twin returns its row
+    assert saved.id is not None
+    held = {d.metric for d in uow.decision_divergences.list_for_decisions({saved.id})}
+    for dropped in [*structural, *unbound]:
+        if dropped.metric not in held:
+            uow.decision_divergences.add(
+                DecisionDivergence(
+                    decision_id=saved.id, metric=dropped.metric, reason=dropped.reason
+                )
+            )
+    log.info("finding %s: challenged vector re-applied on a new Base vector", finding_id)
+    return saved
 
 
 def restamp_all(

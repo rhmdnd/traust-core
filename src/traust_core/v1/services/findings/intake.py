@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -23,6 +23,7 @@ from traust_core.v1.models.cvss import cvss_computed_score
 from traust_core.v1.models.dependencies import AdvisoryMatch
 from traust_core.v1.models.findings import (
     Cwe,
+    Decision,
     ExposureKey,
     Finding,
     FindingCandidate,
@@ -58,6 +59,7 @@ from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.ledger import LedgerService
 
 log = logging.getLogger(__name__)
 
@@ -83,8 +85,12 @@ class FindingIntake:
         objects: ObjectStore | None = None,
         rating: RatingPolicy | None = None,
         cvss: AdvisoryCvssReader | None = None,
+        ledger: Callable[[TraustUnitOfWork], LedgerService] | None = None,
     ) -> None:
         self._uow = uow
+        # D18 re-applications a restamp records are proved in the same transaction: the
+        # ledger service is bound to each batch's own unit of work
+        self._ledger = ledger
         self._rating = rating or RatingPolicy(RatingConfig())
         self._cvss = cvss
         self._inventory = Inventory(uow)
@@ -208,13 +214,29 @@ class FindingIntake:
 
         def batches() -> None:
             for start in range(0, len(ids), _RESTAMP_BATCH):
+                reapplied: list[tuple[Decision, UUID]] = []
                 with self._uow.independent() as uow:
                     for finding_id in ids[start : start + _RESTAMP_BATCH]:
-                        state_history.restamp(uow, self._rating, finding_id, self._cvss)
+                        saved = state_history.restamp(uow, self._rating, finding_id, self._cvss)
+                        if saved is not None:
+                            reapplied.append((saved, uow.findings.get(finding_id).repository_id))
+                    self._prove(uow, reapplied)  # a failed append or seal rolls the batch back
                     uow.commit()
 
         # a caller's open transaction owns the wait; with none open, the batches run now
         self._uow.after_commit(batches)
+
+    def _prove(self, uow: TraustUnitOfWork, reapplied: Sequence[tuple[Decision, UUID]]) -> None:
+        """Append each D18 re-application to its repository's ledger layer and seal each layer
+        once, in the batch's own transaction: the decision and its proof commit together or
+        not at all, and an uncommitted re-application is retried by the next restamp."""
+        if self._ledger is None or not reapplied:
+            return
+        ledger = self._ledger(uow)
+        for decision, repository_id in reapplied:
+            ledger.append_decision(decision, repository_id, sign=False)
+        for repository_id in sorted({r for _, r in reapplied}, key=str):
+            ledger.seal(repository_id)
 
     def check(self, repository_id: UUID, candidates: Sequence[FindingCandidate]) -> None:
         """Refuse, writing nothing, what `accept` would refuse: lets a caller check before it
