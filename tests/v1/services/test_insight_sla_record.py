@@ -21,6 +21,7 @@ from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.insight import ViewFilter, ViewName
 from traust_core.v1.models.vocabulary import SourceType
 from traust_core.v1.providers.clock import FixedClock
+from traust_core.v1.repositories.objects import ObjectKey
 from traust_core.v1.services.insight import InsightService
 
 POLICY = Path(__file__).parents[2] / "fixtures" / "insight" / "sla-policy.yaml"
@@ -94,3 +95,18 @@ def test_an_unreadable_default_is_a_config_error(tmp_path: Path) -> None:
 def test_recording_without_an_artifact_store_is_a_config_error() -> None:
     with pytest.raises(ConfigError, match="no artifact store"):
         InsightService([], FixedClock(T0)).record_sla_policy(policy("x"), provenance())
+
+
+def test_an_expired_policy_falls_back_to_the_registered_default(context: Context) -> None:
+    """Retention can outlive the newest recorded policy: its row survives, its bytes do not, and
+    the dashboard must build on the registered default rather than fail."""
+    context.register_default_sla_policy(POLICY)
+    insight = context.services().insight
+    recorded = insight.record_sla_policy(policy("recorded"), provenance())
+    assert shown(context) == "recorded"
+    context.object_store.delete(
+        ObjectKey.parse(context.services().artifacts.metadata(recorded.artifact_id).uri)
+    )
+
+    assert context.services().artifacts.latest(SlaPolicyArtifact) is None
+    assert shown(context) == "example-sla-policy"

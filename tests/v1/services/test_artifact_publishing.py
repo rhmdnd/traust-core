@@ -683,3 +683,20 @@ def test_unrelated_schema_aliases_are_rejected_at_registration() -> None:
 def test_duplicate_spec_names_are_rejected() -> None:
     with pytest.raises(ConfigError, match="registered twice"):
         PublishSpecs(PublishSpec(TriageArtifact), PublishSpec(TriageArtifact))
+
+
+def test_a_latest_document_whose_bytes_were_pruned_reads_as_absent(
+    setup: Publishing,
+) -> None:
+    """Retention keeps the row and removes the bytes: the newest document of a kind that is
+    pruned is gone, not a failure — its next publication starts a fresh chain."""
+    published = setup.service.publish("triage", triage_with(FINDING))
+    assert setup.service.latest(TriageArtifact) is not None
+    setup.store.delete(ObjectKey.parse(setup.service.metadata(published.artifact_id).uri))
+
+    assert setup.service.latest_imported(TriageArtifact) is None
+    assert setup.service.latest(TriageArtifact) is None
+
+    fresh = setup.service.publish("triage", triage_with(FINDING | {"title": "After the prune"}))
+    assert fresh != published
+    assert setup.service.latest(TriageArtifact).findings[0].title == "After the prune"

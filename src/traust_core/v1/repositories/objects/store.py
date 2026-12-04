@@ -44,6 +44,15 @@ class ObjectStore(Protocol):
     def get(self, ref: ObjectRef) -> bytes: ...
     def stat(self, key: ObjectKey) -> ObjectRef: ...
     def exists(self, key: ObjectKey) -> bool: ...
+    def delete(self, key: ObjectKey) -> None:
+        """Remove the bytes at `key`; a key that is already gone is not an error."""
+        ...
+
+    def ready(self) -> None:
+        """Prove the store can serve; raise RepositoryError when it cannot (a lost volume, an
+        unreachable bucket). An empty store is ready — only an absent one is not."""
+        ...
+
     def list(self, prefix: str = "") -> Iterator[ObjectKey]: ...
 
 
@@ -57,8 +66,25 @@ class LocalObjectStore:
     def __init__(self, root: Path) -> None:
         self._root = root
 
+    def _rooted(self) -> Path:
+        """The root, resolved; a root that is not there is a lost volume, never an empty store."""
+        try:
+            return self._root.resolve(strict=True)
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: {self._root} is not available") from e
+
     def _path(self, key: ObjectKey) -> Path:
-        return self._root / key.value
+        """`root/key`, refusing a key that resolves outside the store: a symlinked directory
+        inside the shared tree must never redirect a read, a write or a delete outside it."""
+        root = self._root.resolve()
+        path = root / key.value
+        try:
+            resolved = path.resolve()
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: resolve {key} failed") from e
+        if resolved != root and root not in resolved.parents:
+            raise ValidationError(f"object key {key} resolves outside the store")
+        return path
 
     def put(self, key: ObjectKey, data: bytes) -> ObjectRef:
         path = self._path(key)
@@ -99,6 +125,7 @@ class LocalObjectStore:
         return ObjectRef(key, sha256_hex(data), len(data))
 
     def _read(self, key: ObjectKey) -> bytes:
+        self._rooted()  # a missing volume reads as unreadable, never as a missing artifact
         try:
             return self._path(key).read_bytes()
         except FileNotFoundError:
@@ -115,6 +142,19 @@ class LocalObjectStore:
 
     def exists(self, key: ObjectKey) -> bool:
         return self._path(key).is_file()
+
+    def delete(self, key: ObjectKey) -> None:
+        # Silent on a missing key, like every object store's delete: a pass that lost a race
+        # reports nothing, and a re-run converges instead of failing. A missing root is not a
+        # missing key: a delete that cannot run must not report success.
+        self._rooted()
+        try:
+            self._path(key).unlink(missing_ok=True)
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: delete {key} failed") from e
+
+    def ready(self) -> None:
+        self._rooted()
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:
         start = self._root / prefix
@@ -149,6 +189,12 @@ class InMemoryObjectStore:
 
     def exists(self, key: ObjectKey) -> bool:
         return key in self._blobs
+
+    def delete(self, key: ObjectKey) -> None:
+        self._blobs.pop(key, None)
+
+    def ready(self) -> None:
+        return None
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:
         scope = f"{prefix.rstrip('/')}/" if prefix else ""
