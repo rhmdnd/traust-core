@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import uvicorn
@@ -15,6 +17,7 @@ from traust_core.v1.context import Config, Context
 from traust_core.v1.models.identity import Credential
 from traust_core.v1.providers.model_catalog import RegistryModelCatalog
 from traust_core.v1.rest import server
+from traust_core.v1.services.retention import ArtifactRetention, Pruned, Sweep
 
 REGISTRY = Path(__file__).parents[2] / "fixtures" / "operations" / "model-registry.yaml"
 
@@ -86,6 +89,94 @@ def test_token_refuses_a_server_that_does_not_trust_its_local_issuer(tmp_path: P
 def test_token_needs_an_identity(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         server.main(["--config", str(local(tmp_path)), "token"])
+
+
+def test_sweep_says_so_when_the_config_sets_no_window(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match=r"sets no retention\.artifacts window"):
+        server.main(["--config", str(local(tmp_path)), "sweep"])
+
+
+def test_sweep_prints_what_each_configured_kind_gave_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "traust.yaml"
+    config.write_text(
+        f"home: {tmp_path}\nretention:\n  artifacts:\n    repo-liveness: 7d\n"
+        "    insight-builds: 3d\n"
+    )
+    swept = Sweep(
+        kinds=(
+            Pruned(
+                kind="insight-builds", window=timedelta(days=3), deleted=4, retained=1, unreadable=0
+            ),
+            Pruned(
+                kind="repo-liveness", window=timedelta(days=7), deleted=2, retained=0, unreadable=1
+            ),
+        )
+    )
+    monkeypatch.setattr(Context, "retention", lambda self, uow: _stub(swept))
+
+    server.main(["--config", str(config), "sweep"])
+
+    assert capsys.readouterr().out.splitlines() == [
+        "insight-builds: deleted 4 document(s) older than 3 days, 0:00:00, "
+        "kept 1 still referenced, 0 unreadable",
+        "repo-liveness: deleted 2 document(s) older than 7 days, 0:00:00, "
+        "kept 0 still referenced, 1 unreadable",
+    ]
+
+
+def _stub(swept: Sweep) -> ArtifactRetention:
+    return cast(ArtifactRetention, SimpleNamespace(sweep=lambda **_: swept))
+
+
+def test_sweep_fails_the_command_when_a_kind_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A scheduler reads the exit status: a pass that stopped on a store failure is not success."""
+    config = tmp_path / "traust.yaml"
+    config.write_text(f"home: {tmp_path}\nretention:\n  artifacts:\n    repo-liveness: 7d\n")
+    swept = Sweep(
+        kinds=(
+            Pruned(
+                kind="repo-liveness",
+                window=timedelta(days=7),
+                deleted=3,
+                retained=0,
+                unreadable=0,
+                stopped="RepositoryError",
+            ),
+        )
+    )
+    monkeypatch.setattr(Context, "retention", lambda self, uow: _stub(swept))
+
+    with pytest.raises(SystemExit) as raised:
+        server.main(["--config", str(config), "sweep"])
+
+    assert raised.value.code == 1
+    assert capsys.readouterr().out.strip().endswith("stopped on RepositoryError")
+
+
+def test_sweep_passes_full_through_to_the_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "traust.yaml"
+    config.write_text(f"home: {tmp_path}\nretention:\n  artifacts:\n    repo-liveness: 7d\n")
+    asked: list[bool] = []
+
+    def sweep(*, full: bool = False) -> Sweep:
+        asked.append(full)
+        return Sweep()
+
+    monkeypatch.setattr(
+        Context,
+        "retention",
+        lambda self, uow: cast(ArtifactRetention, SimpleNamespace(sweep=sweep)),
+    )
+
+    server.main(["--config", str(config), "sweep", "--full"])
+
+    assert asked == [True]
 
 
 def test_db_upgrade_plans_reports_and_exits_by_state(

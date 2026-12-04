@@ -121,3 +121,12 @@ def test_latest_imported_document_as_of_uses_the_kind_index(explained: Profile) 
     at = datetime.now(UTC)
     (latest,) = explained(lambda unit: unit.artifacts.latest_imported("code-facts", at))
     fast(latest, "idx_artifact_imported_kind", 5)
+
+
+def test_retention_expired_page_walks_the_time_ordered_kind_index(explained: Profile) -> None:
+    # Retention's candidate page: imported rows of a kind before the cutoff, oldest first,
+    # 500 at a time — the kind index read backwards, never a scan of the kind's history.
+    (expired,) = explained(
+        lambda unit: unit.artifacts.list_imported_before("report", datetime.now(UTC), limit=500)
+    )
+    fast(expired, "idx_artifact_imported_kind", 20)

@@ -26,6 +26,7 @@ from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.sources import RepoInfo, SourceError
 from traust_core.v1.repositories import InMemoryObjectStore
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.repositories.objects import ObjectKey
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     PublishResult,
@@ -807,3 +808,33 @@ def test_concurrent_availability_publication_remerges_without_losing_history(
     else:
         assert saved.status == LivenessStatus.ARCHIVED
         assert saved.observed_at == saved.status_since == concurrent_at
+
+
+def test_a_pruned_liveness_history_does_not_stop_the_next_observation(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    """Retention's window can outlive a stalled cadence: the chain's document is pruned, and the
+    next observation must start a fresh one instead of failing on bytes that are gone."""
+    repository = seed.repository()
+    service = portfolio(uow)
+    row = Liveness(
+        repository_id=repository.id,
+        url=repository.url,
+        status=LivenessStatus.ACTIVE,
+        observed_at=NOW,
+    )
+    published = service.record_liveness(row)
+    STORE.delete(ObjectKey.parse(_uri(uow, published)))
+
+    later = NOW + timedelta(days=1)
+    resumed_service = portfolio(uow, at=later)
+    resumed = resumed_service.record_liveness(row.model_copy(update={"observed_at": later}))
+
+    assert resumed.artifact_id is not None and resumed.artifact_id != published.artifact_id
+    reference = resumed_service.liveness_reference()
+    assert reference.repositories[repository.id].status == LivenessStatus.ACTIVE
+
+
+def _uri(uow: SqlTraustUnitOfWork, published: PublishResult):
+    with uow:
+        return uow.artifacts.get(published.artifact_id).uri

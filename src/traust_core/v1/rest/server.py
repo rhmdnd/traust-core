@@ -16,6 +16,7 @@ from traust_core.v1.context import Config, Context, StoreState
 from traust_core.v1.context.serve import hand_config, hand_role, handed_config, handed_role
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.operations import WorkerId
+from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.rest.roles import Role
 from traust_core.v1.services.reports import ReportWorker
 
@@ -33,6 +34,9 @@ def main(argv: list[str] | None = None) -> None:
     config = Config.from_file(args.config) if args.config else Config()
     if args.command == "token":
         print(_token(config, args.identity, machine=args.machine))
+        return
+    if args.command == "sweep":
+        _sweep(config, full=args.full)
         return
     if args.command == "db":
         raise SystemExit(_db_upgrade(Context(config), args))
@@ -124,6 +128,26 @@ def _worker_app():
     four workers)."""
     path = handed_config()
     return _app(Config.from_file(path) if path else Config(), path, Role(handed_role() or "all"))
+
+
+def _sweep(config: Config, *, full: bool = False) -> None:
+    """The one-shot retention pass: what traust.yaml's windows expire, now. Run it from the
+    scheduler that owns the cadence; nothing in core sweeps on a timer. An exit status is the
+    scheduler's signal: a kind that stopped on a store failure fails the command."""
+    context = Context(config)
+    context.configure_logging()
+    retention = context.retention(context.unit_of_work(SqlTraustUnitOfWork))
+    if retention is None:
+        raise SystemExit("traust.yaml sets no retention.artifacts window: nothing to sweep")
+    swept = retention.sweep(full=full)
+    for pruned in swept.kinds:
+        print(
+            f"{pruned.kind}: deleted {pruned.deleted} document(s) older than {pruned.window}, "
+            f"kept {pruned.retained} still referenced, {pruned.unreadable} unreadable"
+            + ("" if pruned.complete else f", stopped on {pruned.stopped}")
+        )
+    if not swept.complete:
+        raise SystemExit(1)
 
 
 def _rate_card(config_path: Path | None) -> Path | None:
@@ -224,6 +248,14 @@ def _parser() -> argparse.ArgumentParser:
     token = commands.add_parser("token", help="print a token from this server's local issuer")
     token.add_argument("identity", help="a person's email, or a runner's name with --machine")
     token.add_argument("--machine", action="store_true", help="a machine (runner) identity")
+    sweep = commands.add_parser(
+        "sweep", help="delete the artifact bytes traust.yaml's retention windows expire"
+    )
+    sweep.add_argument(
+        "--full",
+        action="store_true",
+        help="walk each kind from its oldest expired row, ignoring where the last pass stopped",
+    )
     db = commands.add_parser("db", help="the store's db-contract channel")
     db_commands = db.add_subparsers(dest="db_command", required=True)
     upgrade = db_commands.add_parser(

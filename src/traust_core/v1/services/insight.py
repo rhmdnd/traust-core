@@ -408,7 +408,6 @@ class InsightService:
         while serving age uses the publication row's database timestamp."""
         if self._builds is None:
             raise ConfigError("insight builds have no artifact store wired")
-        # NEED(artifacts: cadence retention): bound the history of full census observations.
         folded_after = (
             None if self._decisions is None else self._decisions.newest_person_statement()
         )
