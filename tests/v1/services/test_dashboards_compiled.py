@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.dialects import postgresql, sqlite
 
-from traust_core.v1.models.dashboard import DashboardQuery, Dimension, Subject
+from traust_core.v1.models.dashboard import DashboardQuery, Dimension
 from traust_core.v1.repositories.traust.findings.dashboard_facts import _facts_sql
 from traust_core.v1.services.dashboards import DashboardService, catalog
 from traust_core.v1.services.portfolio import PortfolioPolicy, PortfolioService
@@ -107,6 +107,22 @@ def _adversarial() -> list[DashboardQuery]:
             where={"product": ("alpha", "beta")},
             order=({"by": "findings", "desc": True},),
         ),
+        DashboardQuery(
+            subject="work_items",
+            measures=("work_items",),
+            group_by=("status", "repository"),
+            where={"status": _PAYLOADS},
+            order=({"by": "work_items", "desc": True}, {"by": "status"}),
+        ),
+        DashboardQuery(
+            subject="work_items",
+            measures=("work_items",),
+            repository_ids=(uuid4(),),
+            group_by=("repository",),
+        ),
+        DashboardQuery(
+            subject="repositories", measures=("repositories",), repository_ids=(uuid4(),)
+        ),
     ]
 
 
@@ -124,26 +140,28 @@ def _clause(query: DashboardQuery, sql: str) -> str:
     """The part the request produced: everything after the fixed facts CTE."""
     products = Dimension.PRODUCT in (*query.group_by, *query.where)
     scoped = bool(query.repository_ids or query.product_ids or query.team_ids)
-    facts = _facts_sql(Subject.FINDINGS, products, scoped)
-    assert sql.startswith(facts)
-    return sql[len(facts) :]
+    facts = _facts_sql(query.subject, products, scoped)
+    written = re.sub(r"\(?__\[POSTCOMPILE_([A-Za-z0-9_]+)\]\)?", r":\1", sql)
+    assert written.startswith(facts)
+    return written[len(facts) :]
 
 
 def _catalog_tokens(dialect: str) -> set[str]:
     """Every identifier token the catalog can put in a statement, for the dialect."""
-    dimensions, measures = catalog.SERVED[Subject.FINDINGS]
-    expressions = [
-        expression
-        for products in (False, True)
-        for expression in (
-            *catalog.aggregates(tuple(measures), dialect, products=products),
-            *(
-                catalog.order_key(by, desc, dialect, products=products)
-                for by in (*dimensions, *measures)
-                for desc in (False, True)
-            ),
+    expressions = []
+    for dimensions, measures in catalog.SERVED.values():
+        expressions.extend(
+            expression
+            for products in (False, True)
+            for expression in (
+                *catalog.aggregates(tuple(measures), dialect, products=products),
+                *(
+                    catalog.order_key(by, desc, dialect, products=products)
+                    for by in (*dimensions, *measures)
+                    for desc in (False, True)
+                ),
+            )
         )
-    ]
     return {
         token.lower()
         for expression in expressions
@@ -158,7 +176,7 @@ def test_every_identifier_in_the_compiled_statement_comes_from_the_catalog(
     allowed = _catalog_tokens(dialect) | _STRUCTURE
     for query in _adversarial():
         sql = _compiled(query, dialect)
-        clause = re.sub(r"__\[POSTCOMPILE_[A-Za-z0-9_]*\]", " ", _clause(query, sql))
+        clause = re.sub(r":[A-Za-z_][A-Za-z0-9_]*", " ", _clause(query, sql))
         used = {token.lower() for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", clause)}
         unexplained = {token for token in used if token not in allowed}
         assert not unexplained, f"identifiers not in the catalog: {unexplained}"

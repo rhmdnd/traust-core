@@ -58,6 +58,8 @@ CATEGORIES = 40
 # A year of scans (Appendix D: ~250k occurrences): every seeded finding reported once, ten per
 # assessment; half the locations name a line range (with its enclosing function), half a file.
 FINDINGS_PER_ASSESSMENT = 10
+# one work item per effort, two decisions each stepping through the statuses
+WORK_ITEMS = 25_000
 ARTIFACTS_PER_ASSESSMENT = 10
 PACKAGES = 100_000
 ADVISORIES = 50_000
@@ -90,6 +92,7 @@ _FLEET = (
     "PRODUCTS",
     "TEAMS",
     "FINDINGS",
+    "WORK_ITEMS",
     "PACKAGES",
     "ADVISORIES",
     "SBOMS",
@@ -390,6 +393,28 @@ SEED = (
     SELECT id, 'repo-state', 'completed', 'forge', '1',
         now() - interval '1 year' + right(sha, 2)::int * interval '1 day'
     FROM traust.repository_ref WHERE is_default""",
+    f"""INSERT INTO traust.assessment (repository_ref_id, kind, status, assessor, assessor_version,
+        occurred_at, created_at)
+    SELECT ref.id, 'remediation', 'completed', 'skill:remediate', '1',
+        now() - make_interval(hours => g), now() - make_interval(hours => g)
+    FROM generate_series(1, {WORK_ITEMS}) g
+    JOIN (SELECT id, row_number() OVER (ORDER BY id) n FROM traust.repository_ref) ref
+        ON ref.n = 1 + mod(g - 1, {REPOSITORIES * REVISIONS_PER_REPOSITORY})""",
+    """INSERT INTO traust.decision
+        (finding_id, assessment_id, statement_key, validity, reason, actor, occurred_at)
+    SELECT f.id, a.id, 'wi-' || a.n || '-' || f.fingerprint, 'true_positive',
+        (ARRAY['candidate', 'forked', 'patched', 'checks_passed', 'checks_failed',
+            'revalidated_fixed', 'revalidated_still_vulnerable', 'pr_opened', 'merged',
+            'abandoned'])[1 + mod(a.n + f.n, 10)],
+        NULL, a.occurred_at + make_interval(mins => f.n::int)
+    FROM (SELECT a.id, a.occurred_at, ref.repository_id, row_number() OVER (ORDER BY a.id) n
+          FROM traust.assessment a
+          JOIN traust.repository_ref ref ON ref.id = a.repository_ref_id
+          WHERE a.kind = 'remediation') a
+    JOIN (SELECT id, repository_id, fingerprint,
+            row_number() OVER (PARTITION BY repository_id ORDER BY id) n
+          FROM traust.finding WHERE fingerprint_algo = 'v3') f
+        ON f.repository_id = a.repository_id AND f.n <= 2""",
     f"""INSERT INTO traust_ops.feed_snapshot (run_order_id, artifact_id, feed, retrieved_at)
     SELECT o.id, art.id, f.feed, now() - make_interval(days => d)
     FROM unnest(ARRAY[{", ".join(f"'{feed}'" for feed in FEEDS)}]) WITH ORDINALITY f(feed, k)

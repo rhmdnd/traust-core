@@ -10,6 +10,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
 from traust_core.v1.models.dashboard import Subject
+from traust_core.v1.models.remediation import STEP
 
 # The estate join: a repository ships in any number of products (release
 # components name refs), so a finding fans out to one row per product that
@@ -51,10 +52,49 @@ _REVIEW_SELECT = """
         f.current_state AS state, f.current_severity AS severity
 """
 
-_SELECTS = {Subject.FINDINGS: _FINDING_SELECT, Subject.REVIEW_ITEMS: _REVIEW_SELECT}
+# max() keeps the first maximal reason in judgement order, so equal steps rank by it.
+_STEP_CASE = " ".join(
+    ("CASE d.reason", *(f"WHEN '{status}' THEN {step}" for status, step in STEP.items()), "END")
+)
+_REASONS = ", ".join(f"'{status}'" for status in STEP)
+
+_WORK_ITEM_SELECT = """
+    SELECT a.id, rr.repository_id, said.reason AS status
+"""
+_WORK_ITEM_SOURCE = f"""FROM assessment a
+    JOIN repository_ref rr ON rr.id = a.repository_ref_id
+    JOIN (
+        SELECT assessment_id, reason,
+            ROW_NUMBER() OVER (
+                PARTITION BY assessment_id
+                ORDER BY {_STEP_CASE} DESC, occurred_at, created_at, id
+            ) AS rn
+        FROM decision d
+        WHERE d.reason IN ({_REASONS}){{scope}}
+    ) said ON said.assessment_id = a.id AND said.rn = 1
+    WHERE a.kind = 'remediation'"""
+# the grant reaches the ranked decisions: neither engine pushes a predicate through the window
+_WORK_ITEM_SCOPE = """ AND d.assessment_id IN (
+        SELECT s.id FROM assessment s
+        JOIN repository_ref srr ON srr.id = s.repository_ref_id
+        WHERE srr.repository_id IN :work_item_repository_ids
+    )"""
+
+_REPOSITORY_SELECT = """
+    SELECT r.id, r.id AS repository_id
+"""
+
+_SELECTS = {
+    Subject.FINDINGS: _FINDING_SELECT,
+    Subject.REVIEW_ITEMS: _REVIEW_SELECT,
+    Subject.WORK_ITEMS: _WORK_ITEM_SELECT,
+    Subject.REPOSITORIES: _REPOSITORY_SELECT,
+}
 _SOURCES = {
     Subject.FINDINGS: "FROM finding f",
     Subject.REVIEW_ITEMS: "FROM review_item r JOIN finding f ON f.id = r.finding_id",
+    Subject.WORK_ITEMS: _WORK_ITEM_SOURCE,
+    Subject.REPOSITORIES: "FROM repository r",
 }
 
 
@@ -64,6 +104,8 @@ def _facts_sql(subject: Subject, products: bool, scoped: bool = False) -> str:
     it (the caller binds the same repository ids)."""
     select = _SELECTS[subject]
     source = _SOURCES[subject]
+    if subject is Subject.WORK_ITEMS:
+        source = source.format(scope=_WORK_ITEM_SCOPE if scoped else "")
     if products:
         select += ",\n            estate.product AS product"
         source += _ESTATE_JOIN.format(scope=_ESTATE_SCOPE if scoped else "")
@@ -101,6 +143,8 @@ class SqlDashboardFacts:
         if scoped:
             conditions.append("repository_id IN :repository_ids")
             binds["repository_ids"] = [str(identifier) for identifier in repository_ids]
+            if subject is Subject.WORK_ITEMS:
+                binds["work_item_repository_ids"] = list(binds["repository_ids"])
             if products:
                 binds["estate_repository_ids"] = list(binds["repository_ids"])
         for index, (column, values) in enumerate(predicates):
