@@ -148,15 +148,31 @@ def _record_artifact_with_status(
     return known, created
 
 
+def _live_head(objects: ObjectStore, row: Artifact | None) -> Artifact | None:
+    """`row` as the running chain's head only while its bytes are there. Retention leaves a
+    pruned document's row behind, and a tombstone must not hold the successor gate shut: the
+    kind's next document starts a fresh chain instead of failing on bytes that are gone."""
+    if row is None:
+        return None
+    try:
+        objects.stat(ObjectKey.parse(row.uri))
+    except (NotFoundError, ValidationError):
+        return None
+    return row
+
+
 def _record_imported_with_status(
-    uow: AssessmentsUnitOfWork, artifact: Artifact, successor: _Successor | None = None
+    uow: AssessmentsUnitOfWork,
+    artifact: Artifact,
+    successor: _Successor | None = None,
+    head: Callable[[Artifact | None], Artifact | None] | None = None,
 ) -> tuple[Artifact, bool]:
     """Serialize a kind's prior check and time-gated insert; the caller commits."""
     with uow.write():
         uow.artifacts.lock_imported(artifact.kind)
         latest = uow.artifacts.latest_imported(artifact.kind)
         if successor is not None:
-            successor.require_latest(artifact.kind, latest)
+            successor.require_latest(artifact.kind, latest if head is None else head(latest))
         row, created = _record_artifact_with_status(uow, artifact)
         if successor is not None:
             successor.require_newest(artifact.kind, row, latest, created)
@@ -167,6 +183,32 @@ def stored_bytes(objects: ObjectStore, row: Artifact) -> bytes:
     """An artifact row's bytes, checked against the digest it was recorded with."""
     ref = objects.stat(ObjectKey.parse(row.uri))
     return objects.get(replace(ref, sha256=row.digest))
+
+
+class ArtifactLane:
+    """The artifact lane's rows on the caller's uow, as a retention window asks about them."""
+
+    def __init__(self, uow: AssessmentsUnitOfWork) -> None:
+        self._uow = uow
+
+    def expired(
+        self,
+        kind: str,
+        cutoff: datetime,
+        *,
+        limit: int,
+        after: tuple[datetime, UUID] | None = None,
+    ) -> list[Artifact]:
+        """The kind's imported documents published before `cutoff`, oldest first, keyset-paged
+        by `(created_at, id)`."""
+        with self._uow as uow:
+            return uow.artifacts.list_imported_before(kind, cutoff, limit=limit, after=after)
+
+    def kept(self, kind: str, cutoff: datetime) -> set[str]:
+        """The uris of the kind's rows a pass must not remove: assessment-held, or not yet
+        expired."""
+        with self._uow as uow:
+            return uow.artifacts.uris_kept(kind, cutoff)
 
 
 class AssessmentLog:
@@ -667,6 +709,7 @@ class ArtifactPublisher:
                 uow,
                 Artifact(digest=primary.sha256, kind=artifact.schema, uri=str(primary.key)),
                 successor,
+                None if successor is None else lambda row: _live_head(self._objects, row),
             )
             uow.commit()
         assert row.id is not None
@@ -763,13 +806,23 @@ class ArtifactPublisher:
     def latest_imported(
         self, artifact: type[A], as_of: datetime | None = None
     ) -> Imported[A] | None:
-        """The newest imported document with its id, the `prior` for publish_successor."""
+        """The newest imported document with its id, the `prior` for publish_successor; None
+        when the kind holds none, or when retention pruned the bytes of the newest one."""
         with self._uow as uow:
             row = uow.artifacts.latest_imported(artifact.schema, as_of)
         if row is None:
             return None
         assert row.id is not None
-        return Imported(row.id, self._read(row, artifact))
+        try:
+            document = self._read(row, artifact)
+        except NotFoundError:
+            # The row is the tombstone of a pruned document, not a document: the kind reads as
+            # absent, so its next publication starts a fresh chain instead of failing forever.
+            log.warning(
+                "artifact %s (%s): bytes pruned, the document reads as absent", row.id, row.kind
+            )
+            return None
+        return Imported(row.id, document)
 
     def find(self, digest: str) -> Artifact | None:
         """The published row of these bytes, None when they were never published."""

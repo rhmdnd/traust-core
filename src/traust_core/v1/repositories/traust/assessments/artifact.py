@@ -54,6 +54,18 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         """Imported documents of a kind, newest first."""
         ...
 
+    def list_imported_before(
+        self, kind: str, before: datetime, *, limit: int, after: tuple[datetime, UUID] | None = None
+    ) -> list[Artifact]:
+        """Imported documents of a kind published before `before`, oldest first (retention's
+        candidates, keyset-paged by `(created_at, id)`)."""
+        ...
+
+    def uris_kept(self, kind: str, since: datetime) -> set[str]:
+        """The `uri`s of a kind's rows that retention would not remove: every assessment-held
+        row (never pruned) and every row published at or after `since`."""
+        ...
+
     def list_for_assessment(
         self,
         assessment_id: UUID,
@@ -158,6 +170,27 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         )
         rows = self._execute(f"list imported {kind}", stmt).mappings()
         return [self._to_record(r) for r in rows]
+
+    def list_imported_before(
+        self, kind: str, before: datetime, *, limit: int, after: tuple[datetime, UUID] | None = None
+    ) -> list[Artifact]:
+        c = self.table.c
+        return self._page(
+            f"list imported {kind} before {before}",
+            c.assessment_id.is_(None),
+            c.kind == kind,
+            c.created_at < before,
+            limit=limit,
+            after=after,
+            oldest_first=True,
+        )
+
+    def uris_kept(self, kind: str, since: datetime) -> set[str]:
+        c = self.table.c
+        kept = sa.or_(c.assessment_id.is_not(None), c.created_at >= since)
+        # No DISTINCT: the caller builds a set, and the sort it forces costs seconds at volume.
+        stmt = sa.select(c.uri).where(c.kind == kind, kept)
+        return set(self._execute(f"uris kept for {kind}", stmt).scalars())
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""

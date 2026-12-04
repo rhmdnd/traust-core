@@ -25,6 +25,7 @@ SERVICE_SECTION = {
     "onboarding": "traust.inventory",
     "assessment": "traust.assessments",
     "artifact_publishing": "traust.assessments",
+    "retention": "traust.assessments",
     "code_facts": "traust.assessments",
     "pqc": "traust.assessments",
     "compliance": "traust.assessments",
