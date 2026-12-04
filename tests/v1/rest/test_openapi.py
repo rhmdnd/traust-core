@@ -74,6 +74,7 @@ def test_every_operation_carries_exactly_one_serving_role(client: TestClient) ->
     ("method", "path", "role"),
     [
         ("get", "/v1/healthz", "every"),  # health and identity serve in every role
+        ("get", "/v1/readyz", "every"),
         ("get", "/v1/whoami", "every"),
         ("get", "/v1/repositories/{repository_id}/findings", "query"),
         ("post", "/v1/dashboards:query", "query"),

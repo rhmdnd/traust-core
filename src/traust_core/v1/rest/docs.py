@@ -26,7 +26,7 @@ generated from it.
 """
 
 TAGS: list[dict[str, str]] = [
-    {"name": "health", "description": "Liveness; no authentication."},
+    {"name": "health", "description": "Liveness and readiness; no authentication."},
     {"name": "identity", "description": "The verified caller (`whoami`)."},
     {
         "name": "ops",

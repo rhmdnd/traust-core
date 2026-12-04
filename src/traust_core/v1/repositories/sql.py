@@ -373,3 +373,11 @@ class SqlRepository:
             raise RepositoryError(
                 f"{name}: database operation failed", operation=f"{name}.execute"
             ) from e
+
+
+def database_answers(engine: Engine) -> None:
+    """The readiness probe's database check: SELECT 1 against the engine; raises on any
+    failure. Lives here (not in the REST layer) so rest never imports sqlalchemy, and
+    not a repository of its own — a probe, not a table."""
+    with engine.connect() as conn:
+        conn.execute(sa.text("SELECT 1"))

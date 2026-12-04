@@ -24,7 +24,7 @@ _OPS_PREFIXES = ("/v1/orders", "/v1/preflight")
 # POSTs that read: a query body too large or too structured for a query string
 _READ_POSTS = frozenset({"/v1/dashboards:query", "/v1/repositories:resolve", "/v1/onboarding/plan"})
 _READ_METHODS = frozenset({"GET", "HEAD"})
-_EVERY_ROLE = ("/v1/healthz", "/v1/whoami")
+_EVERY_ROLE = ("/v1/healthz", "/v1/readyz", "/v1/whoami")
 
 
 def role_of(path: str, methods: set[str]) -> Role:
