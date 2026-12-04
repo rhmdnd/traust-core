@@ -115,7 +115,7 @@ def require(
         raise ValidationError(
             f"the {subject} subject does not measure {', '.join(map(str, unknown))}"
         )
-    if Measure.CVSS_SUM in measures and Dimension.PRODUCT in (*dimensions, *where):
+    if Measure.CVSS_SUM in (*measures, *order) and Dimension.PRODUCT in (*dimensions, *where):
         # the product join repeats a finding once per shipping product
         raise ValidationError("cvss_sum does not combine with the product dimension")
     unknown = [d for d in where if d not in served_dims]

@@ -16,7 +16,7 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ValidationError
-from traust_core.v1.models.dashboard import DashboardQuery, Subject
+from traust_core.v1.models.dashboard import DashboardOrder, DashboardQuery, Measure, Subject
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.traust.findings.dashboard_facts import _facts_sql
@@ -334,10 +334,21 @@ def test_a_product_filter_counts_a_shared_repository_once(backend: str, tmp_path
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
-@pytest.mark.parametrize("shape", [{"group_by": ("product",)}, {"where": {"product": ("alpha",)}}])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        {"measures": ("cvss_sum",), "group_by": ("product",)},
+        {"measures": ("cvss_sum",), "where": {"product": ("alpha",)}},
+        {
+            "measures": ("findings",),
+            "group_by": ("product",),
+            "order": (DashboardOrder(by=Measure.CVSS_SUM),),
+        },
+    ],
+)
 def test_cvss_sum_refuses_the_product_dimension(backend: str, tmp_path, shape: dict) -> None:
     with contract_db(backend, tmp_path) as engine, pytest.raises(ValidationError):
-        _service(engine).query(DashboardQuery(subject="findings", measures=("cvss_sum",), **shape))
+        _service(engine).query(DashboardQuery(subject="findings", **shape))
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
