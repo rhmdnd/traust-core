@@ -16,6 +16,7 @@ from traust_core.v1.models.artifacts import (
     ReportArtifact,
     ThreatModelArtifact,
     TriageArtifact,
+    wrap,
 )
 from traust_core.v1.models.assessment import AtlasCatalog, AttackCatalog
 from traust_core.v1.providers.clock import Clock, SystemClock
@@ -23,6 +24,7 @@ from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.providers.sources import WorkspaceFiles
 from traust_core.v1.rendering import HtmlRenderer, MarkdownRenderer
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
+from traust_core.v1.services.findings import challenge
 from traust_core.v1.services.insight import SarifExport, TriageView
 from traust_core.v1.services.ledger import LedgerService
 from traust_core.v1.services.lint import Lint, LintContext, LintReport
@@ -38,6 +40,13 @@ from traust_core.v1.services.reporting.threat_model import (
     lost_sections,
     render_threat_model,
 )
+
+# producer -> (the evidence kinds it may cite, its challenged-vector definition in the contract)
+_PRODUCERS: dict[str, tuple[frozenset[str], str]] = {
+    "triage": (challenge.TRIAGE_EVIDENCE, "triage_challenged_vector"),
+    "validation": (challenge.VALIDATION_EVIDENCE, "validation_challenged_vector"),
+    "fuzz": (challenge.FUZZ_EVIDENCE, "fuzz_challenged_vector"),
+}
 
 
 class ReportingService:
@@ -70,6 +79,55 @@ class ReportingService:
         except DocumentError as e:
             return tuple(e.issues)
         return ()
+
+    def challenged_vector(
+        self, producer: str, current: str, advisory: bool, metrics: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """The contract's challenged-vector block for these cited changes to `current`, the
+        vector the finding stands at (the selected authority's for an advisory-backed finding,
+        else the finding's own); `ValidationError` when Core wouldn't admit it."""
+        if producer not in _PRODUCERS:
+            raise ValidationError(
+                f"unknown producer {producer!r}: one of {', '.join(sorted(_PRODUCERS))}"
+            )
+        kinds, definition = _PRODUCERS[producer]
+        if not isinstance(current, str) or (base := challenge.Vector.parse(current)) is None:
+            raise ValidationError("the finding has no CVSS vector to challenge")
+        if not isinstance(metrics, list) or not metrics:
+            raise ValidationError("no changed metric: nothing to propose")
+        proposed = dict(base.metrics)
+        for entry in metrics:
+            if not isinstance(entry, dict):
+                raise ValidationError("each changed metric is an object")
+            name, value = entry.get("metric"), entry.get("value")
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise ValidationError("each changed metric names its metric and value")
+            proposed[name] = value
+        block = {"vector": str(challenge.Vector(base.prefix, proposed)), "metrics": metrics}
+        try:
+            # the producer's own definition: its evidence kinds, no score, no band, no other field
+            contracts.validate(f"triage#/$defs/{definition}", block)
+            challenge.admit(
+                # the contract's own view of the block, as Core reads a recorded document
+                wrap(
+                    contracts.resolve("triage", {"$ref": f"#/$defs/{definition}"}),
+                    block,
+                    definition,
+                ),
+                current=current,
+                advisory=advisory,
+                kinds=kinds,
+                verified=lambda evidence: True,  # binding is Core's check at recording
+            )
+        except ValueError as refused:  # DocumentError and ChallengeRefused are ValidationErrors
+            raise ValidationError(str(refused)) from refused
+        if producer == "fuzz":
+            cited = {(e["crasher"], e["sha256"]) for m in metrics for e in m["evidence"]}
+            if len(cited) != 1:
+                raise ValidationError(
+                    "a crash's challenge cites that one crasher's reproducer, nothing else"
+                )
+        return block
 
     def validate_reports(
         self,
