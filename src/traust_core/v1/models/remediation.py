@@ -256,7 +256,7 @@ class Fork(Model):
 
 
 # Forward-only: a retry after a failed attempt is a new work item.
-_STEP = {
+STEP = {
     "candidate": 0,
     "forked": 1,
     "patched": 2,
@@ -291,7 +291,7 @@ _RESOLUTION: dict[str, str | None] = {
 
 def furthest(statuses: Iterable[str]) -> RemediationStatus:
     """Where a work item stands: steps only move forward, so the furthest one said."""
-    return RemediationStatus(max(statuses, key=_STEP.__getitem__))
+    return RemediationStatus(max(statuses, key=STEP.__getitem__))
 
 
 def resolution_for(status: RemediationStatus) -> DispositionResolution | None:
@@ -331,7 +331,7 @@ class WorkItem(Model):
         if (
             self.status in _FINAL
             or (self.status in OVER and status not in OVER)
-            or (status != RemediationStatus.ABANDONED and _STEP[status] <= _STEP[self.status])
+            or (status != RemediationStatus.ABANDONED and STEP[status] <= STEP[self.status])
         ):
             raise ConflictError(
                 f"work item {self.work_item_id}: {self.status} can't move to {status}"
@@ -415,12 +415,14 @@ class RemediationItem(Model):
 
 
 class RemediationInput(SkillInput):
-    """What the skill patches: the work item, its findings, where to push."""
+    """What the skill patches: the work item, its findings, where to push, and the machine
+    identity the fix commit is authored under."""
 
     work_item: WorkItem
     items: tuple[RemediationItem, ...]
     fork: Fork
     fix_branch: str
+    committer: str
 
 
 class CheckOutcome(StrEnum):
@@ -1015,4 +1017,4 @@ class VerifySweep(Model):
 
 def regression_candidates(doc: Any, repository_id: UUID) -> list[FindingCandidate]:
     """The new vulnerabilities a verification found, for intake as findings of its own."""
-    return FindingCandidate.of_report(doc.regressions, repository_id)
+    return FindingCandidate.of_regressions(doc.regressions, repository_id)

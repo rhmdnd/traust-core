@@ -34,6 +34,7 @@ from traust_core.v1.models.findings import (
     Cwe,
     Decision,
     DecisionApprover,
+    DecisionDivergence,
     Finding,
     FindingCwe,
     FindingExternalRef,
@@ -286,7 +287,13 @@ class Seed:
     def occurrence(
         self, finding: Finding | None = None, assessment: Assessment | None = None, **kw: Any
     ) -> Occurrence:
-        return self._add("occurrence", self.new_occurrence(finding, assessment, **kw))
+        # a write door, like intake: the finding's current answer follows its newest report
+        from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
+        from traust_core.v1.services.findings.state_history import restamp
+
+        occurrence = self._add("occurrence", self.new_occurrence(finding, assessment, **kw))
+        restamp(self.uow, RatingPolicy(RatingConfig()), occurrence.finding_id)
+        return occurrence
 
     def new_location(self, occurrence: Occurrence | None = None, **kw: Any) -> Location:
         values = {
@@ -367,7 +374,13 @@ class Seed:
         return Decision(**{**values, **kw})
 
     def decision(self, finding: Finding | None = None, **kw: Any) -> Decision:
-        return self._add("decision", self.new_decision(finding, **kw))
+        # the seed is a write door: stamp the fold the production doors stamp, so a
+        # seeded decision reads the same through the projection as through the fold
+        from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
+        from traust_core.v1.services.findings.state_history import stamp
+
+        draft = stamp(self.new_decision(finding, **kw), self.uow, RatingPolicy(RatingConfig()))
+        return self._add("decision", draft)
 
     def new_decision_approver(
         self, decision: Decision | None = None, **kw: Any
@@ -380,6 +393,21 @@ class Seed:
 
     def decision_approver(self, decision: Decision | None = None, **kw: Any) -> DecisionApprover:
         return self._add("decision_approver", self.new_decision_approver(decision, **kw))
+
+    def new_decision_divergence(
+        self, decision: Decision | None = None, **kw: Any
+    ) -> DecisionDivergence:
+        values = {
+            "decision_id": saved_id(decision or self.decision()),
+            "metric": f"M{self._next()}",
+            "reason": "commit_mismatch",
+        }
+        return DecisionDivergence(**{**values, **kw})
+
+    def decision_divergence(
+        self, decision: Decision | None = None, **kw: Any
+    ) -> DecisionDivergence:
+        return self._add("decision_divergence", self.new_decision_divergence(decision, **kw))
 
     def new_review_item(self, finding: Finding | None = None, **kw: Any) -> ReviewItem:
         values = {"finding_id": saved_id(finding or self.finding()), "status": "pending"}

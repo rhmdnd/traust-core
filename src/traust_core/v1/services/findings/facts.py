@@ -4,13 +4,17 @@ from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from traust_core.v1.models.assessment import Assessment
 from traust_core.v1.models.common import RecordBudget
+from traust_core.v1.models.cvss import CvssScore
 from traust_core.v1.models.findings import (
     Decision,
+    DecisionDivergence,
     Disposition,
+    DroppedMetric,
     Finding,
     FindingLabel,
     Occurrence,
@@ -19,8 +23,12 @@ from traust_core.v1.models.inventory import RepositoryRef, default_line, ref_lin
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
+from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.claims import ApprovedClaim, approved_claims_for
 from traust_core.v1.services.portfolio import Inventory
+
+if TYPE_CHECKING:
+    from traust_core.v1.services.exposure import AdvisoryCvssReader
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,8 +42,12 @@ class FindingFacts:
     cwes: Mapping[UUID, Sequence[str]]
     labels: Mapping[UUID, Sequence[FindingLabel]]
     assessments: Mapping[UUID, Assessment]
-    lines: Mapping[UUID, bool]
+    lines: Mapping[UUID | None, bool]
     claims: Mapping[UUID, Sequence[ApprovedClaim]] = field(default_factory=dict)
+    # every authority's scores by the advisory a finding names: today's, whatever `until` is
+    authority: Mapping[UUID, Sequence[CvssScore]] = field(default_factory=dict)
+    # what re-applications (D18) dropped, each prior value read from the admitting vector
+    dropped: Mapping[UUID, Sequence[DroppedMetric]] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -48,6 +60,7 @@ class FindingFacts:
         read_budget: RecordBudget | None = None,
         objects: ObjectStore | None = None,
         census: bool = False,
+        cvss: AdvisoryCvssReader | None = None,
     ) -> FindingFacts:
         """Decisions made after `until` are left out; every occurrence is kept. A census
         load leaves the cwes unread — counting views never read them."""
@@ -81,6 +94,26 @@ class FindingFacts:
         labels: defaultdict[UUID, list[FindingLabel]] = defaultdict(list)
         for fl in uow.finding_labels.list_for_findings(ids, read_budget=read_budget) if ids else ():
             labels[fl.finding_id].append(fl)
+        reapplications = {
+            d.id: d
+            for ds in decisions.values()
+            for d in ds
+            if d.id and d.challenged_cvss_vector and d.actor == challenged.REAPPLIER
+        }
+        rows: defaultdict[UUID, list[DecisionDivergence]] = defaultdict(list)
+        for row in uow.decision_divergences.list_for_decisions(
+            reapplications, read_budget=read_budget
+        ):
+            assert row.decision_id is not None
+            rows[row.decision_id].append(row)
+        dropped = {
+            decision_id: challenged.diverged(
+                reapplications[decision_id],
+                decisions[reapplications[decision_id].finding_id],
+                found,
+            )
+            for decision_id, found in rows.items()
+        }
         return cls(
             lines=decision_lines(
                 [d for ds in decisions.values() for d in ds],
@@ -109,7 +142,20 @@ class FindingFacts:
                 if objects is not None and (claimed := [f for f in findings if f.id in corrected])
                 else {}
             ),
+            authority=(
+                cvss.read(uow, {f.advisory_id for f in findings if f.advisory_id}).scores
+                if cvss is not None
+                else {}
+            ),
+            dropped=dropped,
         )
+
+    def dropped_metrics(self, disposition: Disposition | None) -> Sequence[DroppedMetric]:
+        """What the re-application holding the finding's challenged vector dropped (D18)."""
+        challenge = disposition.challenge if disposition is not None else None
+        if challenge is None or challenge.decision_id is None:
+            return ()
+        return self.dropped.get(challenge.decision_id, ())
 
     def reported_by(self, finding_id: UUID, as_of: datetime | None) -> list[Occurrence]:
         """The finding's occurrences in assessment order, those assessed after `as_of` left out."""
@@ -137,7 +183,7 @@ class FindingFacts:
             for decision in self.decided_by(finding_id, as_of)
             if any(
                 getattr(decision, field) is not None
-                for field in ("validity", "severity", "resolution")
+                for field in ("validity", "severity", "resolution", "challenged_cvss_vector")
             )
         ]
         return Disposition.fold(finding_id, said, self.lines) if said else None
@@ -149,9 +195,10 @@ def decision_lines(
     baselines: Mapping[UUID, Assessment],
     refs: Sequence[RepositoryRef],
     repository_ref_id: UUID | None = None,
-) -> dict[UUID, bool]:
+) -> dict[UUID | None, bool]:
     """Assessments are ref-bound; unscoped human statements remain line-free.
-    Without an observed default branch, default-line reads cannot split a repository's refs."""
+    Without an observed default branch, default-line reads cannot split a repository's refs.
+    The one unsaved decision a stamp folds keys its line by None."""
     if repository_ref_id is None:
         observed = {r.repository_id for r in refs if r.is_default}
         refs = [r for r in refs if r.repository_id in observed]
@@ -167,10 +214,9 @@ def decision_lines(
         if judged is not None and judged.baseline_assessment_id is not None:
             judged = baselines[judged.baseline_assessment_id]
         ref = judged.repository_ref_id if judged is not None else d.repository_ref_id
-        if (
-            d.id is not None
-            and ref is not None
-            and (ref in on or ref in named or (judged is not None and ref in recorded))
-        ):
+        qualifies = ref is not None and (
+            ref in on or ref in named or (judged is not None and ref in recorded)
+        )
+        if qualifies:
             lines[d.id] = ref in on
     return lines

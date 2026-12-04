@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any, Generic, Protocol, TypeVar
 from uuid import UUID
@@ -24,6 +24,7 @@ from traust_core.v1.models.artifacts import (
     ARTIFACT_FOR_SCHEMA,
     ArtifactDocument,
     RemediationArtifact,
+    ReportArtifact,
 )
 from traust_core.v1.models.assessment import Artifact, Assessment, CensusAssessment
 from traust_core.v1.models.base import Dto
@@ -236,6 +237,21 @@ class AssessmentLog:
         with self._uow as uow:
             return uow.artifacts.get(artifact_id)
 
+    def imported(self, digest: str) -> Artifact | None:
+        """An artifact no assessment produced, by digest: identical bytes are one row."""
+        with self._uow as uow:
+            return uow.artifacts.find(None, digest)
+
+    def keep_imported(self, artifact: Artifact) -> Artifact:
+        """Record an artifact no assessment produced; the same digest returns its row."""
+        with self._uow as uow:
+            return uow.artifacts.get_or_add(artifact)
+
+    def serialize_imported(self, stream: str) -> None:
+        """Serialize writers of one imported stream inside the caller's write transaction."""
+        with self._uow as uow:
+            uow.artifacts.lock_imported(stream)
+
     def list_artifacts(self, assessment_id: UUID, kind: str | None = None) -> list[Artifact]:
         """The assessment's documents, oldest first; an unknown assessment is a 404,
         never an empty listing (the door's semantics, not the query's)."""
@@ -349,6 +365,70 @@ class AssessmentLog:
                     held.setdefault(row.assessment_id, []).append(row)
         return [(a, row) for a in ordered for row in held.get(a.id, ())]
 
+    def recorded_order(
+        self,
+        order_id: UUID,
+        kind: str,
+        repository_ref_id: UUID,
+        doc: ArtifactDocument,
+        *,
+        baseline_id: UUID | None = None,
+    ) -> tuple[Assessment, Artifact] | None:
+        """The order's exact authored or triage result; the write decision requires its lock."""
+        with self._uow as uow:
+            rows = uow.assessments.list_for_run_order(order_id)
+            if not rows:
+                return None
+            if len(rows) != 1:
+                raise IntegrityError(f"order {order_id} already has multiple assessments")
+            (row,) = rows
+            if (row.kind, row.repository_ref_id, row.baseline_assessment_id) != (
+                kind,
+                repository_ref_id,
+                baseline_id,
+            ):
+                raise ConflictError(f"order {order_id} already recorded a different subject")
+            assert row.id is not None
+            reports = uow.artifacts.list_for_assessment(row.id, kind=doc.schema)
+            if len(reports) != 1:
+                raise IntegrityError(f"assessment {row.id} does not hold exactly one {doc.schema}")
+            (report,) = reports
+            if report.digest != sha256_hex(doc.payload):
+                raise ConflictError(f"order {order_id} already recorded different bytes")
+            return row, report
+
+    def recorded_order_subject(
+        self,
+        order_id: UUID,
+        kind: str,
+        repository_ref_id: UUID,
+        doc: ArtifactDocument,
+        *,
+        baseline_id: UUID,
+    ) -> tuple[Assessment, Artifact] | None:
+        """The order's exact result for one subject, for a door that records one assessment per
+        subject on one order (validation, per source): `recorded_order` narrowed to it."""
+        with self._uow as uow:
+            rows = [
+                row
+                for row in uow.assessments.list_for_run_order(order_id)
+                if (row.kind, row.repository_ref_id, row.baseline_assessment_id)
+                == (kind, repository_ref_id, baseline_id)
+            ]
+            if not rows:
+                return None
+            if len(rows) != 1:
+                raise IntegrityError(f"order {order_id} already has multiple {kind} assessments")
+            (row,) = rows
+            assert row.id is not None
+            reports = uow.artifacts.list_for_assessment(row.id, kind=doc.schema)
+            if len(reports) != 1:
+                raise IntegrityError(f"assessment {row.id} does not hold exactly one {doc.schema}")
+            (report,) = reports
+            if report.digest != sha256_hex(doc.payload):
+                raise ConflictError(f"order {order_id} already recorded different bytes")
+            return row, report
+
     def find_recorded(
         self,
         repository_ref_ids: Iterable[UUID],
@@ -424,6 +504,39 @@ class AssessmentLog:
 class Imported(Generic[A]):
     artifact_id: UUID
     document: A
+
+
+_EPOCH = datetime.min.replace(tzinfo=UTC)
+
+
+class AssessmentReports:
+    """The report document an assessment holds: the one reader the report doors share."""
+
+    def __init__(self, log: AssessmentLog, publisher: ArtifactPublisher) -> None:
+        self._log = log
+        self._publisher = publisher
+
+    def report(self, assessment_id: UUID) -> ReportArtifact | None:
+        audit = self._log.get(assessment_id)
+        for _, row in self._log.documents([audit], [ReportArtifact.schema]):
+            assert row.id is not None
+            return self._publisher.read(row.id, ReportArtifact)
+        return None
+
+    def held(self, assessments: Iterable[Assessment]) -> list[tuple[Assessment, Artifact]]:
+        """Every report artifact the assessments hold, listed by one batched query and read
+        by nothing until `read`: newest assessment first and, within one assessment, its
+        newest artifact first. An assessment holding no report contributes no entry."""
+        rows = self._log.documents(assessments, [ReportArtifact.schema])
+        rank: dict[UUID | None, int] = {}
+        for assessment, _ in rows:
+            rank.setdefault(assessment.id, len(rank))
+        newest_first = sorted(rows, key=lambda pair: pair[1].created_at or _EPOCH, reverse=True)
+        return sorted(newest_first, key=lambda pair: rank[pair[0].id])
+
+    def read(self, artifact: Artifact) -> ReportArtifact:
+        assert artifact.id is not None
+        return self._publisher.read(artifact.id, ReportArtifact)
 
 
 class PublishResult(Dto):
@@ -668,6 +781,10 @@ class ArtifactPublisher:
     def payload(self, artifact_id: UUID) -> bytes:
         """The recorded bytes, including companions without an artifact schema."""
         return stored_bytes(self._objects, self.metadata(artifact_id))
+
+    def payload_of(self, row: Artifact) -> bytes:
+        """The recorded bytes of an artifact row already read: the batched `payload`."""
+        return stored_bytes(self._objects, row)
 
     def read(
         self, artifact_id: UUID, artifact: type[A], *, read_budget: RecordBudget | None = None

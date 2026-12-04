@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -13,15 +14,16 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
 from tests.v1.services.test_assessment_record import authored_report
 from traust_core.v1.context import Config, Context
-from traust_core.v1.errors import ValidationError
+from traust_core.v1.errors import ValidationError, ViewContractError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.findings import FindingState
-from traust_core.v1.models.insight import ContainerFindings, ViewFilter, ViewName
+from traust_core.v1.models.insight import ContainerFindings, FindingTally, ViewFilter, ViewName
 from traust_core.v1.models.vocabulary import SourceType
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services import insight as insight_module
 
 DAY = timedelta(days=1)
 
@@ -66,6 +68,45 @@ def record_container(
     )
     assert saved.id is not None
     return saved.id
+
+
+def test_the_container_rows_cvss_describes_its_own_occurrence(
+    context: Context, engine: Engine
+) -> None:
+    """The row shows the container family's occurrence, so its cvss block must describe
+    that occurrence — not the repository-wide latest a plain view would fold. A later
+    source-code report scoring the finding 9.8 must not reach the container row's chain."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = seed.repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    # findings[0] is the report's scored one: cvss 8.1, a high band
+    container = record_container(
+        context, ref.id, "registry.example:5000/apps/widget@sha256:aaa", 0, (0,)
+    )
+    (finding_id,) = {
+        o.finding_id for o in context.services().findings.occurrences(assessment_id=container)
+    }
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        later = seed.assessment(ref, kind="secure-code", occurred_at=T0 + 4 * DAY)
+        seed.occurrence(
+            uow.findings.get(finding_id),
+            later,
+            severity="critical",
+            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            cvss_score=Decimal("9.8"),
+        )
+        uow.commit()
+    scope = ViewFilter(assessment_id=container, report_stem="widget-container-audit")
+    model = context.services().insight.build(ViewName.CONTAINER_FINDINGS, scope)
+    assert isinstance(model, ContainerFindings)
+    (row,) = model.findings
+    assert row.view.occurrence.assessment_id == container
+    assert row.view.cvss is not None
+    assert (row.view.cvss.score, row.view.cvss.severity) == (Decimal("8.1"), "high")
+    assert row.view.effective_severity == "high"  # the container occurrence's band
 
 
 def test_container_population_is_cumulative_image_scoped_and_decision_driven(
@@ -125,6 +166,11 @@ def test_container_population_is_cumulative_image_scoped_and_decision_driven(
     assert all(not row.history for row in before_decision.findings)
     payload = json.loads(model.model_dump_json())
     assert {row["view"]["finding"]["id"] for row in payload["findings"]} == set(map(str, by_id))
+    # the container fold carries no report prose: the contract's finding_view states none
+    assert all(
+        "evidence" not in row["view"] and "remediation" not in row["view"]
+        for row in payload["findings"]
+    )
     report = context.services().insight.report(ViewName.CONTAINER_FINDINGS, scope)
     table = next(section.table for section in report.sections if section.heading == "Findings")
     assert {row[0]: row[3] for row in table.rows} == {
@@ -209,3 +255,18 @@ def test_container_image_provenance_is_literal_in_published_report_bodies(
     assert "\n## forged" not in published.markdown
     stored = context.services().assessment.report(assessment_id)
     assert stored is not None and stored.metadata.repository == image + "@sha256:aaa"
+
+
+def test_container_findings_outside_their_contract_are_refused_by_the_build(
+    context: Context, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = Seed(uow).repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    anchor = record_container(context, ref.id, "registry.example:5000/apps/widget@sha256:aaa", 0)
+    monkeypatch.setattr(insight_module, "_tally", lambda views: FindingTally(hardening=-1))
+    scope = ViewFilter(assessment_id=anchor, report_stem="widget-container-audit")
+    with pytest.raises(ViewContractError) as error:
+        context.services().insight.build(ViewName.CONTAINER_FINDINGS, scope)
+    assert "total/hardening" in {issue.path for issue in error.value.issues}

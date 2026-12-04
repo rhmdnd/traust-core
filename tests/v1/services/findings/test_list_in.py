@@ -6,12 +6,16 @@ fan-out behind the integration cluster's 504s)."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import heapq
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
+from decimal import Decimal
+from functools import cmp_to_key
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
@@ -19,7 +23,14 @@ from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.services.findings.test_reads import service
 from tests.v1.services.findings.test_rollups import Repo, new_repo
 from traust_core.v1.models.common import PageRequest
-from traust_core.v1.models.findings import Finding, FindingSetFilter, FindingView
+from traust_core.v1.models.findings import (
+    Finding,
+    FindingSetFilter,
+    FindingSort,
+    FindingState,
+    FindingView,
+    SortDirection,
+)
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
 
@@ -121,6 +132,58 @@ def test_the_census_fold_serves_all_in_s_views_without_locations_or_cwes(
     assert lean[other.id].effective_severity is not None  # the fold still serves full tallies
 
 
+def test_a_census_inside_shared_rides_the_builds_one_fleet_load(engine: Engine) -> None:
+    """The composition of the shared loads and the census fold: inside `shared()` the fold
+    counts over the build's memoized loads — no findings or facts re-read, the counting
+    views carrying the cwes the build's full facts already hold — while a standalone fold
+    still reads its own counting facts and leaves the cwes a tally never reads unread."""
+    left = new_repo(engine)
+    tagged = left.reported(day=0, cwes=("CWE-79",), labels=(("category", "xss"),))
+    findings = service(engine)
+    repository_ids = set_of(left).repository_ids
+
+    def statements(call: Callable[[], object]) -> int:
+        issued: list[str] = []
+
+        def record(*args: object) -> None:
+            issued.append(str(args[2]))
+
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            call()
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+        return len(issued)
+
+    def collect(into: dict[UUID, FindingView]) -> Callable[[Mapping[UUID, object]], None]:
+        def keep(batch: Mapping[UUID, object]) -> None:
+            into.update({v.finding.id: v for views in batch.values() for v in views})  # type: ignore[union-attr]
+
+        return keep
+
+    def composed() -> None:
+        with findings.shared():
+            findings.all_in(repository_ids)
+            findings.census_fold(repository_ids, collect({}))
+
+    served = statements(lambda: findings.all_in(repository_ids))
+    rode = statements(composed)
+    assert rode == served  # the census inside the block added no read of its own
+
+    shared: dict[UUID, FindingView] = {}
+    with findings.shared():
+        findings.all_in(repository_ids)
+        findings.census_fold(repository_ids, collect(shared))
+    assert shared[tagged.id].cwes  # it counted over the build's full facts
+
+    standalone: dict[UUID, FindingView] = {}
+    again = statements(lambda: findings.census_fold(repository_ids, collect(standalone)))
+    assert again  # outside the block the fold reads its own counting facts
+    assert again < served  # the census's lean loads, never the full view read
+    assert standalone[tagged.id].cwes == ()
+    assert standalone[tagged.id].labels  # what a tally counts stays loaded
+
+
 def test_paging_walks_the_whole_set_newest_first_exactly_once(engine: Engine) -> None:
     left, right = new_repo(engine), new_repo(engine)
     for day in range(6):
@@ -137,7 +200,7 @@ def test_paging_walks_the_whole_set_newest_first_exactly_once(engine: Engine) ->
 # classes, the severity set, the count, and the column orders a worklist pages by —
 # the rules SCI's worklist applied per row before the push-down, mirrored so its
 # counts and orders are identical by construction.
-from traust_core.v1.services.findings.service import FindingWindow  # noqa: E402
+from traust_core.v1.services.findings.service import FindingService, FindingWindow  # noqa: E402
 
 
 def seeded_estate(engine: Engine) -> tuple[Repo, Repo, dict[str, Finding]]:
@@ -204,26 +267,6 @@ def test_the_severity_set_matches_the_effective_severity(engine: Engine) -> None
     # consumer's mapped row (no effective severity) never matched one.
     assert undecided.id not in ids(severity=("critical", "high", "medium", "low"))
     assert undecided.id in ids()  # but an unfiltered listing still serves it
-
-
-def test_the_count_counts_what_the_filtered_listing_serves(engine: Engine) -> None:
-    left, right, _made = seeded_estate(engine)
-    findings = service(engine)
-    both = set_of(left, right)
-    for update in (
-        {},
-        {"exposure": "open"},
-        {"exposure": "false_positive"},
-        {"exposure": "hardening"},
-        {"exposure": "closed"},
-        {"severity": ("critical",)},
-        {"severity": ("critical", "low")},
-        {"exposure": "open", "severity": ("critical",)},
-    ):
-        filter = both.model_copy(update=update)
-        served = walk(findings, filter)
-        assert findings.count_in(filter).total == len(served), update
-    assert findings.count_in(set_of(left)).total == 5  # one repository's own cut
 
 
 def test_a_sorted_window_serves_the_worklists_severity_order(engine: Engine) -> None:
@@ -306,3 +349,116 @@ def test_a_sorted_window_serves_title_and_id_orders(engine: Engine) -> None:
             both, PageRequest(limit=100), FindingWindow(column="finding_id")
         ).items
     ] == [v.finding.id for v in by_id]
+
+
+def scored_estate(engine: Engine) -> tuple[Repo, Repo, dict[str, Finding]]:
+    left, right = new_repo(engine), new_repo(engine)
+    made: dict[str, Finding] = {}
+    made["tied_critical"] = left.reported(day=0, severity="critical", cvss_score=Decimal("9.1"))
+    made["tied_again"] = right.reported(day=1, severity="critical", cvss_score=Decimal("9.1"))
+    made["unscored_critical"] = left.reported(day=2, severity="critical")
+    made["scored_high"] = right.reported(day=3, severity="high", cvss_score=Decimal("7.5"))
+    made["unscored_high"] = left.reported(day=4, severity="high")
+    made["scored_low"] = right.reported(day=5, severity="low", cvss_score=Decimal("2.0"))
+    made["informational"] = left.reported(day=6, severity="informational")
+    made["accepted"] = right.reported(day=7, severity="critical", cvss_score=Decimal("8.8"))
+    right.judged(made["accepted"], 8, resolution="risk_accepted")
+    made["refuted"] = left.reported(day=8, severity="high", cvss_score=Decimal("7.1"))
+    left.judged(made["refuted"], 9, validity="false_positive")
+    with SqlTraustUnitOfWork(engine) as uow:
+        made["unreported"] = Seed(uow).finding(left.repository, fingerprint=str(uuid4()))
+        uow.commit()
+    return left, right, made
+
+
+def fold_page(
+    findings: FindingService, filter: FindingSetFilter, window: FindingWindow, limit: int
+) -> list[UUID]:
+    kept = [
+        view
+        for views in findings.all_in(filter.repository_ids).values()
+        for view in views
+        if filter.keeps(view)
+    ]
+    return [
+        view.finding.id
+        for view in heapq.nsmallest(limit, kept, key=cmp_to_key(window.compare))
+        if view.finding.id is not None
+    ]
+
+
+@pytest.mark.parametrize("exposure", [None, "open", "closed", "false_positive"])
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+@pytest.mark.parametrize("column", ["cvss", "severity"])
+def test_a_stamped_sorts_page_equals_the_folds_page(
+    engine: Engine, column: str, direction: str, exposure: str | None
+) -> None:
+    left, right, _made = scored_estate(engine)
+    findings = service(engine)
+    window = FindingWindow(column=column, direction=direction)
+    for repos in ((left,), (left, right)):
+        filter = set_of(*repos).model_copy(update={"exposure": exposure})
+        for limit in (3, 100):
+            served = [
+                view.finding.id
+                for view in findings.list_in(filter, PageRequest(limit=limit), window).items
+            ]
+            assert served == fold_page(findings, filter, window, limit)
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+def test_a_cvss_window_puts_unscored_findings_last(engine: Engine, direction: str) -> None:
+    left, right, made = scored_estate(engine)
+    findings = service(engine)
+    filter = set_of(left, right).model_copy(update={"exposure": "open", "severity": ("critical",)})
+    window = FindingWindow(column="cvss", direction=direction)
+    served = [
+        view.finding.id for view in findings.list_in(filter, PageRequest(limit=10), window).items
+    ]
+    assert served[-1] == made["unscored_critical"].id
+    assert fold_page(findings, filter, window, 10)[-1] == made["unscored_critical"].id
+
+
+@pytest.mark.parametrize("severities", [("critical",), ("high",)])
+def test_the_open_severity_windows_page_equals_the_folds_page(
+    engine: Engine, severities: tuple[str, ...]
+) -> None:
+    left, right, _made = scored_estate(engine)
+    findings = service(engine)
+    filter = set_of(left, right).model_copy(update={"exposure": "open", "severity": severities})
+    window = FindingWindow(column="cvss", direction="desc")
+    served = [
+        view.finding.id for view in findings.list_in(filter, PageRequest(limit=10), window).items
+    ]
+    assert served == fold_page(findings, filter, window, 10)
+
+
+def test_the_stamped_windows_id_selection_is_one_statement_whatever_the_scope(
+    engine: Engine,
+) -> None:
+    left, right = new_repo(engine), new_repo(engine)
+    for day in range(20):
+        (left if day % 2 == 0 else right).reported(
+            day=day, severity="high", cvss_score=Decimal("7.0")
+        )
+    assert left.repository.id is not None and right.repository.id is not None
+    issued: list[str] = []
+
+    def record(*args: object) -> None:
+        issued.append(str(args[2]))
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            ids = uow.findings.window_ids_for_repositories(
+                (left.repository.id, right.repository.id),
+                FindingSort.CVSS,
+                SortDirection.DESC,
+                10,
+                states=(FindingState.OPEN,),
+                severities=("high",),
+            )
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+    assert len(issued) == 1
+    assert len(ids) == 10

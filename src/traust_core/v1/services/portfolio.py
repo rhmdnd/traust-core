@@ -13,7 +13,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from traust_core.v1 import contracts
-from traust_core.v1.errors import ConfigError, ConflictError, NotFoundError, ValidationError
+from traust_core.v1.errors import (
+    ConfigError,
+    ConflictError,
+    NotFoundError,
+    ServiceError,
+    ValidationError,
+)
 from traust_core.v1.models.artifacts import (
     CorpusRegistryArtifact,
     ProductDefinitionsMapArtifact,
@@ -45,6 +51,7 @@ from traust_core.v1.models.inventory import (
     ExposureClass,
     GoneReason,
     InventoryExportRow,
+    LinesReport,
     Liveness,
     OrgName,
     Ownership,
@@ -61,6 +68,7 @@ from traust_core.v1.models.inventory import (
     RepositoryDisposition,
     RepositoryFilter,
     RepositoryRef,
+    RepositoryResolution,
     RepoState,
     RiskTier,
     SyncReport,
@@ -73,7 +81,13 @@ from traust_core.v1.models.observation import (
     ObservationTarget,
     SeenHead,
 )
-from traust_core.v1.models.operations import AssetName, OrderFilter, OrderState
+from traust_core.v1.models.operations import (
+    AssetName,
+    OrderFilter,
+    OrderManifest,
+    OrderState,
+    WorkerId,
+)
 from traust_core.v1.models.product_definitions import (
     ProductDefinitions,
     ProductDefinitionsSnapshot,
@@ -113,6 +127,7 @@ from traust_core.v1.services.observation import (
     observe_forge_facts,
     parse_audit_date,
 )
+from traust_core.v1.services.order_binding import order_binding
 
 if TYPE_CHECKING:
     from traust_core.v1.services.assessment import AssessmentService
@@ -186,7 +201,9 @@ class Inventory:
         """The latest ref named the repository's default line (import or observation) —
         the onboarding step that gives a run something to work on; None for a registered row
         alone. Earlier flags stay: each was the forge's answer when it was recorded; the
-        naming time (default_named_at), not the row's age, orders them."""
+        naming time (default_named_at), not the row's age, orders them. The one exception:
+        a flagged head re-named as its line's head after the forge named another line
+        default loses its flag (`name_line_head`), so the old line can't win the default again."""
         with self._uow as uow:
             return uow.repository_refs.default(repository_id)
 
@@ -390,12 +407,30 @@ class PortfolioService:
         network: bool = True,
         breaker: BanBreaker | None = None,
         quota_deferred: bool | None = None,
+        run_order_id: UUID | None = None,
+        worker: WorkerId | None = None,
+        lease_generation: int | None = None,
     ) -> ForgeFacts:
         """Observe one repository at the forge and keep what it answered: public, archived and
         its fork's upstream (brought into the inventory) on the repository, and a repo-state
         assessment of the default-branch head when its status or measurements changed."""
         started = perf_counter()
         target = self._target(repository_id=repository_id, repo_url=repo_url)
+        guard = order_binding(
+            self._ops,
+            self._uow,
+            run_order_id,
+            target.repository_id,
+            worker,
+            lease_generation,
+            lock_at_commit=True,
+        )
+        if run_order_id is not None and (
+            self._assessment is None
+            or self._assessment._uow is not self._uow
+            or self._require_publisher()._uow is not self._uow
+        ):
+            raise ConfigError("order-bound observation needs a shared assessment transaction")
         facts = observe_forge_facts(
             target,
             self._sources,
@@ -407,10 +442,17 @@ class PortfolioService:
             seen=self._seen_head(target.repository_id),
             tools=self._tools,
         )
+        with guard:
+            self._keep_observation(target, facts, started, bound=run_order_id is not None)
+        return facts
+
+    def _keep_observation(
+        self, target: ObservationTarget, facts: ForgeFacts, started: float, *, bound: bool
+    ) -> None:
         self._count_toward_disposition(target.repository_id, facts, observed_url=target.repo_url)
         if facts.availability_queried:
             unknown = facts.liveness_status == LivenessStatus.UNKNOWN
-            self.record_liveness(
+            self._record_liveness(
                 Liveness(
                     repository_id=target.repository_id,
                     url=self.get_repository(target.repository_id).url,
@@ -425,11 +467,11 @@ class PortfolioService:
                     else facts.error
                     if facts.liveness_status == LivenessStatus.MISSING
                     else None,
-                )
+                ),
+                retry=not bound,
             )
         if facts.head is not None:
             self._keep(target, facts, started)
-        return facts
 
     def _keep(self, target: ObservationTarget, facts: ForgeFacts, started: float) -> None:
         assert facts.repo is not None and facts.head is not None and self._assessment is not None
@@ -775,11 +817,19 @@ class PortfolioService:
             ).never_assessed_repository_ids
         )
         completed = self._completed_orders(ids, now)
+        # one batched manifest read for the whole scope's completed orders — the fold once
+        # read a manifest (an order and an artifact) per order, a per-order N+1 at an
+        # estate's scale
+        manifests = (
+            self._ops.manifests_of([o for orders in completed.values() for o in orders])
+            if completed
+            else {}
+        )
         rows = []
         for repository in repositories:
             assert repository.id is not None
             row = recorded.get(repository.id) or self._unqueried_liveness(repository, unaudited)
-            row = self._fold_completed(row, completed.get(repository.id, ()), now)
+            row = self._fold_completed(row, completed.get(repository.id, ()), now, manifests)
             rows.append(
                 row.model_copy(
                     update={
@@ -803,6 +853,9 @@ class PortfolioService:
 
     def record_liveness(self, row: Liveness) -> PublishResult:
         """Record explicit availability evidence, carrying the start of an unchanged status."""
+        return self._record_liveness(row, retry=True)
+
+    def _record_liveness(self, row: Liveness, *, retry: bool) -> PublishResult:
         require_uuid(row.repository_id, "liveness.repository_id")
         repository = self.get_repository(row.repository_id)
         if row.url != repository.url:
@@ -829,12 +882,14 @@ class PortfolioService:
                 raise ValidationError(
                     "liveness observation predates the repository's recorded history"
                 )
+            orders = self._completed_orders((row.repository_id,), row.observed_at).get(
+                row.repository_id, ()
+            )
             previous = self._fold_completed(
                 previous or Liveness(repository_id=row.repository_id, url=repository.url),
-                self._completed_orders((row.repository_id,), row.observed_at).get(
-                    row.repository_id, ()
-                ),
+                orders,
                 row.observed_at,
+                self._ops.manifests_of(orders) if orders else {},
             )
             saved = row.model_copy(
                 update={
@@ -856,7 +911,8 @@ class PortfolioService:
                     snapshot.to_artifact(), None if latest is None else latest.artifact_id
                 )
             except ConflictError:
-                continue
+                if not retry:  # A failed nested scope made the bound transaction rollback-only.
+                    raise
 
     def _completed_orders(self, repository_ids: Sequence[UUID], now: datetime) -> dict[UUID, list]:
         """The finished degraded/failed/refused repo_state orders of several repositories,
@@ -876,7 +932,13 @@ class PortfolioService:
                 grouped.setdefault(order.repository_id, []).append(order)
         return grouped
 
-    def _fold_completed(self, row: Liveness, orders: Sequence, now: datetime) -> Liveness:
+    def _fold_completed(
+        self,
+        row: Liveness,
+        orders: Sequence,
+        now: datetime,
+        manifests: Mapping[UUID, OrderManifest],
+    ) -> Liveness:
         failures = set(ComparisonStatus) - OBSERVED - {ComparisonStatus.NO_PINNED_SHA}
         orders = sorted(
             (
@@ -893,7 +955,7 @@ class PortfolioService:
         for order in orders:
             assert order.id is not None
             assert self._ops is not None  # the fold only runs with an ops service
-            manifest = self._ops.manifest(order.id)
+            manifest = manifests[order.id]
             statuses = sorted(
                 (status for status in failures if manifest.degraded.get(status.value, 0) > 0),
                 key=lambda status: status.value,
@@ -1093,6 +1155,47 @@ class PortfolioService:
             ref = uow.repository_refs.get_or_add(
                 RepositoryRef(repository_id=repository_id, sha=str(sha), name=name, kind=kind)
             )
+            if (ref.name, ref.kind) != (name, kind):
+                raise ConflictError(
+                    f"ref {name or 'bare'}@{sha.value} of repository {repository_id} is "
+                    f"already recorded as a {ref.kind or 'bare commit'}; a line has one kind"
+                )
+            uow.commit()
+            return ref
+
+    def name_line_head(self, repository_id: UUID, sha: GitSha, branch: RefName) -> RepositoryRef:
+        """A tracked branch line's head as the forge names it now: the ref is added when absent,
+        and its naming time is stamped anew either way. The naming time orders a line's refs
+        (`list_lines`), so a line moved back to an earlier commit ranks that commit as its head
+        again, and it records when the head was last confirmed (the impact answer's as_of)."""
+        require_uuid(repository_id, "repository_ref.repository_id")
+        with self._uow as uow:
+            named = _named_at(self._clock.now())
+            ref = uow.repository_refs.get_or_add(
+                RepositoryRef(
+                    repository_id=repository_id,
+                    name=branch,
+                    kind=RefKind.BRANCH,
+                    default_named_at=named,
+                    sha=str(sha),
+                )
+            )
+            if (ref.name, ref.kind) != (branch, RefKind.BRANCH):
+                raise ConflictError(
+                    f"ref {branch}@{sha.value} of repository {repository_id} is already "
+                    f"recorded as a {ref.kind or 'bare commit'}; a line has one kind"
+                )
+            update: dict[str, object] = {}
+            if ref.default_named_at != named:
+                update["default_named_at"] = named
+            if ref.is_default:
+                # a flag from when this line was the default: once the forge names another
+                # line default, re-naming this head must not make it the default again
+                current = uow.repository_refs.default(repository_id)
+                if current is not None and current.name != branch:
+                    update["is_default"] = False
+            if update:
+                ref = uow.repository_refs.update(ref.model_copy(update=update))
             uow.commit()
             return ref
 
@@ -1158,6 +1261,26 @@ class PortfolioService:
             releases = {c.release_id for c in uow.components.list_for_refs(refs)}
             products = {r.product_id for r in uow.releases.list_by_ids(releases)}
             return sorted(uow.products.list_by_ids(products), key=lambda p: p.slug)
+
+    def list_products_of_all(self, repository_ids: Collection[UUID]) -> dict[UUID, list[Product]]:
+        """Each repository's shipping products, by slug, keyed by repository id: the batched
+        `list_products_of` for a scope."""
+        with self._uow as uow:
+            listed = uow.repository_refs.list_for_repositories(repository_ids)
+            owner = {r.id: r.repository_id for r in listed if r.id}
+            shipped: defaultdict[UUID, set[UUID]] = defaultdict(set)
+            for component in uow.components.list_for_refs(list(owner)):
+                shipped[owner[component.repository_ref_id]].add(component.release_id)
+            release_ids = {i for found in shipped.values() for i in found}
+            product_of = {r.id: r.product_id for r in uow.releases.list_by_ids(release_ids)}
+            products = {p.id: p for p in uow.products.list_by_ids(set(product_of.values()))}
+            return {
+                repository_id: sorted(
+                    (products[product_of[i]] for i in found if product_of[i] in products),
+                    key=lambda p: p.slug,
+                )
+                for repository_id, found in shipped.items()
+            }
 
     def inventory_export(self, *, max_records: int = 10_000) -> tuple[InventoryExportRow, ...]:
         """Registered repositories with current owners, shipping products and cached contacts."""
@@ -1264,6 +1387,78 @@ class PortfolioService:
                 for c in uow.components.list_for_release(r.id)
             }
             return sorted((uow.repository_refs.get(i) for i in ref_ids), key=lambda r: str(r.id))
+
+    def tracked_refs(self, *, max_records: int = 100_000) -> list[RepositoryRef]:
+        """The commits an impact answer covers: the latest commit of every named branch line —
+        the default line, the release components' lines, and any branch a user attached (a
+        line with a ref row is attached; a branch never registered is invisible by design)."""
+        budget = RecordBudget(
+            max_records,
+            "tracked refs",
+            hint="use PortfolioService.tracked_refs(max_records=...) for a larger workload",
+        )
+        with self._uow as uow:
+            return uow.repository_refs.list_lines(read_budget=budget)
+
+    def tracked_refs_of(self, repository_id: UUID) -> list[RepositoryRef]:
+        """`tracked_refs` for one repository: each of its named branch lines' latest commits —
+        what an order's work walks."""
+        with self._uow as uow:
+            uow.repositories.get(repository_id)
+            return uow.repository_refs.list_lines(repository_id)
+
+    def scanned_lines(
+        self, repository_ids: Collection[UUID] | None = None
+    ) -> list[tuple[UUID, str]]:
+        """Each (repository, branch name) line that ever carried a manifest SBOM — the named
+        repositories' or the fleet's: what a tracked head without one is measured against (a
+        stale line, not a never-scanned one), without the scan history behind it."""
+        with self._uow as uow:
+            return uow.repository_refs.list_scanned_lines(repository_ids)
+
+    def product_slugs_by_ref(
+        self, repository_ref_ids: Collection[UUID]
+    ) -> dict[UUID, tuple[str, ...]]:
+        """The slugs of the products shipping each commit, by ref id; a commit no release
+        ships ships nothing."""
+        with self._uow as uow:
+            linked: defaultdict[UUID, set[UUID]] = defaultdict(set)
+            for c in uow.components.list_for_refs(repository_ref_ids):
+                linked[c.repository_ref_id].add(c.release_id)
+            releases = {
+                r.id: r.product_id
+                for r in uow.releases.list_by_ids({rid for rids in linked.values() for rid in rids})
+                if r.id is not None
+            }
+            slugs = {
+                p.id: p.slug
+                for p in uow.products.list_by_ids(set(releases.values()))
+                if p.id is not None
+            }
+        return {
+            ref_id: tuple(sorted({slugs[releases[rid]] for rid in rids if rid in releases}))
+            for ref_id, rids in linked.items()
+        }
+
+    def list_product_refs_of(
+        self, product_ids: Collection[UUID]
+    ) -> dict[UUID, list[RepositoryRef]]:
+        """Each product's shipped commits, once each, keyed by product id: the batched
+        `list_product_refs` for a scope."""
+        with self._uow as uow:
+            release_of: dict[UUID, UUID] = {}
+            for release in uow.releases.list_for_products(product_ids):
+                if release.id is not None:
+                    release_of[release.id] = release.product_id
+            shipped: defaultdict[UUID, set[UUID]] = defaultdict(set)
+            for component in uow.components.list_for_releases(list(release_of)):
+                shipped[release_of[component.release_id]].add(component.repository_ref_id)
+            ids = {i for found in shipped.values() for i in found}
+            refs = {r.id: r for r in uow.repository_refs.list_by_ids(ids) if r.id}
+            return {
+                product_id: sorted((refs[i] for i in found), key=lambda r: str(r.id))
+                for product_id, found in shipped.items()
+            }
 
     def list_refs_by_manifest(self, sbom_ids: Collection[UUID]) -> list[RepositoryRef]:
         with self._uow as uow:
@@ -1439,17 +1634,26 @@ class PortfolioService:
             repositories = {c.url: uow.repositories.find_by_url(str(c.url)) for c in commits}
             if missing := sorted(str(u) for u, r in repositories.items() if r is None):
                 raise NotFoundError(f"release {version}: unregistered repositories {missing}")
-            refs = {
-                uow.repository_refs.get_or_add(
+            refs = set()
+            for c in commits:
+                wanted = None if c.branch is None else RefKind.BRANCH
+                ref = uow.repository_refs.get_or_add(
                     RepositoryRef(
                         repository_id=repositories[c.url].id,  # type: ignore[union-attr]
                         sha=str(c.sha),
                         name=c.branch,
-                        kind=None if c.branch is None else RefKind.BRANCH,
+                        kind=wanted,
                     )
-                ).id
-                for c in commits
-            }
+                )
+                # A name already recorded as another kind is a collision, not a line to track:
+                # refuse rather than link the release to a ref the tracked set excludes.
+                if (ref.name, ref.kind) != (c.branch, wanted):
+                    raise ConflictError(
+                        f"release {version}: {c.url}@{c.sha} is already recorded as a "
+                        f"{ref.kind or 'bare commit'} named {ref.name}"
+                    )
+                assert ref.id is not None
+                refs.add(ref.id)
             known = uow.releases.find(product_id, version)
             held = (
                 set()
@@ -1588,6 +1792,56 @@ class PortfolioService:
     def find_repository(self, url: HttpsRepoUrl) -> Repository | None:
         return self.inventory.find_repository(url)
 
+    def resolve_repositories(self, urls: Sequence[str]) -> list[RepositoryResolution]:
+        """Every asked-for spelling's answer in one call: the repository core knows
+        under it, with the upstream edge as the hint when the matched row carries one,
+        and a URL correction's vacated spelling followed to the repository that moved.
+        The first tier folds whitespace, trailing slash and .git, git@ ssh spellings
+        and host case (scheme and www preserved); a case-folded spelling several rows
+        share answers as candidates; an unregistered or unparseable spelling answers
+        the honest absence."""
+        asked = list(dict.fromkeys(urls))
+        canonical = {url: _canonical_repo_url(url) for url in asked}
+        wanted = {folded for folded in canonical.values() if folded is not None}
+        answers: list[RepositoryResolution] = []
+        if not wanted:
+            return [RepositoryResolution(url=url) for url in asked]
+        github = {folded for folded in wanted if _forge_host(folded, self._hosts) == "github"}
+        with self._uow as uow:
+            exact = {row.url: row for row in uow.repositories.find_by_urls(wanted)}
+            folded_rows: dict[str, list[Repository]] = {}
+            for row in uow.repositories.find_by_urls_casefold(github):
+                folded_rows.setdefault(row.url.lower(), []).append(row)
+            for url in asked:
+                spelling = canonical[url]
+                if spelling is None:
+                    answers.append(RepositoryResolution(url=url))
+                    continue
+                row = exact.get(spelling)
+                if row is None and spelling in github:
+                    candidates = sorted(
+                        folded_rows.get(spelling.lower(), ()),
+                        key=lambda r: (r.created_at, r.id),
+                    )
+                    if len(candidates) > 1:
+                        # one folded spelling, several repositories: never this method's
+                        # pick (the oldest would be a guess)
+                        answers.append(RepositoryResolution(url=url, candidates=tuple(candidates)))
+                        continue
+                    row = candidates[0] if candidates else None
+                if row is not None and _is_vacated(row) and row.upstream_id is not None:
+                    # the correction's own record: the old spelling answers the
+                    # repository that moved, not the record of its leaving
+                    row = uow.repositories.get(row.upstream_id)
+                answers.append(
+                    RepositoryResolution(
+                        url=url,
+                        repository=row,
+                        alias_of=row.upstream_id if row is not None else None,
+                    )
+                )
+        return answers
+
     def list_repositories(self, filter: RepositoryFilter, page: PageRequest) -> Page[Repository]:
         if filter.url is not None:
             found = self.find_repository(filter.url)
@@ -1635,6 +1889,29 @@ class PortfolioService:
             )
             teams = [uow.teams.get(t) for t in dict.fromkeys(o.team_id for o in rows)]
         return sorted(teams, key=lambda t: t.name)
+
+    def list_owners_of(
+        self, repository_ids: Collection[UUID], as_of: datetime | None = None
+    ) -> dict[UUID, list[Team]]:
+        """Each repository's owning teams now, or at `as_of`, by name, keyed by repository
+        id: the batched `list_owners` for a scope."""
+        with self._uow as uow:
+            rows = (
+                uow.ownerships.current_for_repositories(repository_ids)
+                if as_of is None
+                else uow.ownerships.as_of_for_repositories(repository_ids, as_of)
+            )
+            team_ids = {o.team_id for o in rows}
+            teams = {t.id: t for t in uow.teams.list_by_ids(team_ids)}
+            owners: defaultdict[UUID, list[Team]] = defaultdict(list)
+            for o in rows:
+                found = teams.get(o.team_id)
+                if found is not None:
+                    owners[o.repository_id].append(found)
+        return {
+            repository_id: sorted(found, key=lambda t: t.name)
+            for repository_id, found in owners.items()
+        }
 
     def get_product(self, product_id: UUID) -> Product:
         require_uuid(product_id, "product.id")
@@ -1776,14 +2053,42 @@ def _registered_repository(
     return None
 
 
+def _canonical_repo_url(raw: str) -> str | None:
+    """The spelling core joins by: whitespace stripped, trailing slash and .git suffix
+    removed, git@ ssh spellings folded to https, the host lowercased; scheme and www
+    preserved. None when the spelling is no https repository URL."""
+    folded = raw.strip()
+    if folded.startswith("git@"):
+        host, _, path = folded.removeprefix("git@").partition(":")
+        if path:
+            folded = f"https://{host}/{path}"
+    try:
+        return str(HttpsRepoUrl._parse(folded))
+    except ValidationError:
+        return None
+
+
+def _forge_host(url: str, hosts: Mapping[str, str]) -> str | None:
+    """The forge kind a canonical URL's host maps to, None when it maps to none."""
+    try:
+        return hosts.get((urlsplit(url).hostname or "").lower())
+    except ValueError:
+        return None
+
+
 def _registered(doc: CorpusRegistryArtifact, product: Product) -> CorpusSubject:
     subject = CorpusRegistry.of(doc).subject(str(product.id))
     assert subject is not None
     return subject
 
 
-def _why(e: SourceError | ValidationError) -> object:
-    return e.observation_status if isinstance(e, SourceError) else e
+def _forge_status(error: SourceError) -> int | None:
+    """The HTTP status under a forge read's SourceError wrappers (head() wraps the read's own
+    one again): the first non-SourceError cause, when it is a ServiceError carrying one."""
+    cause: BaseException | None = error
+    while isinstance(cause, SourceError):
+        cause = cause.__cause__
+    return cause.status if isinstance(cause, ServiceError) else None
 
 
 class PortfolioSync:
@@ -1817,49 +2122,53 @@ class PortfolioSync:
     def import_repository(self, url: HttpsRepoUrl) -> SyncReport:
         """Register one repository with the visibility its forge reports and its fork's
         upstream linked. A known repository with no upstream is asked again on import unless
-        its latest observation recorded the forge's answer that it isn't a fork."""
+        its latest observation recorded the forge's answer that it isn't a fork. A forge
+        that doesn't answer raises before anything is written: no half-registered row."""
         known = self._portfolio.find_repository(url)
         if known is not None and known.id is not None:
             if known.upstream_id is None and self._portfolio.fork_answer(known.id) is not False:
                 # lineage not known yet: the forge may name a parent, or correct a parent
-                # placeholder's visibility. A forge outage, or a host the forge provider
-                # can't ask, still returns the known id.
+                # placeholder's visibility. A forge that doesn't answer raises here; its own
+                # positive word that there is no such repository is the disposition's
+                # evidence, not onboarding's to weigh (Qodo #474: the vacated URL stays).
                 try:
                     info = self._sources.info(url).data
-                except (SourceError, ValidationError) as e:
-                    return SyncReport(
-                        unchanged=(known.id,),
-                        skipped=(f"{url}: forge facts not refreshed: {_why(e)}",),
-                    )
-                return SyncReport(unchanged=(known.id,), skipped=self._record_info(known.id, info))
+                except SourceError as e:
+                    if e.liveness_status is not LivenessStatus.MISSING:
+                        raise
+                    return SyncReport(unchanged=(known.id,))
+                self._record_info(known.id, info, self._head_of(info))
             return SyncReport(unchanged=(known.id,))
         info = self._sources.info(url).data
+        # the head is asked before the row is written: a forge that can't answer leaves no
+        # half-registered repository
+        head = self._head_of(info)
         report = self._register(url, info.visibility)
-        skipped = self._record_info((*report.added, *report.unchanged)[0], info)
-        return report + SyncReport(skipped=skipped)
+        self._record_info((*report.added, *report.unchanged)[0], info, head)
+        return report
 
-    def _record_info(self, repository_id: UUID, info: RepoInfo) -> tuple[str, ...]:
+    def _head_of(self, info: RepoInfo) -> GitSha | None:
+        """The default branch's head; None when the forge names no default branch or no
+        commit on it (an empty repository: the forge answered, so the import carries on
+        without a default line, as it does without a named branch)."""
+        if info.default_branch is None:
+            return None
+        try:
+            return self._sources.head(info.repo, info.default_branch).data
+        except SourceError as e:
+            if not e.empty_repository:
+                raise
+            return None
+
+    def _record_info(self, repository_id: UUID, info: RepoInfo, head: GitSha | None) -> None:
         """What an import learned from the forge: the visibility it reports (None: it didn't
         say), a fork's parent, and the default branch's line — the observation's default ref
-        without needing a run, so an imported repository is a subject from the start. A head
-        the forge couldn't give is skipped, and holds back the parent link that would settle
-        a fork's import, so the next import asks again."""
-        head, skipped = None, ()
-        if info.default_branch is not None:
-            try:
-                head = self._sources.head(info.repo, info.default_branch).data
-            except (SourceError, ValidationError) as e:
-                skipped = (f"{info.repo}: default line not imported: {_why(e)}",)
-        parent = (
-            None
-            if skipped
-            else _fork_parent_url(info.repo.host, info.fork, info.parent, self._hosts)
-        )
+        without needing a run, so an imported repository is a subject from the start."""
+        parent = _fork_parent_url(info.repo.host, info.fork, info.parent, self._hosts)
         self._portfolio.record_repo_info(repository_id, _is_public(info.visibility), parent)
         if head is not None:
             assert info.default_branch is not None
             self._portfolio.mark_default_branch(repository_id, head, RefName(info.default_branch))
-        return skipped
 
     def import_branch(
         self, repository_id: UUID, url: HttpsRepoUrl, branch: RefName
@@ -1871,7 +2180,42 @@ class PortfolioSync:
         line = self._portfolio.inventory.default_line(repository_id)
         if line is not None and line.name == branch:
             return self._portfolio.mark_default_branch(repository_id, head, branch)
-        return self._portfolio.register_ref(repository_id, head, branch, RefKind.BRANCH)
+        return self._portfolio.name_line_head(repository_id, head, branch)
+
+    def attach_branch(self, repository_id: UUID, branch: RefName) -> RepositoryRef:
+        """Attach a branch line to track, by repository id: the commit it points at now is
+        registered, and the repository's orders walk the line (the Snyk-style "scan this
+        branch"). Re-attaching returns the line's ref, moved to its current head. A branch the
+        forge answers 404 for is a 404; anything else — quota, credentials, malformed answers,
+        an unreachable forge — stays an error someone must act on."""
+        repository = self._portfolio.get_repository(repository_id)
+        url = HttpsRepoUrl.parse(repository.url, self._hosts)
+        try:
+            return self.import_branch(repository_id, url, branch)
+        except SourceError as e:
+            if _forge_status(e) != 404:
+                raise
+            raise NotFoundError(f"branch {branch} of {url}: the forge has no such branch") from e
+
+    def observe_lines(self, repository_id: UUID, url: HttpsRepoUrl) -> LinesReport:
+        """Advance every tracked branch line of the repository to its current forge head, the
+        default line excepted (`record_forge_facts` observes it). A line the forge will not
+        answer is named and skipped, never fatal to the rest."""
+        default = self._portfolio.inventory.default_line(repository_id)
+        observed: list[RefName] = []
+        unobserved: list[RefName] = []
+        for ref in self._portfolio.tracked_refs_of(repository_id):
+            if ref.name is None or (default is not None and ref.name == default.name):
+                continue
+            branch = RefName(ref.name)
+            try:
+                self.import_branch(repository_id, url, branch)
+            except (SourceError, ValidationError) as e:
+                log.warning("line %s of %s not observed: %s", branch, url, e)
+                unobserved.append(branch)
+            else:
+                observed.append(branch)
+        return LinesReport(observed=tuple(observed), unobserved=tuple(unobserved))
 
     def owner_hints(self, url: HttpsRepoUrl) -> list[OwnerHint]:
         """Forge handles that may own a repository (OWNERS approvers, top contributors); hints

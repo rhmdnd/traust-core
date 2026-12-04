@@ -9,20 +9,23 @@ from importlib import resources
 from importlib.metadata import distribution
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import Any, Literal, TypeAlias, cast
+from typing import Any, Literal, Protocol, TypeAlias, cast
 
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema import ValidationError as SchemaViolation
 from referencing import Registry, Resource
 from traust_contracts.config import config_completeness_audit as _config_completeness_audit
+from traust_contracts.v1 import migrations
 from traust_contracts.v1 import risk_rating as risk_rating  # OWASP arithmetic, one owner
 from traust_contracts.v1.ledger import sql as ledger_sql
+from traust_contracts.v1.migrations import MigrationError as MigrationError
+from traust_contracts.v1.migrations import Upgrade
 from traust_contracts.v1.ops import sql as ops_sql
 from traust_contracts.v1.storage import sql as storage_sql
 from traust_contracts.v1.timestamps import TimestampError as TimestampError
 from traust_contracts.v1.timestamps import to_rfc3339 as to_rfc3339
 
-from traust_core.v1.errors import ConfigError, DocumentError, Issue
+from traust_core.v1.errors import ConfigError, DocumentError, Issue, ViewContractError
 
 Dialect = Literal["sqlite", "postgres"]
 Area = Literal["traust", "traust_ops", "traust_ledger"]
@@ -240,14 +243,33 @@ def view_schema(name: str) -> dict[str, JsonValue]:
 
 
 @cache
+def _view_registry() -> Registry:
+    """The artifact registry plus every view schema by its `$id`: a view composes others (the
+    executive summary its panels) by reference, never by copying their shapes."""
+    resources = []
+    for path in sorted((_root() / "views_schema/v1").glob("*.schema.json")):
+        resource = Resource.from_contents(json.loads(path.read_text()))
+        uri = resource.id()
+        if uri is None:
+            raise ConfigError(f"traust-contracts view schema {path.name} has no $id")
+        resources.append((uri, resource))
+    return _registry().with_resources(resources)
+
+
+@cache
 def _view_validator(name: str) -> Draft202012Validator:
     return Draft202012Validator(
-        view_schema(name), registry=_registry(), format_checker=FormatChecker()
+        view_schema(name), registry=_view_registry(), format_checker=FormatChecker()
     )
 
 
 def validate_view(name: str, document: JsonValue) -> None:
-    _check(name, _view_validator(name), document)
+    """Refuse a view Core built outside its contract: a ViewContractError, a server fault."""
+    errors = _violations(_view_validator(name), document)
+    if errors:
+        raise ViewContractError(
+            name, [Issue("/".join(map(str, e.absolute_path)) or "$", e.message) for e in errors]
+        )
 
 
 def _violations(validator: Draft202012Validator, document: Any) -> list[SchemaViolation]:
@@ -303,38 +325,37 @@ def ddl(area: Area, dialect: Dialect) -> list[str]:
     ]
 
 
-def manifest_sbom_binding_upgrade(dialect: Dialect) -> list[str]:
-    """The additive upgrade for a database whose `repository_ref` predates the manifest scan
-    pointer; apply it only when that column is absent. Old SBOMs keep unknown coverage."""
-    return storage_sql.manifest_sbom_binding_upgrade(dialect)
-
-
-def run_order_fork_scheduled_upgrade(dialect: Dialect) -> list[str]:
-    """The additive upgrade for a database whose `run_order` predates the scheduling stamp;
-    apply it only when that column is absent. Old orders carry no stamp."""
-    return ops_sql.run_order_fork_scheduled_upgrade(dialect)
-
-
-def artifact_run_order_upgrade(dialect: Dialect) -> list[str]:
-    """The additive upgrade for a database whose `artifact` predates the recording order;
-    apply it only when that column is absent. Old artifacts name no order."""
-    return storage_sql.artifact_run_order_upgrade(dialect)
-
-
-def default_named_at_upgrade(dialect: Dialect) -> list[str]:
-    """The additive upgrade for a database whose `repository_ref` predates the default-head
-    naming time; apply it only when that column is absent. Old flags keep an unknown
-    naming time until their line is named again."""
-    return storage_sql.default_named_at_upgrade(dialect)
-
-
-def repository_disposition_upgrade(dialect: Dialect) -> list[str]:
-    """The additive upgrade for a database whose `repository` predates the unreachable
-    disposition (foundry plan repo-unreachable); apply it only when `disposition` is
-    absent. Existing rows stay active — NULL — with their streak at 0."""
-    return storage_sql.repository_disposition_upgrade(dialect)
-
-
 def database_ddl(dialect: Dialect) -> list[str]:
     """Every namespace, in bootstrap order: the whole db contract."""
     return [s for area in AREAS for s in ddl(area, dialect)]
+
+
+class _DbapiConnection(Protocol):
+    """The DBAPI surface the channel runner drives: autocommit execute, no params."""
+
+    def execute(self, sql: str) -> Any: ...
+
+
+def run_db_upgrades(dbapi: _DbapiConnection, dialect: Dialect) -> list[Upgrade]:
+    """Apply pending db-contract upgrades through the channel runner, whole and
+    hash-stamped. The connection must be in autocommit: the runner manages its
+    own transactions, one per script with its stamp."""
+    return migrations.run_upgrades(dbapi, dialect)
+
+
+def pending_db_upgrades(dbapi: _DbapiConnection, dialect: Dialect) -> list[Upgrade]:
+    """Plan pending db-contract upgrades without touching the database."""
+    return migrations.run_upgrades(dbapi, dialect, dry_run=True)
+
+
+def stamp_db_channel(dbapi: _DbapiConnection, dialect: Dialect) -> list[Upgrade]:
+    """Bring a store from before the channel onto it at the head: every shipped
+    script stamped as applied in one transaction, nothing run. The connection
+    must be in autocommit: the stamping manages its own transaction."""
+    return migrations.stamp_channel(dbapi, dialect)
+
+
+def shipped_db_upgrades(dialect: Dialect) -> list[Upgrade]:
+    """Every script the channel ships - the manifest bringing a pre-channel
+    store on presumes done. Read-only: the shipped channel, no database."""
+    return migrations.pending_upgrades(dialect, {})

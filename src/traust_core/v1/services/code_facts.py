@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import TypeVar
 from uuid import UUID
@@ -51,6 +51,8 @@ from traust_core.v1.models.code_facts import (
     SymbolQuery,
 )
 from traust_core.v1.models.common import CodeSpan, Cursor, Page, PageRequest
+from traust_core.v1.models.dependencies import UnresolvedManifest
+from traust_core.v1.models.inventory import RepositoryRef
 from traust_core.v1.models.validation import (
     ScopeDecision,
     ValidationAction,
@@ -69,7 +71,7 @@ from traust_core.v1.providers.tools import FactEnumerator, ToolRequest
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher
 from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.crypto_packages import CryptoPackagePolicy
-from traust_core.v1.services.exposure import ExposureService
+from traust_core.v1.services.exposure import ExposureService, ManifestScanCoverage
 
 log = logging.getLogger(__name__)
 
@@ -78,7 +80,6 @@ T = TypeVar("T")
 _K8S_EXEC = ValidationAction(kind=ValidationActionKind.K8S, verb="exec")
 _CALLABLE_KINDS = frozenset({"func", "function", "method"})
 _HANDLER_NAME = re.compile(r"\w+")
-
 
 # The pre-scan that enumerates each entry-point kind; a kind with none is uncovered by design.
 COVERING_PRE_SCAN = {
@@ -324,9 +325,7 @@ class CodeFactsService:
         return fork.model_copy(update={"upstreams": tuple(upstreams), "network": "ok"})
 
     def crypto(self, repository_ref_id: UUID, request: ToolRequest) -> list[CryptoFact]:
-        """The commit's crypto census, recording nothing: what its checkout (`request`) configures,
-        then the crypto packages of its manifest SBOM. `NoManifestSbomError` if none was
-        ingested, raised before the checkout is read."""
+        """Observed checkout configuration and crypto packages, not a coverage verdict."""
         packages = self.packages(repository_ref_id)
         configured = self.enumerate(CodeFactKind.CRYPTO, request)
         crypto = [f for f in configured if isinstance(f, CryptoFact)]
@@ -337,11 +336,30 @@ class CodeFactsService:
         return crypto + packages
 
     def packages(self, repository_ref_id: UUID) -> list[CryptoFact]:
-        """The crypto packages of the commit's manifest SBOM, no checkout needed.
-        `NoManifestSbomError` if none was ingested."""
+        """Observed crypto packages only; unlisted packages are unknown without coverage."""
+        return self.package_observations(repository_ref_id)[1]
+
+    def package_observations(
+        self, repository_ref_id: UUID
+    ) -> tuple[RepositoryRef, list[CryptoFact]]:
+        """Observed crypto packages and the snapshot defining their manifest coverage."""
+        ref, rows = self._crypto_exposure().manifest_dependencies(repository_ref_id)
+        return ref, self._packages.facts(rows)
+
+    def package_coverage(
+        self, refs: Collection[RepositoryRef]
+    ) -> dict[UUID, tuple[UnresolvedManifest, ...] | None]:
+        return self._crypto_exposure().manifest_coverage(refs)
+
+    def package_scan_coverage(
+        self, refs: Collection[RepositoryRef]
+    ) -> dict[UUID, ManifestScanCoverage]:
+        return self._crypto_exposure().manifest_scan_coverage(refs)
+
+    def _crypto_exposure(self) -> ExposureService:
         if self._exposure is None:
             raise ConfigError("the crypto census needs the exposure service's dependency rows")
-        return self._packages.facts(self._exposure.dependencies(repository_ref_id))
+        return self._exposure
 
     def image_crypto(self, digest: str, request: ImageRequest) -> ImageCensus:
         """The image's crypto census, recording nothing: what it ships (linked libraries, certs,
@@ -520,3 +538,51 @@ class CodeFactsService:
         stats = result.facts[0].detail
         assert isinstance(stats, LanguageStats)
         return stats
+
+    def language_stats_of(
+        self, repository_ref_ids: Collection[UUID], *, as_of: datetime | None = None
+    ) -> dict[UUID, LanguageStats | str]:
+        """Each ref's latest measured languages, keyed by ref id, or the reason it has none:
+        the batched `language_stats`. A ref without a completed tool scan that holds exactly
+        one code-facts artifact with measured languages is absent-or-reasoned, never
+        silently defaulted."""
+        latest = self._assessments.latest_completed_for_refs(
+            repository_ref_ids, AssessmentKind.TOOL_SCAN, as_of
+        )
+        reasons: dict[UUID, LanguageStats | str] = {
+            ref: f"no tool_scan assessment for ref {ref}" for ref in repository_ref_ids
+        }
+        refs = {a.id: a.repository_ref_id for a in latest if a.id is not None}  # type: ignore[union-attr]
+        seen: set[UUID] = set()
+        for assessment, doc in self._artifacts.documents(latest, CodeFactsArtifact):
+            assert assessment.id is not None
+            if assessment.id in seen:
+                raise IntegrityError(
+                    f"assessment {assessment.id} has multiple code-facts artifacts"
+                )
+            seen.add(assessment.id)
+            ref = refs[assessment.id]
+            if doc.languages is None:
+                reasons[ref] = f"artifact {assessment.id}: languages were not measured"
+                continue
+            names = [language.name for language in doc.languages]
+            if len(names) != len(set(names)):
+                raise IntegrityError(
+                    f"artifact {assessment.id} has duplicate language measurements"
+                )
+            reasons[ref] = LanguageStats(
+                languages=tuple(
+                    LanguageCount(
+                        name=language.name,
+                        files=language.files,
+                        code=language.code,
+                        comments=language.comments,
+                        blanks=language.blanks,
+                    )
+                    for language in sorted(doc.languages, key=lambda language: language.name)
+                )
+            )
+        for assessment_id, ref in refs.items():
+            if assessment_id not in seen:
+                reasons[ref] = f"assessment {assessment_id} has no code-facts artifact"
+        return reasons

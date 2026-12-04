@@ -25,6 +25,8 @@ from traust_core.v1.models.operations import (
     RecordingStartScope,
     RecordKind,
 )
+from traust_core.v1.models.vocabulary import DependencyEvidenceLevel, Ecosystem, ImpactTier
+from traust_core.v1.providers.analysis import IMPACT_ARSENAL
 from traust_core.v1.services.findings.rating import RatingConfig
 from traust_core.v1.services.findings.review import ReviewConfig
 from traust_core.v1.services.identity import IdentityConfig
@@ -130,7 +132,13 @@ class HttpConfig(_Model):
     jitter_seconds: float = 0.5
 
 
-FIRST_PARTY_LOGGERS = ("traust", "traust_core", "traust_engine", "traust_ledger")
+FIRST_PARTY_LOGGERS = (
+    "traust",
+    "traust_core",
+    "traust_engine",
+    "traust_ledger",
+    "traust_contracts",
+)
 
 
 class LoggingConfig(_Model):
@@ -181,10 +189,20 @@ class Locations(_Model):
     feeds_cache: str | None = None
     gitleaks_config: str | None = None
     opengrep_rules: str | None = None
+    opengrep_adopter_rules: str | None = None
     product_definitions: str | None = None
     sarif_tool_uri: str | None = None
     inputs: str | None = None
     mirror_cache: str | None = None
+
+    provenance_trust: str | None = None
+
+    @pydantic.field_validator("opengrep_adopter_rules")
+    @classmethod
+    def _local_adopter_rules(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or "://" in value or value.startswith("git@")):
+            raise ValueError("opengrep_adopter_rules must be a non-empty local path")
+        return value
 
     def _absolute(self, home: Path) -> dict[str, str]:
         # Same rule as traust-contracts' loader: URIs stay as written; `inputs` follows traust's.
@@ -255,26 +273,43 @@ class Locations(_Model):
             raise ConfigError("locations.mirror_cache must be a local path")
         return local if local.is_absolute() else home / local
 
+    def provenance_trust_path(self) -> Path | None:
+        return _local_path(self.provenance_trust)
+
 
 class FeedsConfig(_Model):
     osv_access: Literal["api", "air-gapped"] = "api"  # air-gapped: exported OSV records only
     # source -> the environment variable holding its API key (`nvd: NVD_API_KEY`). Optional:
-    # a source not named here goes keyless; a named variable that is unset is a config error.
+    # a source not named here, or named with an unset or empty variable, goes keyless.
     api_keys: dict[
         Annotated[str, pydantic.StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")],
         Annotated[str, pydantic.StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")],
     ] = pydantic.Field(default_factory=dict)
 
     def api_key_values(self) -> dict[str, str]:
-        """Each named source's API key, read from its variable, which must be set and non-empty.
-        Whether the value can travel in a header is ApiKey's check, made when the feeds load and
-        before any registers."""
-        keys = {}
+        """Each named source's API key that its variable holds. Whether the value can travel in
+        a header is ApiKey's check, made when the feeds load and before any registers."""
+        return self._resolved()[0]
+
+    def unset_api_keys(self) -> dict[str, str]:
+        """The named sources whose variable is unset or empty (source -> variable): they run
+        keyless at the source's lower rate limit rather than failing the feeds."""
+        return self._resolved()[1]
+
+    def _resolved(self) -> tuple[dict[str, str], dict[str, str]]:
+        """Every named variable read through the shared secret resolver: set ones as keys, the
+        unset or empty ones (which `_read_env` refuses) apart."""
+        keys: dict[str, str] = {}
+        unset: dict[str, str] = {}
         for source, name in self.api_keys.items():
-            value = _read_env(name, f"feeds.api_keys.{source}")
+            try:
+                value = _read_env(name, f"feeds.api_keys.{source}")
+            except ConfigError:
+                unset[source] = name
+                continue
             assert value is not None  # _read_env returns None only for no variable name
             keys[source] = value
-        return keys
+        return keys, unset
 
 
 class ComplianceConfig(_Model):
@@ -289,6 +324,34 @@ class ExecutionConfig(_Model):
 class CampaignConfig(_Model):
     tracking_reference: str | None = None  # the issue-tracker key reports cite
     display_name: str | None = None
+
+
+class ImpactPluginConfig(_Model):
+    """A deployment-declared analysis plug-in: a command that prints one impact-evidence
+    document for one query (ecosystem, package, version, checkout path as its trailing
+    arguments), capped at its declared level."""
+
+    name: str
+    ecosystem: Ecosystem
+    level: DependencyEvidenceLevel
+    tier: ImpactTier  # the evidence kind it performs, from the contracts vocabulary
+    run: tuple[str, ...] = pydantic.Field(min_length=1)
+
+
+class ImpactConfig(_Model):
+    """Which analysis tools deepen impact reads. `analyzers` names tools from the registered
+    arsenal (an unknown name refuses startup); absent or empty means L1 only — the SBOM read
+    stays complete without analyzers by construction. `plugins` declare command plug-ins."""
+
+    analyzers: tuple[str, ...] = ()
+    plugins: tuple[ImpactPluginConfig, ...] = ()
+
+    @pydantic.field_validator("analyzers")
+    @classmethod
+    def _arsenal_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if unknown := sorted(set(value) - IMPACT_ARSENAL):
+            raise ValueError(f"impact.analyzers names no arsenal tool: {unknown}")
+        return value
 
 
 class OverridesConfig(_Model):
@@ -395,7 +458,9 @@ _PATH_FIELDS = (
     "feeds_cache",
     "gitleaks_config",
     "opengrep_rules",
+    "opengrep_adopter_rules",
     "mirror_cache",
+    "provenance_trust",
 )
 
 
@@ -414,7 +479,7 @@ class Config(_Model):
     logging: LoggingConfig = LoggingConfig()
     rating: RatingConfig = RatingConfig()
     review: ReviewConfig = ReviewConfig()
-    ledger: LedgerConfig | None = None  # absent: no proof chain; decisions are still recorded
+    ledger: LedgerConfig | None = None  # optional for standalone use, not decision-writing orders
     identity: IdentityConfig | None = None  # absent: no caller can be verified
     recording: RecordingConfig = RecordingConfig()
     allowed_repo_hosts: tuple[str, ...] = ()
@@ -428,6 +493,7 @@ class Config(_Model):
     execution: ExecutionConfig = ExecutionConfig()
     campaign: CampaignConfig = CampaignConfig()
     overrides: OverridesConfig = OverridesConfig()
+    impact: ImpactConfig = ImpactConfig()
     # The top-level keys the traust.yaml file set (the file's own keys, never defaults); the
     # zero-config defaults and hand-built configs set none. Private: the contracts schema owns
     # the public field set. Preflight checks requirements against it.

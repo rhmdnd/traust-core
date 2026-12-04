@@ -5,10 +5,11 @@ import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from statistics import median
-from typing import Any, Final, Protocol, TypeVar
+from typing import Any, Final, NamedTuple, Protocol, TypeVar
 from uuid import UUID
 
 from traust_core.v1.errors import (
@@ -16,12 +17,23 @@ from traust_core.v1.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    UnresolvedTargetError,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import RunManifestArtifact
 from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBucket, TimeWindow
-from traust_core.v1.models.identity import Principal
+from traust_core.v1.models.component_target import (
+    ComponentTarget,
+    ComponentTargetRequest,
+    UnresolvedTargetReason,
+    canonical_component_purl,
+    normalize_component_commit,
+    normalize_module_path,
+)
+from traust_core.v1.models.identity import Principal, ref_is_human
+from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS
 from traust_core.v1.models.operations import (
+    DOOR_ONLY_ASSETS,
     FEED_ORDER_STATES,
     FINISHED_ORDER_STATES,
     REMEDIATE_FINDING,
@@ -60,6 +72,7 @@ from traust_core.v1.models.operations import (
     Refusal,
     RescanEventSource,
     Route,
+    RunBatch,
     RunOrder,
     SchedulePlan,
     SessionRecord,
@@ -78,6 +91,7 @@ from traust_core.v1.models.operations import (
     WorkerId,
     WorkLane,
 )
+from traust_core.v1.models.values import GitSha, HttpsRepoUrl, LocalRepoUrl
 from traust_core.v1.models.vocabulary import (
     ActorKind,
     AssessmentKind,
@@ -86,10 +100,16 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.feeds import FeedStatus
 from traust_core.v1.providers.model_catalog import ModelCatalog, ModelSpec
+from traust_core.v1.providers.sources import CheckoutRequest, Checkouts
 from traust_core.v1.providers.tools import DatabaseStatus
 from traust_core.v1.repositories.traust_ops import OpsUnitOfWork
-from traust_core.v1.services.artifact_publishing import ArtifactPublisher, AssessmentLog
+from traust_core.v1.services.artifact_publishing import (
+    ArtifactPublisher,
+    AssessmentLog,
+    StagedArtifact,
+)
 from traust_core.v1.services.assessment import AssessmentService
+from traust_core.v1.services.component_target import ComponentTargetResolver
 from traust_core.v1.services.portfolio import Inventory, PortfolioService
 from traust_core.v1.services.provider_catalog import ProviderBinding, ProviderCatalog
 
@@ -129,6 +149,9 @@ _COMPLETED_ORDER_STATES: Final[tuple[OrderState, ...]] = (
     OrderState.SUCCEEDED,
     OrderState.DEGRADED,
 )
+_TRANSIENT_ORDER_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
+    {"target_release_ref", "target_provenance"}
+)
 
 S = TypeVar("S", contravariant=True)
 E = TypeVar("E", contravariant=True)
@@ -146,11 +169,44 @@ def _classifiers(
                 raise ValidationError(f"{enum.__name__}: unregistered value {value!r}") from error
 
 
+# An order that has not finished: planned, awaiting approval, queued or leased.
+_OPEN = frozenset(
+    {OrderState.PLANNED, OrderState.AWAITING_APPROVAL, OrderState.QUEUED, OrderState.LEASED}
+)
+
+
 def _recording_principal(principal: Principal) -> Principal:
     principal = Principal.model_validate(dict(principal))
     if principal.kind != ActorKind.MACHINE or principal.verified_by is None:
         raise ForbiddenError("recording requires a verified machine identity")
     return principal
+
+
+@dataclass(frozen=True, slots=True)
+class _Lease:
+    worker: WorkerId
+    generation: int
+
+    def __post_init__(self) -> None:
+        if not self.worker:
+            raise ValidationError("lease operation requires the lease holder")
+        if type(self.generation) is not int or self.generation <= 0:
+            raise ValidationError("lease_generation must be a positive integer")
+
+    def require(self, order: RunOrder, now: datetime) -> None:
+        _require(order, OrderState.LEASED)
+        if order.lease_holder != self.worker:
+            raise ConflictError(f"order {order.id}: lease belongs to another worker")
+        if order.lease_generation != self.generation:
+            raise ConflictError(f"order {order.id}: stale lease generation")
+        if order.lease_expires_at is None or order.lease_expires_at <= now:
+            raise ConflictError(f"order {order.id}: lease expired")
+
+    def replay(self, order: RunOrder, outcome: OrderState) -> RunOrder:
+        _require(order, outcome)
+        if order.lease_generation != self.generation or order.completed_by != self.worker:
+            raise ConflictError(f"order {order.id}: completion belongs to another lease")
+        return order
 
 
 class Materializer(Protocol):
@@ -180,6 +236,26 @@ class PolicyDenied(ForbiddenError):
         return self.deny_issues[0].code
 
 
+def _binding_form(target: ComponentTarget) -> ComponentTarget:
+    """A verified target as recording binds it: every verified field, the PURL canonical."""
+    return target.model_copy(update={"purl": canonical_component_purl(target.purl)})
+
+
+def _refuse_door_only(asset: AssetName) -> None:
+    if asset in DOOR_ONLY_ASSETS:
+        raise ForbiddenError(
+            f"{asset} is queued only by its scheduling door: POST /v1/remediations"
+        )
+
+
+class _ForkFacts(NamedTuple):
+    """A scheduled fix's fork facts, as RunOrder types them (`plan_fix` only)."""
+
+    url: str
+    branch: str
+    scheduled_at: datetime
+
+
 class OpsService:
     def __init__(
         self,
@@ -193,7 +269,14 @@ class OpsService:
         recording_starts: Sequence[RecordingStartScope] = (),
         inventory: Inventory | None = None,
         assessments: AssessmentLog | None = None,
+        checkouts: Checkouts | None = None,
+        component_targets: ComponentTargetResolver | None = None,
+        hosts: Mapping[str, str] | None = None,
     ) -> None:
+        if getattr(manifests, "_uow", uow) is not uow:
+            # completion and moves publish the run manifest inside the order transaction, so a
+            # refused one rolls it back; a publisher on another unit of work can't share that
+            raise ConfigError("the run-manifest publisher must share the ops unit of work")
         self._uow = uow
         self._clock = clock
         self._manifests = manifests
@@ -208,12 +291,18 @@ class OpsService:
         self._recording_starts = tuple(recording_starts)
         self._inventory = inventory
         self._assessments = assessments
+        self._checkouts = checkouts
+        self._component_targets = component_targets
+        self._hosts = dict(hosts or DEFAULT_FORGE_HOSTS)
 
     def submit(
         self, request: OrderRequest, principal: Principal, config: Sequence[ConfigDigest] = ()
     ) -> RunOrder:
-        """Queue an order directly, with the config it must run under in its run manifest."""
-        return self._queue(request, principal, config)
+        """Store the order a person asked for as planned, with the config it must run under in
+        its run manifest; the engine's admission (pack menu, approval holds, budget) queues it."""
+        self._check_request(request, principal)
+        _refuse_door_only(request.asset)
+        return self._store(request, principal, config, OrderState.PLANNED)
 
     def schedule_fix(
         self, request: OrderRequest, principal: Principal, fork_url: str, fork_branch: str
@@ -222,22 +311,18 @@ class OpsService:
         it checked them against ForkPolicy and git's branch rules), stamped as checked."""
         if request.asset != "remediate_finding" or request.work_item_id is None:
             raise ValidationError("fork facts ride only a remediate_finding order naming its item")
-        return self._queue(
+        self._check_request(request, principal)
+        return self._store(
             request,
             principal,
             (),
+            OrderState.QUEUED,
             fork_url=fork_url,
             fork_branch=fork_branch,
             fork_scheduled_at=self._clock.now(),
         )
 
-    def _queue(
-        self,
-        request: OrderRequest,
-        principal: Principal,
-        config: Sequence[ConfigDigest],
-        **fork: object,
-    ) -> RunOrder:
+    def _check_request(self, request: OrderRequest, principal: Principal) -> None:
         issues = self._policy_issues(
             asset=request.asset,
             repository_id=request.repository_id,
@@ -248,11 +333,21 @@ class OpsService:
             raise PolicyDenied(issues)
         _classifiers(lane=request.lane, event_source=request.event_source)
         self._check_work_item(request)
+
+    def _store(
+        self,
+        request: OrderRequest,
+        principal: Principal,
+        config: Sequence[ConfigDigest],
+        state: OrderState,
+        **fork: object,
+    ) -> RunOrder:
+        request, resolved_target = self._resolve_component_target(request)
         order = RunOrder(
-            **request.model_dump(),
-            **self._config_manifest(tuple(config)),
+            **request.model_dump(exclude=_TRANSIENT_ORDER_REQUEST_FIELDS),
+            **self._initial_manifest(tuple(config), resolved_target),
             **fork,
-            state=OrderState.QUEUED,
+            state=state,
             requested_by=principal.ref,
         )
         with self._uow as uow:
@@ -260,8 +355,9 @@ class OpsService:
             uow.commit()
         self._uow.after_commit(
             lambda: log.info(
-                "order %s queued actor_kind=%s",
+                "order %s %s actor_kind=%s",
                 saved.id,
+                saved.state,
                 principal.kind,
                 extra={"order_id": str(saved.id), "actor_kind": str(principal.kind)},
             )
@@ -291,6 +387,79 @@ class OpsService:
                 f"repository {request.repository_id}"
             )
 
+    def _resolve_component_target(
+        self, request: OrderRequest
+    ) -> tuple[OrderRequest, ComponentTarget | None]:
+        """Resolve and verify a component PURL target against the registered repository at its
+        pinned SHA before queueing or leasing, replacing caller fields with the server-verified
+        tuple. Fails closed when checkout/resolver wiring is absent or verification fails."""
+        if request.target_purl is None:
+            return request, None
+        if self._inventory is None or self._checkouts is None or self._component_targets is None:
+            raise ConfigError(
+                "component target orders require inventory, checkouts, and component_targets "
+                "(Context wires them)"
+            )
+        assert request.repository_id is not None and request.target_sha is not None
+        repo = self._inventory.get_repository(request.repository_id)
+        try:
+            sha = GitSha.parse(normalize_component_commit(request.target_sha))
+        except ValidationError as e:
+            raise UnresolvedTargetError(
+                UnresolvedTargetReason.MISSING_PIN,
+                f"invalid target_sha {request.target_sha!r}: {e}",
+            ) from e
+        origin = (
+            LocalRepoUrl.parse(repo.url)
+            if repo.url.startswith(("file:", "/"))
+            else HttpsRepoUrl.parse(repo.url, self._hosts)
+        )
+        target_request = ComponentTargetRequest(
+            purl=request.target_purl,
+            repository=repo.url,
+            commit=str(sha),
+            release_ref=request.target_release_ref,
+            module_path=request.target_module_path,
+            provenance_record=request.target_provenance,
+        )
+        refreshed = False
+        while True:
+            try:
+                workspace = self._checkouts.checkout(
+                    CheckoutRequest(repo=origin, ref=sha, shared=True, refresh_tags=refreshed)
+                ).data
+            except NotFoundError as e:
+                raise UnresolvedTargetError(
+                    UnresolvedTargetReason.TAG_COMMIT_MISMATCH,
+                    f"pinned commit {sha} could not be checked out from {repo.url}: {e}",
+                ) from e
+            try:
+                resolved = self._component_targets.resolve(target_request, workspace.path)
+                break
+            except UnresolvedTargetError as e:
+                if (
+                    not refreshed
+                    and isinstance(origin, HttpsRepoUrl)
+                    and e.reason
+                    in (
+                        UnresolvedTargetReason.TAG_COMMIT_MISMATCH,
+                        UnresolvedTargetReason.NO_MANIFEST_MATCH,
+                    )
+                ):
+                    refreshed = True
+                    continue
+                raise
+            finally:
+                self._checkouts.release(workspace)
+        updated = request.model_copy(
+            update={
+                "target_purl": resolved.purl,
+                "target_sha": resolved.commit,
+                "target_module_path": resolved.module_path,
+            }
+        )
+        return updated, resolved
+
     def preflight(self, request: PreflightRequest, principal: Principal) -> PreflightResult:
         """May this stage run on this subject now: fail-fast courtesy; submit re-verifies."""
         issues = self._policy_issues(
@@ -301,6 +470,7 @@ class OpsService:
         )
         if issues:
             raise PolicyDenied(issues)
+        _refuse_door_only(request.asset)
         return PreflightResult(
             allowed=True,
             asset=request.asset,
@@ -464,23 +634,80 @@ class OpsService:
         self, request: OrderRequest, principal: Principal, config: Sequence[ConfigDigest] = ()
     ) -> RunOrder:
         """Store a routed request as planned, with the config in force (the pack version) in its
-        run manifest; an open order for the same subject is re-ranked while still planned,
-        otherwise returned unchanged."""
+        run manifest; an open order for the same subject is re-ranked while still planned (a
+        person's submitted order keeps the route they chose), otherwise returned unchanged."""
+        _refuse_door_only(request.asset)
+        return self._plan(request, principal, config)
+
+    def plan_fix(
+        self,
+        request: OrderRequest,
+        principal: Principal,
+        config: Sequence[ConfigDigest],
+        fork_url: str,
+        fork_branch: str,
+    ) -> RunOrder:
+        """Plan another attempt of a scheduled fix with its fork facts (RemediationSchedulingService
+        only: it re-checked them against ForkPolicy), for the engine's admission to queue."""
+        if request.asset != REMEDIATE_FINDING or request.work_item_id is None:
+            raise ValidationError("fork facts ride only a remediate_finding order naming its item")
+        return self._plan(
+            request, principal, config, _ForkFacts(fork_url, fork_branch, self._clock.now())
+        )
+
+    def _plan(
+        self,
+        request: OrderRequest,
+        principal: Principal,
+        config: Sequence[ConfigDigest],
+        fork: _ForkFacts | None = None,
+    ) -> RunOrder:
         _classifiers(lane=request.lane, event_source=request.event_source)
         self._check_work_item(request)
-        manifest = self._config_manifest(tuple(config))
-        with self._uow as uow:
-            current = uow.run_orders.find_open(request.asset, request.repository_id)
+        request, resolved_target = self._resolve_component_target(request)
+        manifest = self._initial_manifest(tuple(config), resolved_target)
+        with self._uow.write() as uow:
+            # A fix attempt is its own work item's: another effort's open order on the same
+            # repository is not this attempt, so the lookup names the work item.
+            current = uow.run_orders.find_open(
+                request.asset,
+                request.repository_id,
+                None if fork is None else request.work_item_id,
+                for_update=True,
+                target_purl=request.target_purl,
+                target_sha=request.target_sha,
+            )
             if current is None:
                 saved = uow.run_orders.add(
                     RunOrder(
-                        **request.model_dump(),
+                        **request.model_dump(exclude=_TRANSIENT_ORDER_REQUEST_FIELDS),
                         **manifest,
+                        fork_url=None if fork is None else fork.url,
+                        fork_branch=None if fork is None else fork.branch,
+                        fork_scheduled_at=None if fork is None else fork.scheduled_at,
                         state=OrderState.PLANNED,
                         requested_by=principal.ref,
                     )
                 )
             elif current.state == OrderState.PLANNED:
+                current_target = (
+                    current.target_purl,
+                    current.target_sha,
+                    current.target_module_path,
+                )
+                requested_target = (
+                    request.target_purl,
+                    request.target_sha,
+                    request.target_module_path,
+                )
+                if current_target != requested_target:
+                    raise ConflictError(
+                        f"order {current.id} targets {current_target!r}, not {requested_target!r}"
+                    )
+                if ref_is_human(current.requested_by):
+                    # A person asked for this order through the submit door, with the route they
+                    # chose; the engine re-ranks only what it planned itself (a machine's ref).
+                    return current
                 route = request.model_dump(include={"priority", "lane", "rule", "event_source"})
                 update = {**route, **manifest}
                 if all(getattr(current, field) == value for field, value in update.items()):
@@ -578,29 +805,171 @@ class OpsService:
             )
         return order
 
+    def _verified_manifest_target(self, order: RunOrder) -> ComponentTarget | None:
+        """Return the Core-verified ComponentTarget stored in an existing order's run manifest."""
+        if order.artifact_id is None:
+            return None
+        doc = json.loads(self._manifests.get(order.artifact_id).payload)
+        raw_target = doc.get("component_target")
+        if raw_target is None:
+            return None
+        return ComponentTarget.model_validate(raw_target)
+
+    def _try_takeover_verified_component_order(
+        self,
+        request: OrderRequest,
+        principal: Principal,
+        worker: WorkerId,
+        lease_for: timedelta,
+    ) -> RunOrder | None:
+        """Take over an existing planned/queued component order reusing its Core-verified
+        manifest when the caller supplies no fresh provenance envelope or release_ref."""
+        if (
+            request.target_purl is None
+            or request.target_provenance is not None
+            or request.target_release_ref is not None
+        ):
+            return None
+        assert request.target_sha is not None
+        canon_purl = canonical_component_purl(request.target_purl)
+        try:
+            canon_sha = str(GitSha.parse(normalize_component_commit(request.target_sha)))
+        except ValidationError as e:
+            raise UnresolvedTargetError(
+                UnresolvedTargetReason.MISSING_PIN,
+                f"invalid target_sha {request.target_sha!r}: {e}",
+            ) from e
+        req_module = (
+            normalize_module_path(request.target_module_path)
+            if request.target_module_path is not None
+            else None
+        )
+        now = self._clock.now()
+        with self._uow.write() as uow:
+            current = uow.run_orders.find_open(
+                request.asset,
+                request.repository_id,
+                for_update=True,
+                target_purl=canon_purl,
+                target_sha=canon_sha,
+            )
+            if current is None:
+                return None
+            assert current.id is not None
+            current = uow.run_orders.get_for_update(current.id)
+            # The start door's own rules (traust-core#551 and c129551d) hold for a component
+            # takeover too: only an admitted (queued) order is taken over, never one awaiting
+            # admission or approval.
+            if current.state is OrderState.AWAITING_APPROVAL:
+                raise ConflictError(
+                    f"order {current.id}: {current.asset} is awaiting approval — approve it "
+                    f"(POST /v1/orders/{current.id}/approve) rather than take it over"
+                )
+            if current.state is OrderState.PLANNED:
+                raise ConflictError(
+                    f"order {current.id}: {current.asset} is awaiting admission — take it "
+                    "over once the engine has queued it"
+                )
+            if current.state is not OrderState.QUEUED:
+                raise ConflictError(
+                    f"order {current.id}: {current.asset} is already {current.state}"
+                )
+            if request.work_item_id not in (None, current.work_item_id):
+                raise ConflictError(
+                    f"order {current.id} runs work item {current.work_item_id}, not "
+                    f"{request.work_item_id}"
+                )
+            if req_module is not None and req_module != current.target_module_path:
+                raise ConflictError(
+                    f"order {current.id} targets "
+                    f"{(current.target_purl, current.target_sha, current.target_module_path)!r}, "
+                    f"not {(canon_purl, canon_sha, req_module)!r}"
+                )
+            verified = self._verified_manifest_target(current)
+            if (
+                verified is None
+                or canonical_component_purl(verified.purl) != canon_purl
+                or verified.commit.lower() != canon_sha.lower()
+                or verified.module_path != current.target_module_path
+            ):
+                return None
+            # A takeover is a new claim: its generation moves past the order's last one, so a
+            # stale holder's heartbeat, completion and recordings are refused (#551).
+            lease = {
+                "state": OrderState.LEASED,
+                "lease_holder": worker,
+                "lease_generation": current.lease_generation + 1,
+                "lease_expires_at": now + lease_for,
+                "started_at": now,
+            }
+            saved = uow.run_orders.update(current.model_copy(update=lease))
+            saved = uow.run_orders.get(saved.id)
+            uow.commit()
+        self._uow.after_commit(
+            lambda: log.info(
+                "order %s started actor_kind=%s",
+                saved.id,
+                principal.kind,
+                extra={"order_id": str(saved.id), "actor_kind": str(principal.kind)},
+            )
+        )
+        return saved
+
     def start(
         self, request: OrderRequest, principal: Principal, worker: WorkerId, lease_for: timedelta
     ) -> RunOrder:
         """A run its runner has already begun (by hand, or a cron job beside the engine), leased to
-        `worker`: the subject's planned or queued order is taken over, else a new one is stored."""
+        `worker`: the subject's queued (admitted) order is taken over, a planned or awaiting-
+        approval one never is, else a new one is stored."""
         _classifiers(lane=request.lane, event_source=request.event_source)
         self._check_work_item(request)
-        now = self._clock.now()
-        lease = {
-            "state": OrderState.LEASED,
-            "lease_holder": worker,
-            "lease_expires_at": now + lease_for,
-            "started_at": now,
-        }
-        with self._uow as uow:
-            current = uow.run_orders.find_open(request.asset, request.repository_id)
+        taken = self._try_takeover_verified_component_order(request, principal, worker, lease_for)
+        if taken is not None:
+            return taken
+        request, resolved_target = self._resolve_component_target(request)
+        with self._uow.write() as uow:
+            current = uow.run_orders.find_open(
+                request.asset,
+                request.repository_id,
+                for_update=True,
+                target_purl=request.target_purl,
+                target_sha=request.target_sha,
+            )
+            now = self._clock.now()
+            lease = {
+                "state": OrderState.LEASED,
+                "lease_holder": worker,
+                "lease_generation": current.lease_generation + 1 if current else 1,
+                "lease_expires_at": now + lease_for,
+                "started_at": now,
+            }
             if current is None:
-                order = RunOrder(**request.model_dump(), **lease, requested_by=principal.ref)
+                # Taking over the scheduling door's queued order below is a runner's move; only
+                # a door that stores a new order refuses a door-only asset.
+                _refuse_door_only(request.asset)
+                order = RunOrder(
+                    **request.model_dump(exclude=_TRANSIENT_ORDER_REQUEST_FIELDS),
+                    **self._initial_manifest((), resolved_target),
+                    **lease,
+                    requested_by=principal.ref,
+                )
                 saved = uow.run_orders.add(order)
             else:
                 assert current.id is not None
                 current = uow.run_orders.get_for_update(current.id)
-                if current.state not in (OrderState.PLANNED, OrderState.QUEUED):
+                if current.state is OrderState.AWAITING_APPROVAL:
+                    # admission held this order for a person; the start door must not release it
+                    raise ConflictError(
+                        f"order {current.id}: {current.asset} is awaiting approval — approve it "
+                        f"(POST /v1/orders/{current.id}/approve) rather than take it over"
+                    )
+                if current.state is OrderState.PLANNED:
+                    # not yet admitted: the pack's menu, approval and budget haven't run on it
+                    raise ConflictError(
+                        f"order {current.id}: {current.asset} is awaiting admission — take it "
+                        "over once the engine has queued it"
+                    )
+                if current.state is not OrderState.QUEUED:
                     raise ConflictError(
                         f"order {current.id}: {current.asset} is already {current.state}"
                     )
@@ -609,8 +978,40 @@ class OpsService:
                         f"order {current.id} runs work item {current.work_item_id}, not "
                         f"{request.work_item_id}"
                     )
-                saved = uow.run_orders.update(current.model_copy(update=lease))
-            assert saved.id is not None
+                current_target = (
+                    current.target_purl,
+                    current.target_sha,
+                    current.target_module_path,
+                )
+                requested_target = (
+                    request.target_purl,
+                    request.target_sha,
+                    request.target_module_path,
+                )
+                if current_target != requested_target:
+                    raise ConflictError(
+                        f"order {current.id} targets {current_target!r}, not {requested_target!r}"
+                    )
+                stored_target = self._verified_manifest_target(current)
+                if (
+                    resolved_target is not None
+                    and stored_target is not None
+                    and _binding_form(stored_target) != _binding_form(resolved_target)
+                ):
+                    # recording binds the whole verified target (release_ref, verification): a
+                    # lease on a different one could never record, only hold the order
+                    raise ConflictError(
+                        f"order {current.id} was verified for release "
+                        f"{stored_target.release_ref!r} ({stored_target.verification.strategy}), "
+                        f"not {resolved_target.release_ref!r} "
+                        f"({resolved_target.verification.strategy})"
+                    )
+                extra = (
+                    self._initial_manifest((), resolved_target)
+                    if current.artifact_id is None and resolved_target is not None
+                    else {}
+                )
+                saved = uow.run_orders.update(current.model_copy(update={**lease, **extra}))
             saved = uow.run_orders.get(saved.id)
             uow.commit()
         self._uow.after_commit(
@@ -704,13 +1105,14 @@ class OpsService:
             for scope in self._recording_starts
         )
 
-    def heartbeat(self, order_id: UUID, worker: WorkerId, lease_for: timedelta) -> RunOrder:
-        now = self._clock.now()
+    def heartbeat(
+        self, order_id: UUID, worker: WorkerId, lease_for: timedelta, *, lease_generation: int
+    ) -> RunOrder:
+        lease = _Lease(worker, lease_generation)
         with self._uow.write() as uow:
             order = uow.run_orders.get_for_update(order_id)
-            _require(order, OrderState.LEASED, worker)
-            if order.lease_expires_at is None or order.lease_expires_at < now:
-                raise ConflictError(f"order {order_id}: lease expired at {order.lease_expires_at}")
+            now = self._clock.now()
+            lease.require(order, now)
             saved = uow.run_orders.update(
                 order.model_copy(update={"lease_expires_at": now + lease_for})
             )
@@ -724,12 +1126,17 @@ class OpsService:
         kind: RecordKind,
         repository_id: UUID,
         provenance: Provenance,
+        *,
+        lease_generation: int,
+        target: ComponentTarget | None = None,
     ) -> RunOrder:
         """Authorize before staging bytes; recording repeats the checks under its lease lock."""
         principal = _recording_principal(principal)
-        with self._uow as uow:
-            order = uow.run_orders.get(order_id)
-            self._check_recording(order, principal, kind, repository_id, provenance)
+        with self._uow.write() as uow:
+            order = uow.run_orders.get_for_update(order_id)
+            self._check_recording(
+                order, principal, kind, repository_id, provenance, lease_generation, target=target
+            )
         return order
 
     @contextmanager
@@ -740,26 +1147,60 @@ class OpsService:
         kind: RecordKind,
         repository_id: UUID,
         provenance: Provenance,
+        *,
+        lease_generation: int,
+        target: ComponentTarget | None = None,
     ) -> Iterator[RunOrder]:
         """Authorize and serialize one leased runner's report with its domain writes."""
         principal = _recording_principal(principal)
         with self._uow.write() as uow:
             order = uow.run_orders.get_for_update(order_id)
-            self._check_recording(order, principal, kind, repository_id, provenance)
+            self._check_recording(
+                order, principal, kind, repository_id, provenance, lease_generation, target=target
+            )
             yield order
+            assert order.lease_expires_at is not None
             if order.lease_expires_at <= self._clock.now():
                 raise ConflictError(f"order {order_id}: recording lease expired before commit")
             uow.commit()
 
-    @contextmanager
-    def bound(self, order_id: UUID, repository_id: UUID) -> Iterator[RunOrder]:
-        """Serialize writes bound to a leased order with its lease, as `recording` does for a
-        runner's report: the order is locked, leased, unexpired and scoped to `repository_id`
-        from the check through the commit of the caller's writes, which commit here."""
+    def check_bound(
+        self,
+        order_id: UUID,
+        repository_id: UUID,
+        *,
+        worker: WorkerId,
+        lease_generation: int,
+        target: ComponentTarget | None = None,
+    ) -> RunOrder:
+        """Check before staging; bound repeats the check around the writes."""
         with self._uow.write() as uow:
             order = uow.run_orders.get_for_update(order_id)
-            _require(order, OrderState.LEASED)
-            self._require_lease(order, repository_id)
+            _Lease(worker, lease_generation).require(order, self._clock.now())
+            self._require_repository(order, repository_id)
+            if order.target_purl is not None or target is not None:
+                self._check_target_binding(order, target)
+            return order
+
+    @contextmanager
+    def bound(
+        self,
+        order_id: UUID,
+        repository_id: UUID,
+        *,
+        worker: WorkerId,
+        lease_generation: int,
+        target: ComponentTarget | None = None,
+    ) -> Iterator[RunOrder]:
+        """Commit repository-scoped writes under the worker's original lease (and its
+        server-resolved component target, when present)."""
+        lease = _Lease(worker, lease_generation)
+        with self._uow.write() as uow:
+            order = uow.run_orders.get_for_update(order_id)
+            lease.require(order, self._clock.now())
+            self._require_repository(order, repository_id)
+            if order.target_purl is not None or target is not None:
+                self._check_target_binding(order, target)
             yield order
             assert order.lease_expires_at is not None
             if order.lease_expires_at <= self._clock.now():
@@ -773,38 +1214,93 @@ class OpsService:
         kind: RecordKind,
         repository_id: UUID,
         provenance: Provenance,
+        lease_generation: int,
+        *,
+        target: ComponentTarget | None = None,
     ) -> None:
         _require(order, OrderState.LEASED)
         if order.lease_holder != principal.ref:
             raise ForbiddenError(f"order {order.id}: recording lease belongs to another runner")
-        self._require_lease(order, repository_id)
+        _Lease(WorkerId(principal.ref), lease_generation).require(order, self._clock.now())
+        self._require_repository(order, repository_id)
         if order.asset not in self._recording_assets.get(kind, ()):
             raise ForbiddenError(f"order {order.id}: asset is not authorized for {kind} recording")
         if provenance.run_id != order.id:
             raise ValidationError("recording provenance.run_id must equal run_order_id")
         if provenance.source != _RECORDING_SOURCES.get(kind):
             raise ValidationError("recording provenance source does not match the report kind")
+        if kind == RecordKind.ASSESSMENT:
+            self._check_target_binding(order, target)
 
-    def _require_lease(self, order: RunOrder, repository_id: UUID) -> None:
-        """A leased order's lease is live and its scope is this one repository (a fleet-wide
-        order's scope is no repository's)."""
-        if order.lease_expires_at is None or order.lease_expires_at <= self._clock.now():
-            raise ConflictError(f"order {order.id}: recording lease expired")
+    def _check_target_binding(self, order: RunOrder, target: ComponentTarget | None) -> None:
+        """Bind an assessment recording to the order's server-resolved target (including manifest
+        verification metadata when recorded), never only repository identity."""
+        if order.target_purl is None:
+            if target is not None:
+                raise ForbiddenError(
+                    f"order {order.id}: whole-repository order refuses component report "
+                    f"for {target.purl}"
+                )
+            return
+        if target is None:
+            raise ForbiddenError(
+                f"order {order.id}: component target {order.target_purl} required; "
+                "report has no metadata.target"
+            )
+        expected_purl = canonical_component_purl(order.target_purl)
+        actual_purl = canonical_component_purl(target.purl)
+        expected_sha = (order.target_sha or "").lower()
+        expected_path = normalize_module_path(order.target_module_path or "")
+        actual_path = normalize_module_path(target.module_path)
+        if (
+            actual_purl != expected_purl
+            or target.commit.lower() != expected_sha
+            or actual_path != expected_path
+        ):
+            raise ForbiddenError(
+                f"order {order.id}: report target ({actual_purl}, {target.commit}, {actual_path}) "
+                f"does not match leased order target ({expected_purl}, {expected_sha}, "
+                f"{expected_path})"
+            )
+        if order.artifact_id is not None:
+            doc = json.loads(self._manifests.get(order.artifact_id).payload)
+            raw_expected = doc.get("component_target")
+            if raw_expected is not None:
+                expected = ComponentTarget.model_validate(raw_expected)
+                if _binding_form(target) != _binding_form(expected):
+                    raise ForbiddenError(
+                        f"order {order.id}: report metadata.target does not match server-resolved "
+                        "manifest target verification"
+                    )
+
+    @staticmethod
+    def _require_repository(order: RunOrder, repository_id: UUID) -> None:
         if order.repository_id is None or order.repository_id != repository_id:
             raise ForbiddenError(f"order {order.id}: report repository is outside its scope")
 
-    def save_progress(self, order_id: UUID, progress: OrderProgress) -> UUID:
+    def save_progress(
+        self, order_id: UUID, progress: OrderProgress, *, worker: WorkerId, lease_generation: int
+    ) -> UUID:
         """Record a leased order's progress in its run manifest; returns the manifest's id."""
         updated_at = self._clock.now().isoformat()
         entry = {**progress.model_dump(mode="json"), "updated_at": updated_at}
-        saved = self._move(order_id, OrderState.LEASED, {}, lambda m: {**m, "progress": entry})
+        saved = self._move(
+            order_id,
+            OrderState.LEASED,
+            {},
+            lambda m: {**m, "progress": entry},
+            lease=_Lease(worker, lease_generation),
+        )
         assert saved.artifact_id is not None
         return saved.artifact_id
 
-    def record_session(self, order_id: UUID, worker: WorkerId, session: SessionRecord) -> UUID:
+    def record_session(
+        self, order_id: UUID, worker: WorkerId, session: SessionRecord, *, lease_generation: int
+    ) -> UUID:
         """Append runner-computed session evidence under its current lease."""
-        if not worker:
-            raise ValidationError("record_session requires the lease holder")
+        lease = _Lease(worker, lease_generation)
+        if session.lease_generation != lease_generation:
+            raise ConflictError(f"order {order_id}: session evidence belongs to another lease")
         entry = session.model_dump(mode="json")
 
         def append(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -817,29 +1313,90 @@ class OpsService:
                 raise ConflictError(f"order {order_id}: executor session evidence changed")
             return {**manifest, "sessions": [*sessions, entry]}
 
-        saved = self._move(order_id, OrderState.LEASED, {}, append, worker, live_lease=True)
+        saved = self._move(order_id, OrderState.LEASED, {}, append, lease=lease)
         assert saved.artifact_id is not None
         return saved.artifact_id
 
-    def complete(self, order_id: UUID, worker: WorkerId, result: JobResult) -> RunOrder:
+    def complete(
+        self, order_id: UUID, worker: WorkerId, result: JobResult, *, lease_generation: int
+    ) -> RunOrder:
         """Finish the order and settle its measured usage as its spend, in one transaction; degraded
-        keys and unpriced usage (`spend-unpriced`) go to its run manifest."""
+        keys, unpriced usage (`spend-unpriced`) and the run's assessment-less outputs go to its
+        run manifest."""
         outcome = OrderState(result.outcome)
-        order = self.get(order_id)
-        if order.state == outcome:
-            return order  # a retried complete
+        lease = _Lease(worker, lease_generation)
+        with self._uow.write() as uow:
+            prior = uow.run_orders.get_for_update(order_id)
+            if prior.state == outcome:
+                return lease.replay(prior, outcome)
+            now = self._clock.now()
+            try:
+                lease.require(prior, now)
+            except ConflictError:
+                self._settle_fenced_spend(uow, prior, lease, now, result.usage)
+                raise
         spend, unpriced = self._spend.settlement(order_id, result.usage)
-        update = {
+        _classifiers(reason=result.reason)
+        update: dict[str, object] = {
             "state": outcome,
             "reason": result.reason,
-            "finished_at": self._clock.now(),
             "lease_holder": None,
             "lease_expires_at": None,
+            "completed_by": worker,
         }
         degraded = dict(result.degraded)
         gaps = {SPEND_UNPRICED: len(unpriced)} if unpriced else {}
-        change = (lambda m: self._completion(m, degraded, gaps)) if degraded or gaps else None
-        saved = self._move(order_id, OrderState.LEASED, update, change, worker, spend)
+        outputs = list(dict.fromkeys(str(o) for o in result.outputs))
+        staged = (
+            self._stage_manifest(
+                prior.artifact_id, lambda m: self._completion(m, degraded, gaps, outputs)
+            )
+            if degraded or gaps or outputs
+            else None
+        )
+        post_write_conflict = False
+        try:
+            with self._uow.write() as uow:
+                order = uow.run_orders.get_for_update(order_id)
+                if order.state == outcome:
+                    return lease.replay(order, outcome)
+                now = self._clock.now()
+                try:
+                    lease.require(order, now)
+                except ConflictError:
+                    self._settle_fenced_spend(uow, order, lease, now, result.usage)
+                    raise
+                update["finished_at"] = now
+                if staged is not None:
+                    if order.artifact_id != prior.artifact_id:
+                        raise ConflictError(f"order {order_id}: run manifest changed while writing")
+                    # Published only once the lease and manifest checks pass, inside the order
+                    # transaction, so a rejected completion leaves no unattached manifest row.
+                    # NEED(artifacts: orphaned object GC): its staged bytes stay unreferenced
+                    # when this transaction rolls back (as for stage_companion's bytes).
+                    update["artifact_id"] = self._manifests.publish_staged(staged).artifact_id
+                uow.run_orders.update(order.model_copy(update=update))
+                for event in spend:
+                    uow.spend_events.add(event.model_copy(update={"lane": order.lane}))
+                try:
+                    lease.require(order, self._clock.now())
+                except ConflictError:
+                    post_write_conflict = True
+                    raise
+                # Return stored timestamps (SQLite rounds them), matching a completion retry.
+                saved = uow.run_orders.get(order_id)
+                uow.commit()
+        except ConflictError:
+            if post_write_conflict and result.usage:
+                with self._uow.write() as uow:
+                    latest = uow.run_orders.get_for_update(order_id)
+                    self._settle_fenced_spend(uow, latest, lease, self._clock.now(), result.usage)
+            raise
+        self._uow.after_commit(
+            lambda: log.info(
+                "order %s %s", saved.id, saved.state, extra={"order_id": str(saved.id)}
+            )
+        )
         if degraded:
             self._uow.after_commit(
                 lambda: log.warning(
@@ -861,8 +1418,95 @@ class OpsService:
             )
         return saved
 
+    def _settle_fenced_spend(
+        self,
+        uow: OpsUnitOfWork,
+        order: RunOrder,
+        lease: _Lease,
+        now: datetime,
+        usage: Sequence[ModelUsage],
+    ) -> None:
+        if not usage or order.id is None:
+            return
+        # Only persist when run_order still proves this exact worker held this exact claim.
+        # After requeue or reclaim, historical (generation, holder) pairs are not stored, so
+        # unverified callers log their usage counts without writing budget-affecting SpendEvents.
+        expired_holder = (
+            order.state == OrderState.LEASED
+            and order.lease_holder == lease.worker
+            and order.lease_generation == lease.generation
+            and (order.lease_expires_at is None or order.lease_expires_at <= now)
+        )
+        spend, unpriced = self._spend.settlement(order.id, usage)
+        if not expired_holder:
+            log.warning(
+                "order %s fenced completion could not verify holder; dropped spend "
+                "(settled=%d unpriced=%d)",
+                order.id,
+                len(spend),
+                len(unpriced),
+                extra={"order_id": str(order.id)},
+            )
+            return
+        # The duplicate key compares occurred_at at the store's own precision
+        # (`stored_instant`): a retried completion never bills twice on SQLite, whose TEXT keeps
+        # milliseconds, and two distinct events stay two on PostgreSQL, which keeps microseconds.
+        existing = {
+            (
+                e.provider,
+                e.model,
+                e.skill,
+                e.tokens_in,
+                e.tokens_out,
+                e.cost_usd,
+                e.occurred_at,
+            )
+            for e in uow.spend_events.list_for_order(order.id)
+        }
+        added = 0
+        for event in spend:
+            key = (
+                event.provider,
+                event.model,
+                event.skill,
+                event.tokens_in,
+                event.tokens_out,
+                event.cost_usd,
+                uow.spend_events.stored_instant(event.occurred_at),
+            )
+            if key in existing:
+                continue
+            uow.spend_events.add(event.model_copy(update={"lane": order.lane}))
+            existing.add(key)
+            added += 1
+        if added:
+            # Queued before the commit, so it fires exactly when these rows commit: at once when
+            # this is the outermost transaction, at the owner's commit when nested, and never
+            # when the owner rolls back (the re-raised ConflictError) and discards the rows.
+            uow.after_commit(
+                lambda: log.warning(
+                    "order %s fenced completion settled %d spend events",
+                    order.id,
+                    added,
+                    extra={"order_id": str(order.id)},
+                )
+            )
+            uow.commit()
+        if unpriced:
+            log.warning(
+                "order %s fenced completion: %s count=%d",
+                order.id,
+                SPEND_UNPRICED,
+                len(unpriced),
+                extra={"order_id": str(order.id)},
+            )
+
     def _completion(
-        self, manifest: dict[str, Any], degraded: dict[str, int], gaps: dict[str, int]
+        self,
+        manifest: dict[str, Any],
+        degraded: dict[str, int],
+        gaps: dict[str, int],
+        outputs: list[str],
     ) -> dict[str, Any]:
         registered = set(self._degraded_keys())
         for key in degraded:
@@ -871,7 +1515,12 @@ class OpsService:
                     DegradedKey(key)
                 except (TypeError, ValueError) as error:
                     raise ValidationError(f"unregistered degraded key {key!r}") from error
-        return {**manifest, "degraded": {**degraded, **gaps}}
+        recorded = {**manifest}
+        if degraded or gaps:
+            recorded["degraded"] = {**degraded, **gaps}
+        if outputs:
+            recorded["outputs"] = outputs
+        return recorded
 
     def approve(self, order_id: UUID, principal: Principal) -> RunOrder:
         """Queue an order awaiting approval. A verified person approves anything; a verified
@@ -920,30 +1569,41 @@ class OpsService:
         from_state: OrderState,
         update: dict[str, object],
         change: Change | None = None,
-        worker: WorkerId | None = None,
-        spend: Sequence[SpendEvent] = (),
+        *,
+        lease: _Lease | None = None,
         actor_kind: ActorKind | None = None,
-        live_lease: bool = False,
     ) -> RunOrder:
-        """Move an order on, with its spend (in its lane); a manifest change is published first (no
-        I/O inside the transaction) and lands unless another writer moved the manifest."""
+        """Stage a change's manifest before the transaction; publish and attach it only once the
+        order's state and lease checks pass, so a refused move leaves no unattached manifest."""
+        staged = None
         if change is not None:
             prior = self.get(order_id)
-            _require(prior, from_state, worker, self._clock.now() if live_lease else None)
+            if lease is not None:
+                lease.require(prior, self._clock.now())
+            else:
+                _require(prior, from_state)
             _classifiers(reason=update.get("reason"))
-            update = {**update, "artifact_id": self._publish(prior.artifact_id, change)}
+            staged = self._stage_manifest(prior.artifact_id, change)
         with self._uow.write() as uow:
             order = uow.run_orders.get_for_update(order_id)
-            _require(order, from_state, worker, self._clock.now() if live_lease else None)
+            if lease is not None:
+                lease.require(order, self._clock.now())
+            else:
+                _require(order, from_state)
             if change is None:
                 _classifiers(reason=update.get("reason"))
             if change is not None and order.artifact_id != prior.artifact_id:
                 raise ConflictError(f"order {order_id}: run manifest changed while writing")
+            if staged is not None:
+                # NEED(artifacts: orphaned object GC): a refused move leaves its staged bytes
+                # unreferenced when this transaction rolls back (as for stage_companion's bytes).
+                update = {
+                    **update,
+                    "artifact_id": self._manifests.publish_staged(staged).artifact_id,
+                }
             saved = uow.run_orders.update(order.model_copy(update=update))
-            for event in spend:
-                uow.spend_events.add(event.model_copy(update={"lane": order.lane}))
-            if live_lease:
-                _require(order, from_state, worker, self._clock.now())
+            if lease is not None:
+                lease.require(order, self._clock.now())
             uow.commit()
         if actor_kind is None:
             self._uow.after_commit(
@@ -963,14 +1623,19 @@ class OpsService:
             )
         return saved
 
-    def _publish(self, prior: UUID | None, change: Change) -> UUID:
+    def _stage_manifest(
+        self, prior: UUID | None, change: Change
+    ) -> StagedArtifact[RunManifestArtifact]:
         current = (
             {"artifact": RunManifestArtifact.name}
             if prior is None
             else json.loads(self._manifests.get(prior).payload)
         )
         manifest = RunManifestArtifact.from_document(change(current))
-        return self._manifests.publish_artifact(manifest).artifact_id
+        return self._manifests.stage(manifest)
+
+    def _publish(self, prior: UUID | None, change: Change) -> UUID:
+        return self._manifests.publish_staged(self._stage_manifest(prior, change)).artifact_id
 
     def _config_manifest(self, config: tuple[ConfigDigest, ...]) -> dict[str, UUID]:
         # A new order's manifest is its config alone; one artifact serves every such order.
@@ -980,6 +1645,22 @@ class OpsService:
             entries = [c.model_dump(mode="json", exclude_none=True) for c in config]
             self._config_manifests[config] = self._publish(None, lambda m: {**m, "config": entries})
         return {"artifact_id": self._config_manifests[config]}
+
+    def _initial_manifest(
+        self, config: tuple[ConfigDigest, ...], component_target: ComponentTarget | None
+    ) -> dict[str, UUID]:
+        if component_target is None:
+            return self._config_manifest(config)
+        target_doc = component_target.model_dump(mode="json", exclude_none=True)
+        entries = [c.model_dump(mode="json", exclude_none=True) for c in config]
+
+        def build(m: dict[str, Any]) -> dict[str, Any]:
+            out = {**m, "component_target": target_doc}
+            if entries:
+                out["config"] = entries
+            return out
+
+        return {"artifact_id": self._publish(None, build)}
 
     def requeue_expired(self) -> int:
         with self._uow as uow:
@@ -1022,6 +1703,46 @@ class OpsService:
             )
         return orders
 
+    def find_batch(self, kind: str, period: str) -> RunBatch | None:
+        with self._uow as uow:
+            return uow.run_batches.find(kind, period)
+
+    def add_batch(self, kind: str, period: str) -> RunBatch:
+        """Open a run batch; callers compose its orders through submit or schedule."""
+        with self._uow as uow:
+            batch = uow.run_batches.add(RunBatch(kind=kind, period=period))
+            uow.commit()
+        return batch
+
+    def open_orders(self, run_batch_id: UUID) -> list[RunOrder]:
+        """The batch's orders that have not finished (planned, awaiting approval, queued or
+        leased): what a poll still owes."""
+        with self._uow as uow:
+            return [o for o in uow.run_orders.list_for_batch(run_batch_id) if o.state in _OPEN]
+
+    def latest_with_input(self, asset: AssetName, input_artifact_id: UUID) -> RunOrder | None:
+        """The asset's newest order for exactly this input document: identical inputs are one
+        artifact, so this is the last run of the same request."""
+        with self._uow as uow:
+            return uow.run_orders.latest_with_input(asset, input_artifact_id)
+
+    def queue_for_core(
+        self, asset: AssetName, input_artifact_id: UUID, requested_by: str, priority: int
+    ) -> RunOrder:
+        """An order core queues for one of its own roles (a report build): no subject and no
+        run-asset policy - the door that took the request checked the caller's authority."""
+        order = RunOrder(
+            asset=asset,
+            state=OrderState.QUEUED,
+            priority=priority,
+            requested_by=requested_by,
+            input_artifact_id=input_artifact_id,
+        )
+        with self._uow as uow:
+            saved = uow.run_orders.add(order)
+            uow.commit()
+        return saved
+
     def get(self, order_id: UUID) -> RunOrder:
         with self._uow as uow:
             return uow.run_orders.get(order_id)
@@ -1060,13 +1781,41 @@ class OpsService:
 
     def manifest(self, order_id: UUID) -> OrderManifest:
         """The config an order was planned with and its approval, from its run manifest."""
-        artifact_id = self.get(order_id).artifact_id
-        if artifact_id is None:
-            return OrderManifest()
-        doc = json.loads(self._manifests.get(artifact_id).payload)
-        return OrderManifest.model_validate(
-            {k: doc[k] for k in ("config", "approval", "sessions", "degraded") if k in doc}
-        )
+        return self.manifests_of([self.get(order_id)])[order_id]
+
+    def manifests_of(self, orders: Sequence[RunOrder]) -> dict[UUID, OrderManifest]:
+        """The run manifests of these orders, keyed by order id — the orders already in
+        hand, their artifacts one batched read: a fleet's liveness fold reads every
+        completed repo_state order, never one order and one artifact per manifest."""
+        rows = {
+            row.id: row
+            for row in AssessmentLog(self._uow).list_artifacts_by_ids(
+                [o.artifact_id for o in orders if o.artifact_id is not None]
+            )
+        }
+        manifests: dict[UUID, OrderManifest] = {}
+        for order in orders:
+            if order.id is None:
+                continue
+            row = rows.get(order.artifact_id) if order.artifact_id is not None else None
+            if order.artifact_id is not None and row is None:
+                raise NotFoundError(f"artifact {order.artifact_id} of order {order.id} not found")
+            doc = json.loads(self._manifests.payload_of(row)) if row is not None else {}
+            manifests[order.id] = OrderManifest.model_validate(
+                {
+                    k: doc[k]
+                    for k in (
+                        "config",
+                        "approval",
+                        "sessions",
+                        "degraded",
+                        "outputs",
+                        "component_target",
+                    )
+                    if k in doc
+                }
+            )
+        return manifests
 
     def list(self, filter: OrderFilter, page: PageRequest) -> Page[RunOrder]:
         after = page.position()
@@ -1175,15 +1924,9 @@ def _budget(verdict: BudgetVerdict | None) -> Change | None:
     return lambda m: {**m, "budget": entry}
 
 
-def _require(
-    order: RunOrder, state: OrderState, worker: WorkerId | None = None, at: datetime | None = None
-) -> None:
+def _require(order: RunOrder, state: OrderState) -> None:
     if order.state != state:
         raise ConflictError(f"order {order.id} is {order.state}, not {state}")
-    if worker is not None and order.lease_holder != worker:
-        raise ConflictError(f"order {order.id} is leased to {order.lease_holder}, not {worker}")
-    if at is not None and (order.lease_expires_at is None or order.lease_expires_at <= at):
-        raise ConflictError(f"order {order.id}: lease expired")
 
 
 class SpendViews:
@@ -1549,7 +2292,11 @@ class FreshnessQuery:
 
 
 def _feed_item(status: FeedStatus, now: datetime) -> StaleItem:
-    item, refresh = f"feeds:{status.name}", f"fetch feed {status.name}"
+    item, refresh = f"feeds:{status.name}", status.refresh or f"fetch feed {status.name}"
+    if status.fetched_at is None and status.last_error:  # kept, but nothing in it is usable
+        return StaleItem(
+            item=item, status=Freshness.STALE, detail=status.last_error, refresh=refresh
+        )
     if status.fetched_at is None:
         return StaleItem(
             item=item, status=Freshness.PENDING, detail="never fetched", refresh=refresh

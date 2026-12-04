@@ -35,6 +35,34 @@ def test_lookups_by_natural_key(seed: Seed) -> None:
     assert u.releases.find(product.id, "9.9") is None
 
 
+def test_the_batch_url_lookup_answers_the_exact_spellings(seed: Seed) -> None:
+    """The resolution door's first tier: the rows registered at these URLs, one statement
+    per batch — misses answered by absence, never an error."""
+    u = seed.uow
+    one = seed.repository(url="https://github.com/org/one")
+    two = seed.repository(url="https://gitlab.com/org/two")
+    found = u.repositories.find_by_urls(
+        ["https://github.com/org/one", "https://github.com/org/missing", two.url]
+    )
+    assert same_rows(found, [one, two])
+    assert u.repositories.find_by_urls([]) == []
+
+
+def test_the_batch_casefold_lookup_answers_every_folded_row(seed: Seed) -> None:
+    """The resolution door's GitHub tier: every row whose URL matches one of the spellings
+    ignoring case — several rows under one folded key included (the door lists them as
+    candidates, never picks), oldest first."""
+    u = seed.uow
+    first = seed.repository(url="https://github.com/org/casey")
+    apart()  # separate the creation stamps: the candidates answer oldest first
+    second = seed.repository(url="https://github.com/Org/CASEY")
+    found = u.repositories.find_by_urls_casefold(
+        ["https://github.com/ORG/casey", "https://gitlab.com/ORG/OTHER"]
+    )
+    assert same_rows(found, [first, second])
+    assert u.repositories.find_by_urls_casefold([]) == []
+
+
 def test_releases_and_components_list_by_parent(seed: Seed) -> None:
     u = seed.uow
     product, other = seed.product(), seed.product()
@@ -71,6 +99,25 @@ def test_default_ref_is_the_latest_recorded_default(seed: Seed) -> None:
     apart()
     later = seed.repository_ref(repo, name="main", sha=B, is_default=True)
     assert u.repository_refs.default(repo.id) == later
+
+
+def test_tracked_lines_across_the_fleet(seed: Seed) -> None:
+    u = seed.uow
+    repo_a, repo_b = seed.repository(), seed.repository()
+    assert u.repository_refs.list_lines() == []
+    dev = seed.repository_ref(repo_a, name="dev", sha=SHA)  # an attached line, never default
+    a_first = seed.repository_ref(repo_a, name="main", sha=SHA, is_default=True)
+    b_head = seed.repository_ref(repo_b, name="main", sha=B, is_default=True)
+    seed.repository_ref(repo_a, name=None, kind=None, sha=B)  # a bare commit: no line
+    seed.repository_ref(repo_a, name="v1.0", kind="tag", sha=B)  # a tag: not a line
+    u.commit()
+    apart()
+    a_later = seed.repository_ref(repo_a, name="main", sha=B, is_default=True)
+    u.commit()
+    assert same_rows(u.repository_refs.list_lines(), [dev, a_later, b_head])
+    assert a_first not in u.repository_refs.list_lines()
+    assert u.repository_refs.list_lines(repo_a.id) == [dev, a_later]
+    assert u.repository_refs.list_lines(repo_b.id) == [b_head]
 
 
 def test_refs_carrying_a_manifest_sbom(seed: Seed) -> None:

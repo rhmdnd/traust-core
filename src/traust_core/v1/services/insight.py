@@ -27,6 +27,7 @@ from traust_core.v1.models.artifacts import (
 )
 from traust_core.v1.models.assessment import (
     Artifact,
+    Assessment,
     AssessmentFilter,
     AssessmentKind,
     AttackCatalog,
@@ -34,6 +35,7 @@ from traust_core.v1.models.assessment import (
     Threat,
     ThreatFilter,
 )
+from traust_core.v1.models.code_facts import LanguageStats
 from traust_core.v1.models.common import Provenance, TimeWindow, every_item
 from traust_core.v1.models.compliance import (
     ComplianceDimension,
@@ -43,11 +45,13 @@ from traust_core.v1.models.compliance import (
     DocVarianceFilter,
 )
 from traust_core.v1.models.corpus import CorpusRegistry
+from traust_core.v1.models.cvss import CvssSource
 from traust_core.v1.models.dependencies import (
     ExposureDimension,
     ExposureFilter,
     ExposureRollup,
     NoManifestSbomError,
+    UnresolvedManifest,
     malicious_id,
     package_name,
 )
@@ -59,6 +63,8 @@ from traust_core.v1.models.detection_quality import (
     Scorecard,
 )
 from traust_core.v1.models.findings import (
+    REFUTED_VALIDITY,
+    Decision,
     FindingClock,
     FindingDimension,
     FindingFilter,
@@ -70,6 +76,8 @@ from traust_core.v1.models.findings import (
     Occurrence,
     ReviewCaseKind,
     ReviewFilter,
+    effective_decisions,
+    weighed_refutation,
 )
 from traust_core.v1.models.insight import (
     AcceptedRisk,
@@ -93,6 +101,7 @@ from traust_core.v1.models.insight import (
     ExecutivePanel,
     ExecutiveSummary,
     ExposureDashboard,
+    FindingHeadline,
     FindingsRollup,
     FindingsTrend,
     FindingsTrendPoint,
@@ -112,6 +121,7 @@ from traust_core.v1.models.insight import (
     LeastPrivilege,
     LocComparison,
     LocDashboard,
+    ManifestCoverageCounts,
     OscalAssessmentResults,
     PackageReach,
     PatternExample,
@@ -136,7 +146,9 @@ from traust_core.v1.models.insight import (
     RefreshResult,
     RemediationIndex,
     RemediationRow,
+    RenderedReport,
     RenderedView,
+    ReportFormat,
     RepositoryLoc,
     RepositoryRollup,
     ReviewCard,
@@ -161,12 +173,14 @@ from traust_core.v1.models.insight import (
     ViewFilter,
     ViewModel,
     ViewName,
+    canonical_decimal,
 )
 from traust_core.v1.models.inventory import (
     INVENTORY_COLUMNS,
     Product,
     Repository,
     RepositoryFilter,
+    RepositoryRef,
     default_line,
 )
 from traust_core.v1.models.operations import (
@@ -187,6 +201,7 @@ from traust_core.v1.models.pqc import (
 from traust_core.v1.models.remediation import WorkItem
 from traust_core.v1.models.validation import ValidationDimension, ValidationFilter
 from traust_core.v1.models.vocabulary import (
+    ActorKind,
     DispositionAssurance,
     DispositionResolution,
     Ecosystem,
@@ -214,8 +229,15 @@ from traust_core.v1.rendering import (
     markdown_text,
 )
 from traust_core.v1.services.findings.census import FindingCensusRow
+from traust_core.v1.services.findings.cvss import selection
 from traust_core.v1.services.findings.intake import CATEGORY
-from traust_core.v1.services.findings.rating import CvssFloor, RatingConfig, RatingPolicy, SlaConfig
+from traust_core.v1.services.findings.rating import (
+    CvssFloor,
+    RatingConfig,
+    RatingPolicy,
+    SlaConfig,
+    finding_cvss,
+)
 from traust_core.v1.services.provider_catalog import core_version
 
 if TYPE_CHECKING:
@@ -224,7 +246,7 @@ if TYPE_CHECKING:
     from traust_core.v1.services.code_facts import CodeFactsService
     from traust_core.v1.services.compliance import ComplianceService
     from traust_core.v1.services.detection_quality import DetectionQualityService
-    from traust_core.v1.services.exposure import ExposureService
+    from traust_core.v1.services.exposure import ExposureService, ManifestScanCoverage
     from traust_core.v1.services.findings import FindingService
     from traust_core.v1.services.operations import OpsService, SpendService
     from traust_core.v1.services.portfolio import PortfolioService
@@ -427,14 +449,12 @@ class InsightService:
 
     def report(self, view: ViewName, filter: ViewFilter) -> Report:
         """The view as a report for a person (markdown, html)."""
-        found = self._view(view, filter)
-        return found.report(found.build(filter), filter.as_of or self._clock.now())
+        return self._build_report(self._view(view, filter), filter)[1]
 
     def publish(self, view: ViewName, filter: ViewFilter) -> RenderedView:
         """The view's model and its markdown and html renders; core writes no files."""
         found = self._view(view, filter)
-        model = found.build(filter)
-        report = found.report(model, filter.as_of or self._clock.now())
+        model, report = self._build_report(found, filter)
         export = getattr(found, "export", None)
         return RenderedView(
             view=view,
@@ -444,6 +464,39 @@ class InsightService:
             html=HtmlRenderer().render(report).decode(),
             csv=None if export is None else csv_table(export(model)),
         )
+
+    def check(self, view: ViewName, filter: ViewFilter, format: ReportFormat) -> None:
+        """Refuse a request this view cannot answer before any work is queued: an unknown
+        view, scope it does not take, csv without an export table. Nothing is built."""
+        found = self._view(view, filter)
+        if format is ReportFormat.CSV and getattr(found, "export", None) is None:
+            raise ValidationError(f"{view.value} has no export table; ask for markdown or html")
+
+    def render(self, view: ViewName, filter: ViewFilter, format: ReportFormat) -> RenderedReport:
+        """The view built now and rendered in the one format asked for (no other format is
+        rendered); csv is refused before the view is built when it has no export table; json
+        is the contract-checked view model itself."""
+        if format is ReportFormat.JSON:
+            body = self.build(view, filter).model_dump_json()
+            return RenderedReport(view=view, format=format, stem=view.value, body=body)
+        self.check(view, filter, format)
+        found = self._view(view, filter)
+        export = getattr(found, "export", None)
+        model, report = self._build_report(found, filter)
+        if format is ReportFormat.CSV:
+            body = csv_table(export(model))  # type: ignore[misc]
+        elif format is ReportFormat.HTML:
+            body = HtmlRenderer().render(report).decode()
+        else:
+            body = MarkdownRenderer().render(report).decode()
+        return RenderedReport(view=view, format=format, stem=_stem(report.title), body=body)
+
+    def _build_report(self, view: View, filter: ViewFilter) -> tuple[ViewModel, Report]:
+        generated_at = filter.as_of
+        if isinstance(view, (DependencyReachView, PqcPortfolioView)):
+            return view.build_report(filter, generated_at or self._clock.now())
+        model = view.build(filter)
+        return model, view.report(model, generated_at or self._clock.now())
 
     def record_sla_policy(self, doc: SlaPolicyArtifact, provenance: Provenance) -> PublishResult:
         """Record the deployment's SLA policy: the SLA view's from now on, over the shipped
@@ -527,6 +580,8 @@ class InsightService:
             )
         if filter is not None and filter.window is not None and not _accepts_window(found):
             raise ValidationError(f"{name.value} does not support a window")
+        if filter is not None and filter.executive_panels and name != ViewName.EXECUTIVE_SUMMARY:
+            raise ValidationError("executive_panels are supported only by executive-summary")
         return found
 
 
@@ -1093,11 +1148,34 @@ class ContainerFindingsView:
             held = occurrences[finding_id]
             latest = held[-1]
             assert latest.id is not None
+            # the same authority statements, selected against this image's report
+            authority = [s.stated() for s in view.cvss.authority_scores] if view.cvss else []
+            picked = selection(
+                authority,
+                latest.cvss_vector,
+                latest.cvss_score,
+                reported=True,
+                document=f"occurrence:{latest.id}",
+            )
+            advisory = view.finding.advisory_id is not None
+            label = self._rating.severity_label(
+                latest, view.disposition, picked.chosen, advisory=advisory
+            )
+            challenge = self._rating.challenge_state(
+                latest,
+                view.disposition,
+                picked.chosen,
+                view.cvss.challenge.dropped if view.cvss and view.cvss.challenge else (),
+                advisory=advisory,
+            )
             selected = view.model_copy(
                 update={
                     "occurrence": latest,
                     "locations": tuple(self._findings.locations([latest.id])),
-                    "effective_severity": self._rating.effective_severity(latest, view.disposition),
+                    "effective_severity": label.severity,
+                    # the chain describes the occurrence the row shows — never the
+                    # repository-wide latest the unselected view folded
+                    "cvss": finding_cvss(latest, label, picked, challenge),
                     "sla_due": None,
                 }
             )
@@ -1111,7 +1189,7 @@ class ContainerFindingsView:
                     ),
                 )
             )
-        return ContainerFindings(
+        model = ContainerFindings(
             as_of=filter.as_of,
             repository_id=ref.repository_id,
             repository_url=repository.url,
@@ -1121,6 +1199,8 @@ class ContainerFindingsView:
             findings=tuple(rows),
             total=_tally(row.view for row in rows),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: ContainerFindings, generated_at: datetime) -> Report:
         return Report(
@@ -1210,6 +1290,13 @@ class FindingsRollupView:
         self._assessment = assessment
 
     def build(self, filter: ViewFilter) -> FindingsRollup:
+        rollup = self.compose(filter)
+        contracts.validate_view(self.name, rollup.model_dump(mode="json"))
+        return rollup
+
+    def compose(self, filter: ViewFilter) -> FindingsRollup:
+        """The rollup before its contract check, for a composite that reads only its totals
+        (spend's unit economics): drift in a field it never reads must not fail it."""
         products, shipped, repositories = _scope(self._portfolio, filter)
         # the census: the tallies read states, severities and labels off narrow rows —
         # never a view materialized — and each batch is counted and released, never held
@@ -1221,19 +1308,20 @@ class FindingsRollupView:
             filter.as_of,  # type: ignore[misc,arg-type]
         )
         rollup = counted.rollup()
-        if not (filter.product_ids or filter.team_ids):
-            return rollup
-        scenarios = self._assessment.attack_scenarios(
-            [r.repository_id for r in rollup.repositories], filter.as_of
-        )
-        return rollup.model_copy(update={"attack_scenarios": tuple(scenarios)})
+        if filter.product_ids or filter.team_ids:
+            scenarios = self._assessment.attack_scenarios(
+                [r.repository_id for r in rollup.repositories], filter.as_of
+            )
+            rollup = rollup.model_copy(update={"attack_scenarios": tuple(scenarios)})
+        return rollup
 
     def report(self, model: FindingsRollup, generated_at: datetime) -> Report:
         t = model.total
         summary = (
             f"{t.open.total} open: {_severities(t.open)}. "
             f"{t.execution_proven} execution-proven, {t.unverified} unverified (no verdict yet). "
-            f"Not counted as open: {t.false_positive} false positives, {t.resolved} resolved, "
+            f"Not counted as open: {t.false_positive} false positives, "
+            f"{t.not_affected} not affected, {t.resolved} resolved, "
             f"{t.risk_accepted} risk accepted, {t.hardening} hardening."
         )
         if model.as_of is not None:
@@ -1352,7 +1440,8 @@ class FindingsRollupView:
             Section(
                 heading=f"Attack scenarios: {urls[a.repository_id]} {a.label}"
                 + (f", {inline(a.threat)}" if a.threat else ""),
-                body="\n\n".join(f"> {inline(step)}" for step in a.steps)
+                # steps are imported threat-model text: data, so no link or HTML survives
+                body="\n\n".join(f"> {markdown_text(step)}" for step in a.steps)
                 + f"\n\n_From the repository's latest threat model ({a.label})._",
             )
             for a in model.attack_scenarios
@@ -1423,7 +1512,7 @@ class InsecurePatternsView:
                         hit.view.effective_severity
                     ) < _severity_rank(hits[key].view.effective_severity):
                         hits[key] = hit
-        return InsecurePatterns(
+        model = InsecurePatterns(
             as_of=filter.as_of,
             cuts=tuple(
                 InsecurePatternCut(
@@ -1440,6 +1529,8 @@ class InsecurePatternsView:
                 if found.get(o) or without_cwe.get(o)
             ),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: InsecurePatterns, generated_at: datetime) -> Report:
         # NEED(classifiers: Q5): code-vs-config; findings are counted unfiltered.
@@ -1508,13 +1599,14 @@ def _insecure_pattern(cwe: str, hits: _Hits) -> InsecurePattern:
 
 
 def _example(e: PatternExample) -> str:
-    """`repo · file:lines · symbol`, the symbol only when recorded; text cleaned for a cell."""
-    lines = (
-        ""
-        if e.line_start is None
-        else f":{e.line_start}"
-        + (f"-{e.line_end}" if e.line_end not in (None, e.line_start) else "")
-    )
+    """`repo · file:lines · symbol`, the symbol only when recorded; text cleaned for a cell. A
+    claim's location may give only its end line: `file:?-end` (start unknown)."""
+    if e.line_start is None:
+        lines = "" if e.line_end is None else f":?-{e.line_end}"
+    else:
+        lines = f":{e.line_start}" + (
+            f"-{e.line_end}" if e.line_end not in (None, e.line_start) else ""
+        )
     parts = (e.repository_url, f"{e.path}{lines}", *((e.symbol,) if e.symbol else ()))
     return inline(" · ".join(parts))
 
@@ -1543,11 +1635,14 @@ class _Counting:
     proven: int = 0
     unverified: int = 0
     decided: int = 0
+    not_affected: int = 0  # of the false_positive state: real issues judged inapplicable
 
     def add(self, row: FindingCensusRow) -> None:
         bucket = row.state
         self.states[bucket] += 1
         self.decided += row.decided
+        if bucket == FindingState.FALSE_POSITIVE and row.not_affected:
+            self.not_affected += 1
         if bucket == FindingState.RESOLVED:
             # the open branch guards a missing severity; the resolved branch must too —
             # an unrated finding resolved without a severity statement is the common
@@ -1572,7 +1667,8 @@ class _Counting:
             hardening=self.states[_HARDENING],
             resolved=self.states[FindingState.RESOLVED],
             risk_accepted=self.states[FindingState.ACCEPTED],
-            false_positive=self.states[FindingState.FALSE_POSITIVE],
+            false_positive=self.states[FindingState.FALSE_POSITIVE] - self.not_affected,
+            not_affected=self.not_affected,
             execution_proven=self.proven,
             unverified=self.unverified,
             decided=self.decided,
@@ -1605,11 +1701,15 @@ class _Counted:
         self.by_repository = {r.id: _Counting() for r in self.repositories}  # type: ignore[misc]
         self.hardening = {r.id: Counter() for r in self.repositories}  # type: ignore[misc]
 
+    def wants(self, row: FindingCensusRow) -> bool:
+        """A category scope keeps only findings carrying one of those labels."""
+        return self._wanted is None or row.category in self._wanted
+
     def census(self, rows: Iterable[FindingCensusRow]) -> None:
         """Count one census batch; a category scope keeps only findings carrying one of those
         labels."""
         for row in rows:
-            if self._wanted is not None and row.category not in self._wanted:
+            if not self.wants(row):
                 continue
             self.total.add(row)
             self.by_repository[row.repository_id].add(row)  # type: ignore[index]
@@ -1627,6 +1727,7 @@ class _Counted:
                         title=row.title,
                         severity=row.severity,
                         cvss_score=row.cvss_score,
+                        cvss_source=row.cvss_source,
                         execution_proven=row.proven,
                         sla_due=row.sla_due,
                     )
@@ -1666,7 +1767,8 @@ class _Counted:
                     self.top,
                     key=lambda t: (
                         _severity_rank(t.severity),
-                        -(t.cvss_score or -1),
+                        # a score of 0 is scored: only a missing score sorts last
+                        -(t.cvss_score if t.cvss_score is not None else -1),
                         t.repository_url,
                     ),
                 )
@@ -1681,7 +1783,9 @@ class _Counted:
                             hardening=counting.states[_HARDENING],
                             accepted=counting.states[FindingState.ACCEPTED],
                             resolved=counting.states[FindingState.RESOLVED],
-                            false_positives=counting.states[FindingState.FALSE_POSITIVE],
+                            false_positives=counting.states[FindingState.FALSE_POSITIVE]
+                            - counting.not_affected,
+                            not_affected=counting.not_affected,
                             open_by_severity=_by_severity(counting.opened),
                         )
                         for key, counting in self.categories.items()
@@ -1690,6 +1794,53 @@ class _Counted:
                 )
             ),
         )
+
+
+@dataclass
+class _SummaryCensus:
+    """The executive summary's census: the rollup's counts (`_Counted`) plus the only rows
+    its panels read — the open findings' themes, leak candidates and per-language open
+    tallies, the hardening findings' themes, and the cloud-config audit repositories'
+    views for the IaC panel. Each fold batch is counted and released, and no location is
+    ever read (a summary never reads them), so the estate is counted, never held."""
+
+    counted: _Counted
+    urls: Mapping[UUID, str]
+    audit_repositories: set[UUID]
+    language_of: Mapping[UUID, str]
+    leaks: list[FindingHeadline] = field(default_factory=list)
+    themes: Counter[str] = field(default_factory=Counter)
+    hardening_themes: Counter[str] = field(default_factory=Counter)
+    languages: defaultdict[str, _Counting] = field(default_factory=lambda: defaultdict(_Counting))
+    audited: dict[UUID, list[FindingView]] = field(default_factory=dict)
+
+    def census(self, views: Mapping[UUID, Sequence[FindingView]]) -> None:
+        """Count one fold batch, keeping only the panels' own rows: the counts go through the
+        census rows the SQL census also yields (the identity the rollup's contract pins), the
+        panels' own reads through the views the fold already built — the cwes no narrow row
+        carries."""
+        held = [
+            (view, row)
+            for found in views.values()
+            for view in found
+            if self.counted.wants(row := _census_row(view))
+        ]
+        self.counted.census(row for _, row in held)
+        for view, row in held:
+            if row.state == _OPEN:
+                if _credential(view):
+                    self.leaks.append(_top(view, self.urls[row.repository_id]))
+                for theme in _themes_of(view):
+                    self.themes[theme] += 1
+                self.languages[self.language_of.get(row.repository_id, "unknown")].add(row)
+            elif row.state is _HARDENING:
+                for theme in _themes_of(view):
+                    self.hardening_themes[theme] += 1
+            if row.repository_id in self.audit_repositories:
+                self.audited.setdefault(row.repository_id, []).append(view)
+
+    def theme_counts(self, counts: Counter[str]) -> dict[str, int]:
+        return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _scope(
@@ -1735,13 +1886,13 @@ def _is(view: FindingView, state: FindingState) -> bool:
     return view.state() is state
 
 
-def _top(view: FindingView, repository_url: str) -> TopFinding:
-    return TopFinding(
+def _top(view: FindingView, repository_url: str) -> FindingHeadline:
+    return FindingHeadline(
         finding_id=view.finding.id,  # type: ignore[arg-type]
         repository_url=repository_url,
         title=view.finding.title,
         severity=view.effective_severity,
-        cvss_score=view.occurrence.cvss_score if view.occurrence else None,
+        cvss_score=view.cvss_score,
         execution_proven=_proven(view),
         sla_due=view.sla_due,
     )
@@ -1767,9 +1918,12 @@ def _census_row(view: FindingView) -> FindingCensusRow:
         proven=_proven(view),
         unverified=view.disposition is None
         or view.disposition.assurance == DispositionAssurance.CLAIMED,
+        not_affected=view.disposition is not None
+        and view.disposition.validity == Validity.NOT_AFFECTED,
         title=view.finding.title,
-        cvss_score=view.occurrence.cvss_score if view.occurrence else None,
+        cvss_score=view.cvss_score,
         sla_due=view.sla_due,
+        cvss_source=view.cvss_source,
     )
 
 
@@ -1835,18 +1989,26 @@ class FindingsTrendView:
         self._clock = clock
 
     def build(self, filter: ViewFilter) -> FindingsTrend:
+        trend = self.compose(filter)
+        contracts.validate_view(self.name, trend.model_dump(mode="json"))
+        return trend
+
+    def compose(self, filter: ViewFilter) -> FindingsTrend:
+        """The trend before its contract check, for a composite that reads only part of it (the
+        scoreboard's last point): drift in a field it never reads must not fail it."""
         as_of = filter.as_of or self._clock.now()
         _, _, repositories = _scope(self._portfolio, filter)
         by_bucket: defaultdict[datetime, list[FindingSeriesPoint]] = defaultdict(list)
         dispositioned: Counter[datetime] = Counter()
         ids = [r.id for r in repositories]  # type: ignore[misc]
-        for points in self._findings.timelines(ids, filter.bucket, as_of).values():
-            decided = 0
-            for point in points:
-                decided += point.decisions
-                by_bucket[point.bucket].append(point)
-                dispositioned[point.bucket] += decided > 0
-        accepted = self._accepted(repositories, as_of)
+        with self._findings.shared():  # the series and the accepted register share one load
+            for points in self._findings.timelines(ids, filter.bucket, as_of).values():
+                decided = 0
+                for point in points:
+                    decided += point.decisions
+                    by_bucket[point.bucket].append(point)
+                    dispositioned[point.bucket] += decided > 0
+            accepted = self._accepted(repositories, as_of)
         window = filter.window
         points = tuple(
             _summed(bucket, points, dispositioned[bucket])
@@ -1857,14 +2019,16 @@ class FindingsTrendView:
             as_of=as_of,
             repositories=len(repositories),
             points=points,
-            directions=tuple(
-                _direction(metric, [float(read(p)) for p in points], good_down)
-                for metric, read, good_down in _TREND_METRICS
-            )
-            if points
-            else (),
+            directions=_directions(points),
             accepted=tuple(
-                sorted(accepted, key=lambda a: (_RANK[str(a.severity)], -(a.cvss_score or -1)))
+                sorted(
+                    accepted,
+                    key=lambda a: (
+                        _RANK.get(str(a.severity), len(_RANK)),  # unrated last
+                        # a score of 0 is scored: only a missing score sorts last
+                        -(a.cvss_score if a.cvss_score is not None else -1),
+                    ),
+                )
             ),
         )
 
@@ -1896,7 +2060,8 @@ class FindingsTrendView:
                 repository_url=urls[v.finding.repository_id],
                 title=v.finding.title,
                 severity=v.effective_severity,
-                cvss_score=v.occurrence.cvss_score if v.occurrence else None,
+                cvss_score=v.cvss_score,
+                cvss_source=v.cvss_source,
                 accepted_at=None if last is None else last.occurred_at,
                 accepted_by=None if last is None else last.actor,
                 rationale=last and last.rationale and last.rationale[:_RATIONALE_CHARS],
@@ -1919,9 +2084,9 @@ class FindingsTrendView:
                 str(p.hardening),
                 str(p.false_positives),
                 str(p.fp_rate),
-                "-" if p.mttr_days is None else str(p.mttr_days),
-                "-" if p.risk_index is None else str(p.risk_index),
-                "-" if p.accepted_risk_index is None else str(p.accepted_risk_index),
+                "—" if p.mttr_days is None else str(p.mttr_days),
+                "—" if p.risk_index is None else str(p.risk_index),
+                "—" if p.accepted_risk_index is None else str(p.accepted_risk_index),
                 str(p.coverage),
             )
             for p in model.points
@@ -1973,8 +2138,8 @@ class FindingsTrendView:
                         (
                             _TREND_LABELS[d.metric],
                             str(d.last),
-                            "-" if d.baseline is None else str(d.baseline),
-                            "-" if d.change_pct is None else f"{d.change_pct:+}%",
+                            "—" if d.baseline is None else str(d.baseline),
+                            "—" if d.change_pct is None else f"{d.change_pct:+}%",
                             _arrow(d),
                         )
                         for d in model.directions
@@ -1990,7 +2155,8 @@ class FindingsTrendView:
                 Section(
                     heading="Accepted risk register",
                     body=f"{len(model.accepted)} findings accepted, unfixed and unmitigated; "
-                    f"accepted risk index {latest.accepted_risk_index if latest else 0.0}. The "
+                    f"accepted risk index "
+                    f"{_index(latest.accepted_risk_index) if latest else 0.0}. The "
                     "register never decays: it shrinks only through remediation or re-triage."
                     + ("" if model.accepted else "\n\n_None._"),
                     table=Table(
@@ -2007,9 +2173,9 @@ class FindingsTrendView:
                             (
                                 a.repository_url,
                                 a.title,
-                                str(a.severity),
-                                "-" if a.cvss_score is None else str(a.cvss_score),
-                                "-" if a.accepted_at is None else a.accepted_at.date().isoformat(),
+                                str(a.severity or ScannerSeverity.UNRATED),
+                                "—" if a.cvss_score is None else canonical_decimal(a.cvss_score),
+                                "—" if a.accepted_at is None else a.accepted_at.date().isoformat(),
                                 a.accepted_by or "unknown",
                                 a.rationale or "",
                             )
@@ -2026,7 +2192,7 @@ class FindingsTrendView:
 _RATIONALE_CHARS = 160
 _DEAD_BAND = 0.10
 # metric, how a bucket reads it, whether down is good
-_TREND_METRICS: tuple[tuple[str, Callable[[FindingsTrendPoint], float], bool], ...] = (
+_TREND_METRICS: tuple[tuple[str, Callable[[FindingsTrendPoint], float | None], bool], ...] = (
     ("open", lambda p: sum(p.open_by_severity.values()), True),
     ("risk_index", lambda p: p.risk_index, True),
     ("new", lambda p: p.new, True),
@@ -2059,6 +2225,17 @@ _HOW_TO_READ_TRENDS = (
 )
 
 
+def _directions(points: Sequence[FindingsTrendPoint]) -> tuple[TrendDirection, ...]:
+    """Each metric's direction over the last bucket and up to three before it; a metric unknown
+    in any of them (a risk index with an unweighable finding) has none: unknown is not zero."""
+    directions = []
+    for metric, read, good_down in _TREND_METRICS:
+        series = [read(p) for p in points[-4:]]
+        if series and None not in series:
+            directions.append(_direction(metric, [float(v) for v in series], good_down))  # type: ignore[arg-type]
+    return tuple(directions)
+
+
 def _direction(metric: str, series: Sequence[float], good_down: bool) -> TrendDirection:
     """The last value against the mean of up to three before it, with a ±10% dead band."""
     last, prior = series[-1], series[-4:-1]
@@ -2076,6 +2253,10 @@ def _direction(metric: str, series: Sequence[float], good_down: bool) -> TrendDi
         rising=rising,
         worsening=rising is not None and rising == good_down,
     )
+
+
+def _index(value: float | None) -> str:
+    return "—" if value is None else str(value)
 
 
 def _arrow(d: TrendDirection) -> str:
@@ -2155,13 +2336,15 @@ class CoverageView:
         _, _, repositories = _scope(self._portfolio, filter)
         ids = [r.id for r in repositories]  # type: ignore[misc]
         everything = AssessmentFilter()
-        return CoverageDashboard(
+        model = CoverageDashboard(
             repositories=len(ids),
             population=self._assessment.population(
                 filter.as_of or self._clock.now(), everything, ids
             ),
             gaps=self._assessment.coverage(everything, ids),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: CoverageDashboard, generated_at: datetime) -> Report:
         kinds = Counter(r.kind for r in model.population.rows if r.latest is not None)
@@ -2190,7 +2373,7 @@ class CoverageView:
                             g.tool,
                             g.system,
                             str(g.repositories),
-                            "-" if g.items is None else str(g.items),
+                            "—" if g.items is None else str(g.items),
                         )
                         for g in model.gaps.gaps
                     ],
@@ -2226,17 +2409,15 @@ class LocView:
         if filter.compare_as_of is not None and filter.compare_as_of >= at:
             raise ValidationError("LoC comparison must precede as_of")
         _, _, repositories = _scope(self._portfolio, filter)
-        measured = [
-            _measured(self._code_facts, self._portfolio, r, filter.as_of) for r in repositories
-        ]
+        measured_of = _measured_of(self._code_facts, self._portfolio, repositories, filter.as_of)
+        measured = [measured_of[r.id] for r in repositories if r.id]  # type: ignore[index]
         comparison = None
         if filter.compare_as_of is not None:
             prior_filter = filter.model_copy(update={"as_of": filter.compare_as_of})
             _, _, prior_repositories = _scope(self._portfolio, prior_filter)
-            prior = {
-                r.id: _measured(self._code_facts, self._portfolio, r, filter.compare_as_of)
-                for r in prior_repositories
-            }
+            prior = _measured_of(
+                self._code_facts, self._portfolio, prior_repositories, filter.compare_as_of
+            )
             measured = [
                 r.model_copy(
                     update={
@@ -2271,7 +2452,7 @@ class LocView:
         )
         tallies = [_tally(found.get(r.id, ())) for r in repositories]  # type: ignore[misc,arg-type]
         code = sum(r.code for r in measured if r.code is not None)
-        return LocDashboard(
+        model = LocDashboard(
             as_of=at,
             comparison=comparison,
             code=code,
@@ -2303,6 +2484,8 @@ class LocView:
                 sorted(measured, key=lambda r: (r.code is None, -(r.code or 0), r.repository_url))
             ),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: LocDashboard, generated_at: datetime) -> Report:
         unmeasured = [r for r in model.repositories if r.unmeasured]
@@ -2377,39 +2560,53 @@ class LocView:
         )
 
 
-def _measured(
+def _measured_of(
     code_facts: CodeFactsService,
     portfolio: PortfolioService,
-    repository: Repository,
+    repositories: Sequence[Repository],
     as_of: datetime | None = None,
-) -> RepositoryLoc:
-    """The repository's latest measured languages at its default-branch commit, or why not."""
-    found = RepositoryLoc(repository_id=repository.id, repository_url=repository.url)  # type: ignore[arg-type]
-    ref = (
-        portfolio.default_ref(repository.id)
-        if as_of is None
-        else portfolio.default_ref(repository.id, as_of)
-    )  # type: ignore[arg-type]
-    if ref is None:
-        return found.model_copy(update={"unmeasured": "no observed default-branch head"})
-    found = found.model_copy(update={"repository_ref_id": ref.id})
-    try:
-        languages = (
-            code_facts.language_stats(ref.id)
-            if as_of is None
-            else code_facts.language_stats(ref.id, as_of=as_of)
-        ).languages  # type: ignore[arg-type]
-    except (NotFoundError, ValidationError) as e:
-        return found.model_copy(update={"unmeasured": str(e)})
-    code = [lang for lang in languages if lang.name not in _DOC_LANGUAGES]
-    return found.model_copy(
-        update={
-            "code": sum(lang.code for lang in code),
-            "total": sum(lang.code for lang in languages),
-            "primary": max(languages, key=lambda lang: lang.code).name if languages else None,
-            "languages": tuple(sorted(languages, key=lambda lang: (-lang.code, lang.name))),
-        }
+) -> dict[UUID, RepositoryLoc]:
+    """Each repository's latest measured languages at its default-branch head, or why not,
+    keyed by repository id; the whole scope in batched reads, never one per repository."""
+    found = {
+        r.id: RepositoryLoc(repository_id=r.id, repository_url=r.url)  # type: ignore[arg-type,arg-type]
+        for r in repositories
+    }
+    heads = portfolio.default_refs([r.id for r in repositories if r.id], as_of)  # type: ignore[arg-type]
+    stats = (
+        code_facts.language_stats_of(
+            [ref.id for ref in heads.values() if ref.id],
+            as_of=as_of,  # type: ignore[arg-type]
+        )
+        if heads
+        else {}
     )
+    for repository_id, loc in found.items():
+        ref = heads.get(repository_id)  # type: ignore[arg-type]
+        if ref is None:
+            found[repository_id] = loc.model_copy(  # type: ignore[index,union-attr]
+                update={"unmeasured": "no observed default-branch head"}
+            )
+            continue
+        found[repository_id] = loc.model_copy(update={"repository_ref_id": ref.id})  # type: ignore[index,union-attr]
+        got = stats.get(ref.id)  # type: ignore[union-attr]
+        if not isinstance(got, LanguageStats):
+            why = got if got else "no measured languages at the default-branch head"
+            found[repository_id] = found[repository_id].model_copy(  # type: ignore[index]
+                update={"unmeasured": why}
+            )
+            continue
+        languages = got.languages
+        code = [lang for lang in languages if lang.name not in _DOC_LANGUAGES]
+        found[repository_id] = found[repository_id].model_copy(  # type: ignore[index]
+            update={
+                "code": sum(lang.code for lang in code),
+                "total": sum(lang.code for lang in languages),
+                "primary": max(languages, key=lambda lang: lang.code).name if languages else None,
+                "languages": tuple(sorted(languages, key=lambda lang: (-lang.code, lang.name))),
+            }
+        )
+    return found
 
 
 _DOC_LANGUAGES = frozenset(
@@ -2447,7 +2644,9 @@ class RemediationIndexView:
             for r in repository_ids
             for item in items.get(r, ())
         )
-        return RemediationIndex(rows=rows, by_status=dict(Counter(r.status for r in rows)))
+        model = RemediationIndex(rows=rows, by_status=dict(Counter(r.status for r in rows)))
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: RemediationIndex, generated_at: datetime) -> Report:
         summary = f"{len(model.rows)} work items" + (
@@ -2470,8 +2669,8 @@ class RemediationIndexView:
                                 str(r.work_item_id),
                                 r.status,
                                 str(r.findings),
-                                r.fork_url or "-",
-                                r.fix_branch or "-",
+                                r.fork_url or "—",
+                                r.fix_branch or "—",
                             )
                             for r in model.rows
                             if r.product == product
@@ -2571,9 +2770,9 @@ class AttackCoverageView:
             with_techniques += bool(live)
         derived: Counter[str] = Counter()
         mapped = 0
+        summaries = self._findings.summaries_in(ids, FindingDimension.CATEGORY, as_of)
         for repository_id in ids:
-            category = FindingFilter(repository_id=repository_id, as_of=as_of)
-            for group in self._findings.summary(category, FindingDimension.CATEGORY):
+            for group in summaries.get(repository_id, ()):
                 implied = catalog.category_map.get(group.key or "", ())
                 if implied:
                     mapped += group.findings
@@ -2604,7 +2803,9 @@ class AttackCoverageView:
             techniques=tuple(techniques),
             dropped=dict(dropped.most_common()),
         )
-        return model.model_copy(update={"navigator_layer": _navigator_layer(model)})
+        model = model.model_copy(update={"navigator_layer": _navigator_layer(model)})
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: AttackCoverage, generated_at: datetime) -> Report:
         summary = (
@@ -2733,6 +2934,13 @@ class ThreatRegisterView:
         self._clock = clock
 
     def build(self, filter: ViewFilter) -> ThreatRegister:
+        model = self.compose(filter)
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
+
+    def compose(self, filter: ViewFilter) -> ThreatRegister:
+        """The register before its contract check, for a composite that reads only its counts
+        (the scoreboard): drift in a field it never reads must not fail it."""
         as_of = filter.as_of or self._clock.now()
         _, _, repositories = _scope(self._portfolio, filter)
         urls: dict[UUID, str] = {r.id: r.url for r in repositories}  # type: ignore[misc]
@@ -3020,19 +3228,25 @@ class ExposureView:
 
     name = ViewName.EXPOSURE
 
-    def __init__(self, exposure: ExposureService) -> None:
+    def __init__(self, exposure: ExposureService, clock: Clock | None = None) -> None:
         self._exposure = exposure
+        self._clock: Clock = clock or SystemClock()
 
     def build(self, filter: ViewFilter) -> ExposureDashboard:
         _fleet_only(self.name, filter)
-        every = ExposureFilter(as_of=filter.as_of)
-        return ExposureDashboard(
+        # pinned once, so the three cuts and the view's own as_of read the same moment
+        as_of = filter.as_of or self._clock.now()
+        every = ExposureFilter(as_of=as_of)
+        model = ExposureDashboard(
+            as_of=as_of,
             by_advisory=tuple(self._exposure.summary(every, ExposureDimension.ADVISORY)),
             by_product=tuple(self._exposure.summary(every, ExposureDimension.PRODUCT)),
             by_classification=tuple(
                 self._exposure.summary(every, ExposureDimension.CLASSIFICATION)
             ),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: ExposureDashboard, generated_at: datetime) -> Report:
         columns = ("key", "commits", "exposed", "affected")
@@ -3069,14 +3283,38 @@ class DependencyReachView:
         self._portfolio = portfolio
 
     def build(self, filter: ViewFilter) -> DependencyReach:
+        return self._snapshot(filter)[0]
+
+    def with_coverage(self, filter: ViewFilter) -> tuple[DependencyReach, ManifestCoverageCounts]:
+        """Pair strict v1 reach with scan coverage for the same captured default heads."""
+        model, heads = self._snapshot(filter)
+        scans = self._exposure.manifest_scan_coverage(heads)
+        counts = _manifest_gap_counts(
+            [_measured_gaps(scan) for scan in scans.values()], model.repositories
+        )
+        # an older scan's coverage is unknown for the rules it lacked (Docker for a pre-probe
+        # scan, PyPI for a v2 probe) even though its other gaps count
+        unknown = Counter(
+            ecosystem
+            for scan in scans.values()
+            if scan.gaps is not None
+            for ecosystem in scan.uncovered
+        )
+        return model, counts.model_copy(
+            update={"ecosystem_coverage_unknown": dict(sorted(unknown.items()))}
+        )
+
+    def _snapshot(self, filter: ViewFilter) -> tuple[DependencyReach, Collection[RepositoryRef]]:
         if filter.as_of is not None:
             raise ValidationError("the dependency-reach view reads the latest manifests; no as_of")
         _, _, repositories = _scope(self._portfolio, filter)
-        held, unmeasured = _manifest_holders(self._exposure, self._portfolio, repositories)
+        ids = [r.id for r in repositories if r.id is not None]
+        heads = self._portfolio.default_refs(ids).values()
+        held, unmeasured = _manifest_holders(self._exposure, heads, len(repositories))
         ecosystems: defaultdict[str, list[set[UUID]]] = defaultdict(list)
         for (ecosystem, _), holders in held.items():
             ecosystems[ecosystem].append(holders)
-        return DependencyReach(
+        model = DependencyReach(
             repositories=len(repositories),
             unmeasured=unmeasured,
             ecosystems=tuple(
@@ -3100,14 +3338,37 @@ class DependencyReachView:
                 )[:_TOP_SHARED]
             ),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model, heads
 
-    def report(self, model: DependencyReach, generated_at: datetime) -> Report:
+    def build_report(
+        self, filter: ViewFilter, generated_at: datetime
+    ) -> tuple[DependencyReach, Report]:
+        model, heads = self._snapshot(filter)
+        scans = self._exposure.manifest_scan_coverage(heads)
+        coverage = _manifest_report_counts(heads, scans, model.repositories)
+        return model, self.report(model, generated_at, coverage)
+
+    def report(
+        self,
+        model: DependencyReach,
+        generated_at: datetime,
+        coverage: ManifestCoverageCounts | _ManifestReportCounts | None = None,
+    ) -> Report:
         summary = (
             f"{model.repositories - model.unmeasured} of {model.repositories} repositories have a "
             "manifest SBOM at their default-branch commit; the rest are not measured, not "
-            "dependency-free. docker and helm are dependency surfaces only: their vulnerabilities "
-            "come from image SBOMs, so they never appear in the exposure view's advisory tables."
+            "dependency-free. Tables show observed packages and repositories only. "
+            "An unlisted dependency is unknown where coverage is missing or unresolved. docker "
+            "and helm are dependency surfaces only: their vulnerabilities come from image SBOMs, "
+            "so they never appear in the exposure view's advisory tables."
         )
+        empty = (
+            "_No manifests recorded._"
+            if model.unmeasured == model.repositories
+            else "_No manifest packages observed._"
+        )
+        gaps = _manifest_gap_sections(coverage, "repository", "repositories") if coverage else ()
         return Report(
             title="Dependency reach",
             generated_at=generated_at,
@@ -3117,34 +3378,127 @@ class DependencyReachView:
                     "Per ecosystem",
                     ("ecosystem", "repositories", "packages"),
                     [(e.ecosystem, str(e.repositories), str(e.packages)) for e in model.ecosystems],
-                    "_No manifests recorded._",
+                    empty,
                 ),
                 _table_section(
                     f"Top {_TOP_SHARED} shared packages by blast radius",
                     ("ecosystem", "package", "repositories"),
                     [(p.ecosystem, p.name, str(p.repositories)) for p in model.shared],
-                    "_No manifests recorded._",
+                    empty,
                 ),
+                *gaps,
             ),
         )
+
+
+def _measured_gaps(scan: ManifestScanCoverage) -> tuple[UnresolvedManifest, ...] | None:
+    """The gaps a scan measured, for counting. An older scan's gaps are real wherever it had a
+    rule, so they stand; its `uncovered` ecosystems are counted unknown beside them (a v2 probe
+    read PyPI requirement files but not setup.py). The one exception is Docker on a pre-probe
+    scan: it had no Docker rule at all, so it can't have measured a Docker gap. Counts only:
+    impact analysis reads uncovered ecosystems as unknown, so an old scan never eliminates a
+    match."""
+    if scan.gaps is None:
+        return None
+    if Ecosystem.DOCKER not in scan.uncovered:
+        return scan.gaps
+    return tuple(g for g in scan.gaps if g.ecosystem != Ecosystem.DOCKER)
+
+
+def _manifest_gap_counts(
+    coverage: Collection[tuple[UnresolvedManifest, ...] | None], total: int
+) -> ManifestCoverageCounts:
+    unresolved: Counter[Ecosystem] = Counter()
+    without_scan = total
+    for gaps in coverage:
+        if gaps is not None:
+            without_scan -= 1
+            unresolved.update({gap.ecosystem for gap in gaps})
+    return ManifestCoverageCounts(
+        coverage_unknown=without_scan, unresolved_manifest=dict(sorted(unresolved.items()))
+    )
+
+
+@dataclass(frozen=True)
+class _ManifestReportCounts:
+    counts: ManifestCoverageCounts
+    ecosystem_unknown: Mapping[Ecosystem, int]  # older scans: the ecosystems they never checked
+    unknown_probe: int
+
+
+def _manifest_report_counts(
+    refs: Collection[RepositoryRef], scans: Mapping[UUID, ManifestScanCoverage], total: int
+) -> _ManifestReportCounts:
+    unresolved: Counter[Ecosystem] = Counter()
+    ecosystem_unknown: Counter[Ecosystem] = Counter()
+    without_scan, unknown_probe = total, 0
+    for ref in refs:
+        assert ref.id is not None
+        if ref.manifest_sbom_assessment_id is None:
+            continue
+        without_scan -= 1
+        scan = scans[ref.id]
+        if scan.gaps is None:
+            unknown_probe += 1
+            continue
+        unresolved.update({gap.ecosystem for gap in _measured_gaps(scan) or ()})
+        ecosystem_unknown.update(scan.uncovered)
+    return _ManifestReportCounts(
+        ManifestCoverageCounts(
+            coverage_unknown=without_scan, unresolved_manifest=dict(sorted(unresolved.items()))
+        ),
+        dict(sorted(ecosystem_unknown.items())),
+        unknown_probe,
+    )
+
+
+def _manifest_gap_sections(
+    coverage: ManifestCoverageCounts | _ManifestReportCounts, unit: str, units: str
+) -> tuple[Section, ...]:
+    detailed = coverage if isinstance(coverage, _ManifestReportCounts) else None
+    counts = coverage.counts if isinstance(coverage, _ManifestReportCounts) else coverage
+    notes = []
+    if counts.coverage_unknown:
+        notes.append(
+            f"{units.capitalize()} without scan-backed manifest coverage (coverage_unknown): "
+            f"{counts.coverage_unknown} (unknown across ecosystems)."
+        )
+    if detailed is not None and detailed.unknown_probe:
+        notes.append(
+            f"{units.capitalize()} with an unrecognized manifest coverage probe: "
+            f"{detailed.unknown_probe} (unknown across ecosystems)."
+        )
+    ecosystem_unknown = (
+        detailed.ecosystem_unknown if detailed is not None else counts.ecosystem_coverage_unknown
+    )
+    notes.extend(
+        f"{ecosystem}: coverage unknown in {count} {unit if count == 1 else units} "
+        "with a legacy scan."
+        for ecosystem, count in sorted(ecosystem_unknown.items())
+        if count
+    )
+    notes.extend(
+        f"{ecosystem}: unresolved manifests in {count} {unit if count == 1 else units}."
+        for ecosystem, count in counts.unresolved_manifest.items()
+    )
+    return (Section(heading="Unknown manifest coverage", body="\n\n".join(notes)),) if notes else ()
 
 
 _TOP_SHARED = 25
 
 
 def _manifest_holders(
-    exposure: ExposureService, portfolio: PortfolioService, repositories: Sequence[Repository]
+    exposure: ExposureService, heads: Collection[RepositoryRef], repositories: int
 ) -> tuple[dict[tuple[str, str], set[UUID]], int]:
     """Per (ecosystem, package): the repositories whose latest default-branch manifest holds it;
     and how many repositories have no manifest SBOM there (not measured, not dependency-free)."""
-    heads = portfolio.default_refs([r.id for r in repositories if r.id is not None])
-    measured = [ref for ref in heads.values() if ref.manifest_sbom_id is not None]
+    measured = [ref for ref in heads if ref.manifest_sbom_id is not None]
     held: defaultdict[tuple[str, str], set[UUID]] = defaultdict(set)
     packages = exposure.manifest_packages(measured)
     for ref in measured:
         for package in packages[ref.id]:  # type: ignore[index]
             held[package.ecosystem, package.name].add(ref.repository_id)
-    return held, len(repositories) - len(measured)
+    return held, repositories - len(measured)
 
 
 _CONFIRMED = ValidationVerdict("confirmed")
@@ -3213,7 +3567,7 @@ class ValidationFuzzView:
                 )
                 for g in doc.gaps
             ]
-        return ValidationFuzz(
+        model = ValidationFuzz(
             as_of=filter.as_of,
             targets=tuple(sorted(targets, key=lambda t: (-t.crashers, t.repository, t.target))),
             crashers=tuple(
@@ -3245,6 +3599,8 @@ class ValidationFuzzView:
                 )
             ),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: ValidationFuzz, generated_at: datetime) -> Report:
         outcomes: Counter[str] = Counter()
@@ -3378,8 +3734,11 @@ class PqcView:
     def build(self, filter: ViewFilter) -> PqcDashboard:
         if filter.team_ids:
             raise ValidationError("the pqc view scopes by product, not team")
+        if filter.as_of is not None:
+            # never current readiness served as if it were historical
+            raise ValidationError("the pqc view reads readiness as it stands; no as_of")
         products: Sequence[UUID | None] = list(dict.fromkeys(filter.product_ids)) or [None]
-        return PqcDashboard(
+        model = PqcDashboard(
             scopes=tuple(
                 PqcScope(
                     product_id=p,
@@ -3393,6 +3752,8 @@ class PqcView:
                 for p in products
             )
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: PqcDashboard, generated_at: datetime) -> Report:
         columns = ("key", "repositories", "mean overall", "2030 clock", "hndl priority", "blocked")
@@ -3465,6 +3826,13 @@ class PqcPortfolioView:
         self._portfolio = portfolio
 
     def build(self, filter: ViewFilter) -> PqcPortfolio:
+        return self._build(filter)
+
+    def _build(
+        self,
+        filter: ViewFilter,
+        package_refs: dict[UUID | None, list[RepositoryRef]] | None = None,
+    ) -> PqcPortfolio:
         if filter.team_ids:
             raise ValidationError("the pqc-portfolio view scopes by product, not team")
         if filter.as_of is not None:
@@ -3477,11 +3845,21 @@ class PqcPortfolioView:
             return urls[ref_id]
 
         products: Sequence[UUID | None] = list(dict.fromkeys(filter.product_ids)) or [None]
-        scopes = tuple(self._scope(p, url) for p in products)
+        scopes = tuple(
+            self._scope(p, url, None if package_refs is None else package_refs.setdefault(p, []))
+            for p in products
+        )
         index = () if filter.product_ids else self._products(scopes[0].repositories)
-        return PqcPortfolio(scopes=scopes, products=index)
+        model = PqcPortfolio(scopes=scopes, products=index)
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
-    def _scope(self, product_id: UUID | None, url: Callable[[UUID], str]) -> PqcPortfolioScope:
+    def _scope(
+        self,
+        product_id: UUID | None,
+        url: Callable[[UUID], str],
+        package_refs: list[RepositoryRef] | None,
+    ) -> PqcPortfolioScope:
         scope = PqcFilter(product_id=product_id)
         rows = sorted(
             (
@@ -3501,10 +3879,14 @@ class PqcPortfolioView:
         without_sbom = 0
         for row in rows:
             try:
-                packages = self._code_facts.packages(row.readiness.repository_ref_id)
+                ref, packages = self._code_facts.package_observations(
+                    row.readiness.repository_ref_id
+                )
             except NoManifestSbomError:
                 without_sbom += 1
                 continue
+            if package_refs is not None:
+                package_refs.append(ref)
             for f in packages:
                 using[(f.package or f.provider or "", f.provider)].add(row.repository_url)
         return PqcPortfolioScope(
@@ -3523,14 +3905,12 @@ class PqcPortfolioView:
     def _products(self, rows: Sequence[PqcRepositoryRow]) -> tuple[PqcProductRow, ...]:
         """Every product shipping an assessed commit, worst first (not-ready count, worst score)."""
         by_ref = {r.readiness.repository_ref_id: r for r in rows}
+        products = list(every_item(self._portfolio.list_products))
+        refs_of = self._portfolio.list_product_refs_of(p.id for p in products)
         index = []
-        for product in every_item(self._portfolio.list_products):
+        for product in products:
             assert product.id is not None
-            members = [
-                by_ref[r.id]
-                for r in self._portfolio.list_product_refs(product.id)
-                if r.id in by_ref
-            ]
+            members = [by_ref[r.id] for r in refs_of.get(product.id, ()) if r.id in by_ref]
             if not members:
                 continue
             scored = [m for m in members if m.readiness.bucket != PqcReadinessBucket.NOT_APPLICABLE]
@@ -3553,8 +3933,42 @@ class PqcPortfolioView:
         )
         return tuple(index)
 
-    def report(self, model: PqcPortfolio, generated_at: datetime) -> Report:
-        sections = [s for scope in model.scopes for s in _pqc_scope_sections(scope)]
+    def build_report(
+        self, filter: ViewFilter, generated_at: datetime
+    ) -> tuple[PqcPortfolio, Report]:
+        package_refs: dict[UUID | None, list[RepositoryRef]] = {}
+        model = self._build(filter, package_refs)
+        coverage = {
+            scope.product_id: _manifest_report_counts(
+                package_refs[scope.product_id],
+                self._code_facts.package_scan_coverage(package_refs[scope.product_id]),
+                len(scope.repositories),
+            )
+            for scope in model.scopes
+        }
+        return model, self.report(model, generated_at, coverage)
+
+    def report(
+        self,
+        model: PqcPortfolio,
+        generated_at: datetime,
+        coverage: Mapping[
+            UUID | None,
+            Collection[tuple[UnresolvedManifest, ...] | None] | _ManifestReportCounts,
+        ]
+        | None = None,
+    ) -> Report:
+        sections = []
+        for scope in model.scopes:
+            sections.extend(_pqc_scope_sections(scope))
+            if coverage is not None:
+                scoped = coverage[scope.product_id]
+                counts = (
+                    scoped
+                    if isinstance(scoped, _ManifestReportCounts)
+                    else _manifest_gap_counts(scoped, len(scope.repositories))
+                )
+                sections.extend(_manifest_gap_sections(counts, "commit", "commits"))
         if model.products:
             sections.append(
                 _table_section(
@@ -3598,7 +4012,8 @@ class PqcVendorsView:
             raise ValidationError("the pqc-vendors view reads the latest claims and manifests")
         claims = self._pqc.vendor_claims()
         _, _, repositories = _scope(self._portfolio, filter)
-        held, unmeasured = _manifest_holders(self._exposure, self._portfolio, repositories)
+        heads = self._portfolio.default_refs([r.id for r in repositories if r.id is not None])
+        held, unmeasured = _manifest_holders(self._exposure, heads.values(), len(repositories))
         rows = sorted(
             (PqcVendorRow(claim=c, repositories=_vendor_holders(c, held)) for c in claims.vendors),
             key=lambda r: (
@@ -3607,7 +4022,7 @@ class PqcVendorsView:
                 r.claim.id,
             ),
         )
-        return PqcVendorRoadmap(
+        model = PqcVendorRoadmap(
             claims_artifact_id=claims.artifact_id,
             version=claims.version,
             updated=claims.updated,
@@ -3616,6 +4031,9 @@ class PqcVendorsView:
             unmeasured=unmeasured,
             blocked_external=self._blocked_external({r.id: r.url for r in repositories if r.id}),
         )
+        # By alias: the wire shape REST serves, where a claim's vendor_class is "class".
+        contracts.validate_view(self.name, model.model_dump(mode="json", by_alias=True))
+        return model
 
     def _blocked_external(self, urls: dict[UUID, str]) -> tuple[str, ...]:
         """The repositories whose newest-assessed commit reads blocked-external."""
@@ -3640,9 +4058,11 @@ class PqcVendorsView:
         summary = (
             f"Claims v{model.version} (updated {model.updated}): curated status claims dated per "
             "row; re-verify before external use. The delegated / blocked-external class: crypto "
-            "the fleet cannot fix locally, sorted worst first. Fleet counts are the repositories "
-            f"whose default-branch manifest SBOM holds a vendor's packages ({measured} of "
+            "the fleet cannot fix locally, sorted worst first. Observed counts are the "
+            "repositories whose default-branch manifest SBOM holds a vendor's packages "
+            f"({measured} of "
             f"{model.repositories} measured; the rest are not measured, not zero)."
+            " A zero count does not prove absence where manifest coverage is unknown."
         )
         rows = [r.claim for r in model.vendors]
         return Report(
@@ -3843,10 +4263,11 @@ def _pqc_scope_sections(scope: PqcPortfolioScope) -> list[Section]:
             body=", ".join(blocked) or "_None._",
         ),
         _table_section(
-            "Crypto packages (manifest SBOMs)",
+            "Observed crypto packages (manifest SBOMs)",
             ("package", "provider", "repos"),
             [(p.package, p.provider or "-", str(p.repositories)) for p in scope.packages],
-            "_No crypto packages in the scope's manifest SBOMs._",
+            "_No crypto packages observed. Absence is unknown where manifest coverage is "
+            "missing or unresolved._",
         ),
         *(
             [Section(heading="Without a manifest SBOM", body=f"{scope.without_sbom} repositories.")]
@@ -3866,11 +4287,16 @@ class ComplianceDashboardView:
 
     def build(self, filter: ViewFilter) -> ComplianceDashboard:
         _fleet_only(self.name, filter)
+        if filter.as_of is not None:
+            # never current posture served as if it were historical
+            raise ValidationError("the compliance view reads posture as it stands; no as_of")
         every = ComplianceFilter()
-        return ComplianceDashboard(
+        model = ComplianceDashboard(
             by_framework=tuple(self._compliance.summary(every, ComplianceDimension.FRAMEWORK)),
             by_scope=tuple(self._compliance.summary(every, ComplianceDimension.SCOPE)),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: ComplianceDashboard, generated_at: datetime) -> Report:
         def rows(rollups: Sequence[ComplianceRollup]) -> list[tuple[str, ...]]:
@@ -3936,7 +4362,7 @@ class ProgramView:
         if window is None:
             raise ValidationError("the program view needs a window")
         spent = SpendFilter(window=window)
-        return ProgramMetrics(
+        model = ProgramMetrics(
             window=window,
             bucket=filter.bucket,
             spend=self._spend.attribute(window),
@@ -3953,6 +4379,8 @@ class ProgramView:
                 for a in sorted(self._assets())
             },
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: ProgramMetrics, generated_at: datetime) -> Report:
         s = model.spend
@@ -4037,16 +4465,21 @@ class ExecutiveSummaryView:
         self._census = census
 
     def build(self, filter: ViewFilter) -> ExecutiveSummary:
-        products, shipped, repositories, views = _scoped_findings(
-            self._findings, self._portfolio, filter
-        )
+        model = self.compose(filter)
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
+
+    def compose(self, filter: ViewFilter) -> ExecutiveSummary:
+        """The summary before its contract check, for a composite that reads only part of it
+        (the scoreboard's counts): drift in a field it never reads must not fail it."""
+        products, shipped, repositories = _scope(self._portfolio, filter)
         urls = {r.id: r.url for r in repositories}
-        opened = [v for found in views.values() for v in found if _is(v, _OPEN)]
-        hardening = [v for found in views.values() for v in found if _is(v, _HARDENING)]
         by_language: defaultdict[str, list[UUID]] = defaultdict(list)
+        measured_of = _measured_of(self._code_facts, self._portfolio, repositories, filter.as_of)
         for r in repositories:
-            primary = _measured(self._code_facts, self._portfolio, r, filter.as_of).primary
+            primary = measured_of[r.id].primary  # type: ignore[index,union-attr]
             by_language[primary or "unknown"].append(r.id)  # type: ignore[arg-type]
+        language_of = {r: lang for lang, ids in by_language.items() for r in ids}
         profiles = self._assessment.privileges(AssessmentFilter(), list(urls), filter.as_of)
         fleet = not (filter.product_ids or filter.team_ids)
         panels = set(filter.executive_panels)
@@ -4106,15 +4539,34 @@ class ExecutiveSummaryView:
         if ExecutivePanel.IAC in panels:
             if self._census is None:
                 raise ConfigError("executive IaC panel has no census view wired")
-            census = self._census.build(filter)
+            census = self._census.compose(filter)
+            # the audit rows are read before the fold so it can keep only the audit
+            # repositories' views for the panel — a bounded set, never the estate's
+            audits = list(self._assessment.cloud_config_audits(tuple(urls), filter.as_of))
+        else:
+            audits = []
+        # the summary's census: the estate is counted one bounded batch at a time — no
+        # locations, nothing held but the panels' own rows — over the shared loads when a
+        # composed build (the scoreboard) wrapped one around the summary
+        summary = _SummaryCensus(
+            counted=_Counted(filter, products, shipped, repositories),
+            urls=urls,
+            audit_repositories={rid for rid, _, _ in audits},
+            language_of=language_of,
+        )
+        self._findings.census_fold(
+            [r.id for r in repositories],
+            summary.census,
+            filter.as_of,  # type: ignore[misc,arg-type]
+            cwes=True,
+        )
+        if ExecutivePanel.IAC in panels:
             targets = []
-            for rid, assessment, doc in self._assessment.cloud_config_audits(
-                tuple(urls), filter.as_of
-            ):
+            for rid, assessment, doc in audits:
                 reported = {
                     o.finding_id for o in self._findings.occurrences(assessment_id=assessment.id)
                 }
-                found = [v for v in views[rid] if v.finding.id in reported]
+                found = [v for v in summary.audited.get(rid, ()) if v.finding.id in reported]
                 unsuppressed = [f for f in doc.findings if f.status != "suppressed"]
                 severities = Counter(f.severity or "unrated" for f in unsuppressed)
                 targets.append(
@@ -4135,25 +4587,23 @@ class ExecutiveSummaryView:
                 findings=census.cloud_config,
                 targets=tuple(sorted(targets, key=lambda r: (-r.unsuppressed, r.repository))),
             )
-        counted = _Counted(filter, products, shipped, repositories)
-        counted.census(_census_row(v) for vs in views.values() for v in vs)
         return ExecutiveSummary(
-            rollup=counted.rollup(),
+            rollup=summary.counted.rollup(),
             credential_leaks=tuple(
                 sorted(
-                    (_top(v, urls[v.finding.repository_id]) for v in opened if _credential(v)),
+                    summary.leaks,
                     key=lambda t: (_severity_rank(t.severity), t.repository_url, t.title),
                 )
             ),
-            themes=_themes(opened),
-            hardening_themes=_themes(hardening),
+            themes=summary.theme_counts(summary.themes),
+            hardening_themes=summary.theme_counts(summary.hardening_themes),
             languages=tuple(
                 sorted(
                     (
                         LanguageSeverity(
                             language=language,
                             repositories=len(ids),
-                            open=_tally(v for r in ids for v in views[r]).open,
+                            open=summary.languages[language].tally().open,
                         )
                         for language, ids in by_language.items()
                     ),
@@ -4190,7 +4640,8 @@ class ExecutiveSummaryView:
             f"{len(rollup.repositories)} repositories: {t.open.total} open findings "
             f"({_severities(t.open)}); {with_critical} repositories with at least one critical. "
             f"{len(model.credential_leaks)} open credential or secret leaks. "
-            f"Not counted as open: {t.false_positive} false positives, {t.resolved} resolved, "
+            f"Not counted as open: {t.false_positive} false positives, "
+            f"{t.not_affected} not affected, {t.resolved} resolved, "
             f"{t.risk_accepted} risk accepted, {t.hardening} hardening."
         )
         if rollup.as_of is not None:
@@ -4472,7 +4923,7 @@ _THEMES = {
 
 
 def _reported(tally: FindingTally) -> bool:
-    return bool(tally.tracked or tally.false_positive)
+    return bool(tally.tracked or tally.false_positive or tally.not_affected)
 
 
 def _credential(view: FindingView) -> bool:
@@ -4481,25 +4932,19 @@ def _credential(view: FindingView) -> bool:
     )
 
 
-def _themes(views: Iterable[FindingView]) -> dict[str, int]:
-    """Findings per risk theme, largest first; a finding counts once in each theme its CWEs
-    map to, and under Other when none do."""
-    counts = Counter(
-        theme
-        for v in views
-        for theme in ({_THEMES[c] for c in v.cwes if c in _THEMES} or {"Other"})
-    )
-    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+def _themes_of(view: FindingView) -> set[str]:
+    """The risk themes a finding counts under: each theme its CWEs map to, else Other."""
+    return {_THEMES[c] for c in view.cwes if c in _THEMES} or {"Other"}
 
 
-def _top_row(f: TopFinding) -> tuple[str, ...]:
+def _top_row(f: FindingHeadline) -> tuple[str, ...]:
     return (
         f.repository_url,
         f.title,
-        "-" if f.severity is None else str(f.severity),
-        "-" if f.cvss_score is None else str(f.cvss_score),
+        "—" if f.severity is None else str(f.severity),
+        "—" if f.cvss_score is None else canonical_decimal(f.cvss_score),
         "yes" if f.execution_proven else "",
-        "-" if f.sla_due is None else f.sla_due.date().isoformat(),
+        "—" if f.sla_due is None else f.sla_due.date().isoformat(),
     )
 
 
@@ -4524,7 +4969,7 @@ class PrivilegesView:
             )
             for p in profiles
         )
-        return PrivilegesRollup(
+        model = PrivilegesRollup(
             as_of=filter.as_of,
             rows=tuple(
                 sorted(
@@ -4538,6 +4983,8 @@ class PrivilegesView:
                 )
             ),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: PrivilegesRollup, generated_at: datetime) -> Report:
         rows = model.rows
@@ -4679,11 +5126,24 @@ class ScoreboardView:
 
     def build(self, filter: ViewFilter) -> Scoreboard:
         at = filter.model_copy(update={"as_of": filter.as_of or self._clock.now()})
-        summary = self._executive.build(at)
-        trend = self._trend.build(at)
-        register = self._threats.build(at)
+        with self._findings.shared():  # one fleet facts load behind every sub-view
+            # the summary's compose, not its build: the scoreboard reads only its rollup,
+            # leak count and top themes, so drift in a field it never reads must not fail it
+            summary = self._executive.compose(at)
+            # the trend's compose, not its build: the scoreboard reads only its last
+            # point, so drift in a field it never reads must not fail it
+            trend = self._trend.compose(at)
+            # likewise the register's: the scoreboard reads only its model and threat counts
+            register = self._threats.compose(at)
+            filed = sum(
+                c.filed_at is not None
+                for clocks in self._findings.clocks_in(
+                    [r.repository_id for r in summary.rollup.repositories], at.as_of
+                ).values()
+                for c in clocks
+            )
         rollup, t = summary.rollup, summary.rollup.total
-        return Scoreboard(
+        model = Scoreboard(
             as_of=at.as_of,
             repositories=len(rollup.repositories),
             reported=sum(_reported(r.tally) for r in rollup.repositories),
@@ -4702,25 +5162,25 @@ class ScoreboardView:
             threat_models=register.models,
             threats=len(register.threats),
             open_threats=sum(r.threat.status in _OPEN_THREATS for r in register.threats),
-            filed=sum(
-                c.filed_at is not None
-                for r in rollup.repositories
-                for c in self._findings.clocks(
-                    FindingFilter(repository_id=r.repository_id, as_of=at.as_of)
-                )
-            ),
+            filed=filed,
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: Scoreboard, generated_at: datetime) -> Report:
         p, o = model.trend, model.open
-        mean = "-" if p is None or not o.total else round(p.risk_index / o.total, 2)
-        mttr = "-" if p is None or p.mttr_days is None else p.mttr_days
+        mean = (
+            "—"
+            if p is None or p.risk_index is None or not o.total
+            else round(p.risk_index / o.total, 2)
+        )
+        mttr = "—" if p is None or p.mttr_days is None else p.mttr_days
         rows = {
             "Scale and coverage": [
                 ("Repositories in scope", model.repositories),
                 ("With findings reported", model.reported),
                 ("With a decision recorded (ledger coverage)", model.dispositioned),
-                ("Ledger coverage, latest bucket (%)", "-" if p is None else p.coverage),
+                ("Ledger coverage, latest bucket (%)", "—" if p is None else p.coverage),
                 ("Threat models", model.threat_models),
             ],
             "Findings and impact": [
@@ -4729,12 +5189,15 @@ class ScoreboardView:
                 ("Repositories with an open critical", model.repositories_with_critical),
                 ("Repositories with an open high", model.repositories_with_high),
                 ("Credential or secret leaks open", model.credential_leaks),
-                ("Risk index (CVSS sum of open)", "-" if p is None else p.risk_index),
+                (
+                    "Risk index (CVSS sum of open)",
+                    "—" if p is None or p.risk_index is None else p.risk_index,
+                ),
                 ("Mean CVSS of open", mean),
                 ("Hardening backlog", model.hardening),
                 ("Risk accepted", model.risk_accepted),
                 ("Threats / open", f"{model.threats} / {model.open_threats}"),
-                ("Top risk themes", ", ".join(f"{k} {n}" for k, n in model.themes.items()) or "-"),
+                ("Top risk themes", ", ".join(f"{k} {n}" for k, n in model.themes.items()) or "—"),
             ],
             "Empirical validation": [
                 ("Execution-proven open findings", model.execution_proven),
@@ -4743,7 +5206,7 @@ class ScoreboardView:
             "Delivery and adoption": [
                 ("Findings resolved", model.resolved),
                 ("Findings filed in Jira", model.filed),
-                ("Remediation velocity, latest bucket", "-" if p is None else p.resolved),
+                ("Remediation velocity, latest bucket", "—" if p is None else p.resolved),
                 ("MTTR, latest bucket (days)", mttr),
             ],
         }
@@ -4791,14 +5254,22 @@ class CensusView:
         self._clock = clock
 
     def build(self, filter: ViewFilter) -> Census:
+        model = self.compose(filter)
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
+
+    def compose(self, filter: ViewFilter) -> Census:
+        """The census before its contract check, for a composite that reads only part of it (the
+        executive summary's IaC panel): drift in a field it never reads must not fail it."""
         as_of = filter.as_of or self._clock.now()
         named, _, repositories = _scope(self._portfolio, filter)
         in_scope = {r.id for r in repositories}
         doc = self._portfolio.corpus_registry(filter.as_of)
         registry = CorpusRegistry() if doc is None else CorpusRegistry.of(doc)
         products = named or list(every_item(self._portfolio.list_products))
+        shipped_of = self._portfolio.list_product_refs_of(p.id for p in products)
         shipped = {
-            p.id: {r.repository_id for r in self._portfolio.list_product_refs(p.id)} & in_scope  # type: ignore[arg-type]
+            p.id: {r.repository_id for r in shipped_of.get(p.id, ())} & in_scope  # type: ignore[arg-type]
             for p in products
         }
         listed = [
@@ -4819,16 +5290,26 @@ class CensusView:
                 classes[r].add(p.ownership)  # type: ignore[arg-type]
         population = self._assessment.population(as_of, AssessmentFilter(), list(in_scope))  # type: ignore[arg-type]
         audits = {row.repository_id: row for row in population.rows if row.kind == _CENSUS_AUDIT}
-        line = default_line(self._portfolio.inventory.list_refs_of(in_scope))  # type: ignore[arg-type]
+        listed_refs = self._portfolio.inventory.list_refs_of(in_scope)  # type: ignore[arg-type]
+        line = default_line(listed_refs)
+        # the whole scope in three batched reads: findings and their facts, assessments,
+        # occurrences — never one round trip per repository
+        views_of = self._findings.all_in(in_scope, as_of=filter.as_of)
+        # A cursor page over a whole scope's refs would re-read every batch per page.
+        held_of = self._assessment.held_in(in_scope, as_of)
+        ids = [v.finding.id for found in views_of.values() for v in found]  # type: ignore[union-attr]
+        seen: defaultdict[UUID, list[Occurrence]] = defaultdict(list)
+        for o in self._findings.occurrences(finding_ids=ids) if ids else ():
+            seen[o.finding_id].append(o)
         cuts: defaultdict[OwnershipClass | None, Counter[str]] = defaultdict(Counter)
         layers: Counter[str] = Counter()
         reported = dispositioned = 0
         for r in repositories:
-            views = self._findings.all(FindingFilter(repository_id=r.id, as_of=filter.as_of))  # type: ignore[arg-type]
+            views = views_of.get(r.id, [])  # type: ignore[arg-type]
             tally = _tally(views)
             reported += _reported(tally)
             dispositioned += bool(tally.decided)
-            counted = self._counted(r.id, views, as_of, line, layers)  # type: ignore[arg-type]
+            counted = self._counted(views, line, layers, held_of.get(r.id, {}), seen)  # type: ignore[arg-type]
             row = audits.get(r.id)  # type: ignore[arg-type]
             if row is not None:
                 counted.update(
@@ -4838,7 +5319,7 @@ class CensusView:
                 )
             for ownership in classes.get(r.id) or {None}:  # type: ignore[arg-type]
                 cuts[ownership] += counted
-        return Census(
+        model = Census(
             as_of=as_of,
             repositories=len(repositories),
             reported=reported,
@@ -4854,35 +5335,31 @@ class CensusView:
             container=_census_layer(layers, AssessmentKind.CONTAINER),
             unregistered=tuple(r.url for r in repositories if r.id not in classes),
         )
+        return model
 
     def _counted(
         self,
-        repository_id: UUID,
         views: list[FindingView],
-        as_of: datetime,
         line: set[UUID],
         layers: Counter[str],
+        held: Mapping[UUID, Assessment],
+        seen: Mapping[UUID, Sequence[Occurrence]],
     ) -> Counter[str]:
         """The repository's census counts; findings only a declared-IaC or container
         assessment reported go to `layers`, keyed by that kind."""
-        held = {
-            a.id: a
-            for a in self._assessment.list_for_repository(repository_id)
-            if a.occurred_at <= as_of
-        }
-        seen: defaultdict[UUID, list[Occurrence]] = defaultdict(list)
-        ids = [v.finding.id for v in views]
-        for o in self._findings.occurrences(finding_ids=ids) if ids else ():  # type: ignore[arg-type]
-            if o.assessment_id in held:
-                seen[o.finding_id].append(o)
         counted: Counter[str] = Counter(repositories=1)
         for v in views:
-            found = [held[o.assessment_id] for o in seen[v.finding.id]]  # type: ignore[index]
+            found = [
+                held[o.assessment_id] for o in seen.get(v.finding.id, ()) if o.assessment_id in held
+            ]
             kinds = {a.kind for a in found}
             state, severity = v.state(), str(v.effective_severity)
             layer = next((k for k in _CENSUS_LAYERS if kinds == {k}), None)
             if layer is not None:
-                layers[f"{layer}.{'fp' if state is _FALSE_POSITIVE else severity}"] += 1
+                fp = state is _FALSE_POSITIVE and not v.is_not_affected()
+                if state is _FALSE_POSITIVE and not fp:
+                    continue  # not affected: closed, and never a census false positive
+                layers[f"{layer}.{'fp' if fp else severity}"] += 1
                 continue
             head = sum(a.repository_ref_id in line for a in found)
             if not found or (not head and state in _NOT_VULNERABILITY):
@@ -4890,7 +5367,8 @@ class CensusView:
             if not head:
                 counted["branch_only"] += 1
             elif state is _FALSE_POSITIVE:
-                counted["false_positives"] += 1
+                if not v.is_not_affected():  # not affected: closed, but no false positive
+                    counted["false_positives"] += 1
             elif state is _HARDENING:
                 counted["hardening"] += 1
             else:
@@ -4925,7 +5403,7 @@ class CensusView:
                 str(c.audits),
                 str(c.distinct.total),
                 str(c.open.total),
-                *_counts(c.open)[:5],
+                *_counts(c.open, unrated=True)[:6],
                 str(c.hardening),
                 str(c.false_positives),
                 str(c.occurrences),
@@ -4946,7 +5424,7 @@ class CensusView:
             (
                 name,
                 str(layer.findings.total),
-                *_counts(layer.findings)[:5],
+                *_counts(layer.findings, unrated=True)[:6],
                 str(layer.false_positives),
             )
             for name, layer in (
@@ -4973,6 +5451,7 @@ class CensusView:
                         "medium",
                         "low",
                         "info",
+                        "unrated",
                         "hardening",
                         "false positives",
                         "occurrences",
@@ -4986,8 +5465,8 @@ class CensusView:
                     [
                         (
                             p.slug,
-                            str(p.ownership or "-"),
-                            p.business_unit or "-",
+                            str(p.ownership or "—"),
+                            p.business_unit or "—",
                             str(p.repositories),
                         )
                         for p in model.products
@@ -5025,6 +5504,7 @@ class CensusView:
                             "medium",
                             "low",
                             "info",
+                            "unrated",
                             "false positives",
                         ),
                         rows=tuple(layers),
@@ -5076,7 +5556,11 @@ def _census_layer(layers: Counter[str], kind: AssessmentKind) -> CensusLayer:
 
 
 def _by_severity(counted: Counter[str], prefix: str) -> SeverityCounts:
-    return SeverityCounts(**{str(s): counted[f"{prefix}.{s}"] for s in Severity})
+    """The prefix's counts by severity; an unrated finding is keyed by str(None), so unrated
+    reads that key (dropping it lost every unrated finding from the census)."""
+    return SeverityCounts(
+        **{str(s): counted[f"{prefix}.{s}"] for s in Severity}, unrated=counted[f"{prefix}.None"]
+    )
 
 
 class ReviewCardView:
@@ -5108,14 +5592,7 @@ class ReviewCardView:
                     finding=views[c.finding_id],
                     refutation=None
                     if c.kind == ReviewCaseKind.NEEDS_REVIEW
-                    else next(
-                        (
-                            d
-                            for d in reversed(self._findings.history(c.finding_id))
-                            if d.validity == Validity.FALSE_POSITIVE
-                        ),
-                        None,
-                    ),
+                    else _card_refutation(c.kind, self._findings.history(c.finding_id)),
                 )
                 for c in cases
             )
@@ -5130,7 +5607,8 @@ class ReviewCardView:
             f"{len(groups['signoff'])} awaiting human sign-off, {len(groups['review'])} "
             f"needs-review item(s), {len(groups['attention'])} attention item(s) (overrides / "
             "second-signer / conflicts).\n\nMark ONE box per card ([x]) and add a rationale "
-            "where required. Signing records a false positive attributed to you; `keep_open` "
+            "where required. Signing records the card's refutation (false positive or not "
+            "affected, as the card names) attributed to you; `keep_open` "
             "records a human `confirmed` (your rationale required); `defer` leaves it pending. "
             "Every decision remains overridable by execution evidence."
         )
@@ -5153,6 +5631,22 @@ class ReviewCardView:
         )
 
 
+def _card_refutation(kind: ReviewCaseKind, history: Sequence[Decision]) -> Decision | None:
+    """The refutation a card puts in front of a reviewer, read like the fold reads it
+    (restated decisions excluded): a sign-off card shows the machine refutation awaiting a
+    person; a second-signer or override card the latest human refutation; a conflict card the
+    one the fold weighs (`weighed_refutation`: evidence grade first, then recency)."""
+    refutations = [d for d in effective_decisions(history) if d.validity in REFUTED_VALIDITY]
+    human = [d for d in refutations if (d.actor or "").startswith(f"{ActorKind.HUMAN}:")]
+    if kind in (ReviewCaseKind.FP_REASSERTION_BLOCKED, ReviewCaseKind.FP_OVERRIDDEN):
+        chosen = human
+    elif kind == ReviewCaseKind.CONFLICT:
+        return weighed_refutation(history)
+    else:
+        chosen = refutations
+    return chosen[-1] if chosen else None
+
+
 _CARD_GROUPS = {
     "signoff": (ReviewCaseKind.AWAITING_SIGNOFF,),
     "attention": (
@@ -5165,35 +5659,49 @@ _CARD_GROUPS = {
 _ATTENTION = {
     ReviewCaseKind.FP_OVERRIDDEN: (
         "FP OVERRIDDEN BY EXECUTION EVIDENCE",
-        "A reproducing exploit/crash confirmed this finding over a prior human false-positive "
-        "assertion (both events remain in the ledger with attribution). No action is required — "
-        "validity is `confirmed`. Re-asserting false positive now requires TWO independent "
-        "identity-verified humans addressing the PoC.",
+        "A reproducing exploit/crash confirmed this finding over a prior human refutation "
+        "({refutation}; both events remain in the ledger with attribution). No action is "
+        "required — validity is `confirmed`. Re-asserting {refutation} now requires TWO "
+        "independent identity-verified humans addressing the PoC.",
     ),
     ReviewCaseKind.FP_REASSERTION_BLOCKED: (
         "SECOND SIGNER NEEDED (two-person rule)",
-        "One human re-asserted false positive AFTER execution-verified confirmation. The "
-        "two-person rule holds validity at `confirmed` until a SECOND independent "
-        "identity-verified human concurs. If you are that second reviewer and you concur, mark "
-        "false_positive below WITH your own rationale addressing the PoC; keep_open leaves the "
-        "confirmation standing.",
+        "One human re-asserted a refutation ({refutation}) AFTER execution-verified "
+        "confirmation. The two-person rule holds validity at `confirmed` until a SECOND "
+        "independent identity-verified human concurs. If you are that second reviewer and you "
+        "concur, mark {refutation} below WITH your own rationale addressing the PoC; keep_open "
+        "leaves the confirmation standing.",
     ),
     ReviewCaseKind.CONFLICT: (
         "CONFLICTING DETERMINATIONS — adjudicate",
-        "The ledger carries both `confirmed` and `false_positive` determinations for this "
+        "The ledger carries both `confirmed` and `{refutation}` determinations for this "
         "finding. Adjudicate: your decision below records a fresh human determination "
         "(rationale in your own words required either way for a conflict).",
     ),
 }
-_DECISION_FORM = (
-    "DECISION: [ ] false_positive   [ ] keep_open   [ ] defer\n"
-    "RATIONALE: (required for keep_open; blank adopts the machine rationale for false_positive)"
-)
-_IF_YOU_SIGN = (
-    "**IF YOU SIGN:** validity → false_positive, attributed to you (identity-verified). The "
-    "finding stays in the refuted register — a reproducing exploit from fuzzing or live "
-    "validation can still override your signature (`fp_overridden`)."
-)
+
+
+def _refutation(validity: Validity | str | None) -> Validity:
+    """The card's refutation: one of the two refuting validities, false_positive otherwise."""
+    return Validity(validity) if validity in REFUTED_VALIDITY else Validity.FALSE_POSITIVE
+
+
+def _decision_form(refuted: Validity = Validity.FALSE_POSITIVE) -> str:
+    """The card's answer form: signing states the card's own refutation, never a different one."""
+    said = _refutation(refuted).value
+    return (
+        f"DECISION: [ ] {said}   [ ] keep_open   [ ] defer\n"
+        f"RATIONALE: (required for keep_open; blank adopts the machine rationale for {said})"
+    )
+
+
+def _if_you_sign(refuted: Validity = Validity.FALSE_POSITIVE) -> str:
+    refuted = _refutation(refuted)
+    return (
+        f"**IF YOU SIGN:** validity → {refuted.value}, attributed to you (identity-verified). The "
+        "finding stays in the refuted register — a reproducing exploit from fuzzing or live "
+        "validation can still override your signature (`fp_overridden`)."
+    )
 
 
 def _card(card: ReviewCard, idx: int, total: int) -> str:
@@ -5210,16 +5718,19 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
                 "Resolve by confirming or rejecting the review item with a resolution note.",
             )
         )
-    last = "" if ref is None else "> Last FP rationale: " + _clip(ref.rationale, 400)
+    refuting = _refutation(ref.validity if ref is not None else None)
+    said = refuting.value
+    last = "" if ref is None else f"> Last {said} rationale: " + _clip(ref.rationale, 400)
     if case.kind in _ATTENTION:
         header, why = _ATTENTION[case.kind]
+        why = why.replace("{refutation}", said)
         form = case.kind != ReviewCaseKind.FP_OVERRIDDEN
         parts = (
             marker if form else "",
             f"### {idx}/{total} — {header} — {title}",
             why,
             last,
-            _DECISION_FORM if form else "",
+            _decision_form(refuting) if form else "",
         )
         return "\n\n".join(p for p in parts if p)
     loc = view.locations[0] if view.locations else None
@@ -5231,7 +5742,7 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
     refuted = (
         "**THE REFUTATION**: none recorded"
         if ref is None
-        else f"**THE REFUTATION** ({_clip(ref.actor or 'machine', 120)} · "
+        else f"**THE REFUTATION** ({said}; {_clip(ref.actor or 'machine', 120)} · "
         f"{ref.occurred_at.date().isoformat()})\n\n> {_clip(ref.rationale, 700)}"
     )
     claim = (
@@ -5239,7 +5750,14 @@ def _card(card: ReviewCard, idx: int, total: int) -> str:
         f"`{where.replace('`', '')}`"
     )
     return "\n\n".join(
-        (marker, f"### {idx}/{total} — {title}", claim, refuted, _IF_YOU_SIGN, _DECISION_FORM)
+        (
+            marker,
+            f"### {idx}/{total} — {title}",
+            claim,
+            refuted,
+            _if_you_sign(refuting),
+            _decision_form(refuting),
+        )
     )
 
 
@@ -5285,7 +5803,14 @@ class TriageView:
         findings = doc.findings
         by: dict[str, list[Any]] = {
             v: []
-            for v in ("true_positive", "hardening", "undetermined", "false_positive", "duplicate")
+            for v in (
+                "true_positive",
+                "hardening",
+                "undetermined",
+                "false_positive",
+                "not_affected",
+                "duplicate",
+            )
         }
         for finding in findings:
             verdict = (
@@ -5340,16 +5865,26 @@ class TriageView:
                     ),
                 )
             )
-        dropped = [
-            (
-                f.id,
-                f.title,
-                _where(f),
-                (", ".join(f.refute_reasons) or "refuted")
-                + (f" (rule {f.exclusion_rule})" if f.exclusion_rule is not None else ""),
-            )
-            for f in by["false_positive"]
-        ] + [(f.id, f.title, _where(f), f"duplicate of {f.duplicate_of}") for f in by["duplicate"]]
+        dropped = (
+            [
+                (
+                    f.id,
+                    f.title,
+                    _where(f),
+                    (", ".join(f.refute_reasons) or "refuted")
+                    + (f" (rule {f.exclusion_rule})" if f.exclusion_rule is not None else ""),
+                )
+                for f in by["false_positive"]
+            ]
+            + [
+                (f.id, f.title, _where(f), f"not affected: {_first_sentence(f.rationale)}")
+                for f in by["not_affected"]
+            ]
+            + [
+                (f.id, f.title, _where(f), f"duplicate of {f.duplicate_of}")
+                for f in by["duplicate"]
+            ]
+        )
         sections.append(
             Section(
                 heading="Dropped",
@@ -5372,6 +5907,11 @@ class TriageView:
             f"{s.input_count} in: {s.true_positives} confirmed ({severities}), "
             f"{s.hardening} hardening, {s.undetermined} undetermined, {s.duplicates} duplicates, "
             f"{s.false_positives} false positives"
+            + (
+                f", {s.not_affected} not affected"
+                if getattr(s, "not_affected", None) is not None
+                else ""  # a summary written before the verdict states no count: none shown
+            )
         )
         context = (
             f"Context: {inline(ctx.mode)}; environment = {inline(ctx.environment)}; "
@@ -5435,7 +5975,9 @@ def _where(f: Any) -> str:
 def _votes(v: Any) -> str:
     if v is None:
         return "-"
-    return f"{v.true_positive}T/{v.hardening}H/{v.false_positive}F/{v.cannot_verify}C"
+    na = getattr(v, "not_affected", None)  # absent in tallies written before the verdict
+    counted = "" if na is None else f"{na}N/"
+    return f"{v.true_positive}T/{v.hardening}H/{v.false_positive}F/{counted}{v.cannot_verify}C"
 
 
 def _first_sentence(text: str | None, limit: int = 220) -> str:
@@ -5457,7 +5999,7 @@ class SlaView:
         self,
         findings: FindingService,
         portfolio: PortfolioService,
-        policy: SlaPolicy | None,
+        policy: Callable[[], SlaPolicy | None],
         clock: Clock,
         *,
         recorded: ArtifactPublisher | None = None,
@@ -5474,29 +6016,34 @@ class SlaView:
         doc = None if self._recorded is None else self._recorded.latest(SlaPolicyArtifact)
         if doc is not None:
             return SlaPolicy.model_validate(json.loads(doc.payload))
-        if self._policy is None:
+        policy = self._policy()
+        if policy is None:
             raise NotFoundError(
                 "no SLA policy: record one (InsightService.record_sla_policy) or register a default"
             )
-        return self._policy
+        return policy
 
     def build(self, filter: ViewFilter) -> SlaDashboard:
         policy = self.policy()
         as_of = filter.as_of or self._clock.now()
         _, _, repositories = _scope(self._portfolio, filter)
+        owners_of = self._portfolio.list_owners_of(
+            [r.id for r in repositories if r.id],
+            filter.as_of,  # type: ignore[arg-type]
+        )
+        clocks_of = self._findings.clocks_in(
+            [r.id for r in repositories if r.id],
+            filter.as_of,  # type: ignore[arg-type,misc]
+        )
         clocked = [
             (repository, clock, owners)
             for repository in repositories
-            for owners in [
-                tuple(t.name for t in self._portfolio.list_owners(repository.id, filter.as_of))  # type: ignore[arg-type]
-            ]
-            for clock in self._findings.clocks(
-                FindingFilter(repository_id=repository.id, as_of=filter.as_of)  # type: ignore[arg-type]
-            )
+            for owners in [tuple(t.name for t in owners_of.get(repository.id, ()))]  # type: ignore[arg-type,union-attr]
+            for clock in clocks_of.get(repository.id, ())  # type: ignore[arg-type]
             if clock.view.state() not in (FindingState.FALSE_POSITIVE, FindingState.HARDENING)
         ]
         profiles = sorted(policy.profiles.items(), key=lambda p: (not p[1].default, p[0]))
-        return SlaDashboard(
+        model = SlaDashboard(
             policy_name=policy.policy_name,
             source=policy.source,
             clock_start=policy.clock_start,
@@ -5505,6 +6052,8 @@ class SlaView:
                 _sla_profile(n, p, policy.clock_start, clocked, as_of) for n, p in profiles
             ),
         )
+        contracts.validate_view(self.name, model.model_dump(mode="json"))
+        return model
 
     def report(self, model: SlaDashboard, generated_at: datetime) -> Report:
         # NEED(registry): product-definitions door for the digest's accountable contacts
@@ -5572,7 +6121,7 @@ class SlaView:
                         (
                             e.repository_url,
                             e.title,
-                            "-" if e.severity is None else str(e.severity),
+                            "—" if e.severity is None else str(e.severity),
                             ", ".join(e.teams),
                             e.due.date().isoformat(),
                             str(e.days_overdue),
@@ -5621,7 +6170,7 @@ def _sla_profile(
     for repository, clock, owners in clocked:
         view = clock.view
         severity = view.effective_severity
-        cvss = view.occurrence.cvss_score if view.occurrence else None
+        cvss = view.effective_cvss_score
         floored = floor is not None and cvss is not None and cvss >= floor.threshold
         if severity not in profile.slas and not floored:
             counts["out_of_profile_scope"] += 1
@@ -5856,7 +6405,7 @@ def _report_result(finding: dict[str, Any], categories: list[str]) -> dict[str, 
         "properties": properties,
     }
     if suppressions := _suppressions(
-        disposition.get("validity") == "false_positive",
+        disposition.get("validity"),
         disposition.get("resolution") == "risk_accepted",
     ):
         result["suppressions"] = suppressions
@@ -5873,11 +6422,13 @@ def _message(title: str, *parts: str | None) -> str:
     return "\n\n".join([title, *(p for p in parts if p)])
 
 
-def _suppressions(false_positive: bool, risk_accepted: bool) -> list[dict[str, str]]:
+def _suppressions(validity: str | None, risk_accepted: bool) -> list[dict[str, str]]:
+    """A refuted finding (false_positive or not_affected) or an accepted risk is suppressed,
+    with the disposition that closed it as the justification."""
     return [
         {"kind": "external", "status": "accepted", "justification": f"traust disposition: {why}"}
         for said, why in (
-            (false_positive, "validity=false_positive"),
+            (validity in REFUTED_VALIDITY, f"validity={validity}"),
             (risk_accepted, "resolution=risk_accepted"),
         )
         if said
@@ -6010,10 +6561,18 @@ def _sarif_result(view: FindingView, rule_index: int) -> dict[str, Any]:
         properties["security-severity"] = rating[1]
     if view.cwes:
         properties["tags"] = ["security", *view.cwes]
-    if view.occurrence is not None and view.occurrence.cvss_vector:
+    selected = view.cvss.selected if view.cvss is not None else None
+    if selected is not None:  # the score the finding counts at, and who stated it
+        properties["traust/cvss"] = {
+            "vector": selected.vector,
+            "score": str(selected.score),
+            "source": selected.source.value,
+        }
+    elif view.occurrence is not None and view.occurrence.cvss_vector:
         properties["traust/cvss"] = {
             "vector": view.occurrence.cvss_vector,
             "score": str(view.occurrence.cvss_score),
+            "source": CvssSource.SCANNER.value,
         }
     if disposition is not None:
         properties["traust/disposition"] = disposition.model_dump(mode="json")
@@ -6030,7 +6589,7 @@ def _sarif_result(view: FindingView, rule_index: int) -> dict[str, Any]:
         "properties": properties,
     }
     suppressions = _suppressions(
-        bool(disposition and disposition.validity == "false_positive"),
+        str(disposition.validity) if disposition and disposition.validity else None,
         bool(disposition and disposition.resolution == "risk_accepted"),
     )
     if suppressions:

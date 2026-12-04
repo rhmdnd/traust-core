@@ -8,7 +8,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
-from typing import TYPE_CHECKING, NewType
+from typing import TYPE_CHECKING, Final, NewType
 from uuid import UUID
 
 import pydantic
@@ -22,6 +22,7 @@ from traust_core.v1.models.artifacts import SessionTask as SessionTask
 from traust_core.v1.models.assessment import Assessment
 from traust_core.v1.models.base import AppendOnly, Dto, Entity, Model
 from traust_core.v1.models.common import Cursor, Sha256, TimeWindow, encode_cursor
+from traust_core.v1.models.component_target import ComponentTarget, DsseEnvelope
 from traust_core.v1.models.inventory import Release
 from traust_core.v1.models.vocabulary import BudgetEnforcement
 
@@ -50,6 +51,11 @@ class RecordKind(StrEnum):
 # The native remediation-scheduling asset: contracts' recording config has no remediation
 # section yet, so its orders ride the triage allowlist and only this name tells them apart.
 REMEDIATE_FINDING = AssetName("remediate_finding")
+
+# Assets one door owns: every door that stores an order refuses them (a direct submit,
+# preflight, plan, a start with no order to take over), because only their door checks the
+# facts they need (remediate_finding's fork facts) before queueing them.
+DOOR_ONLY_ASSETS: Final[frozenset[AssetName]] = frozenset({REMEDIATE_FINDING})
 
 # The rules the remediation trigger's orders carry, keyed by the work item that is the
 # effort: "remediation:<id>" (an attempt) and "verify-remediation:<id>" (its verification).
@@ -93,6 +99,7 @@ class JobResult(Model):
     reason: OrderReason | None = None
     written: tuple[str, ...] = ()
     usage: tuple[ModelUsage, ...] = ()  # the run's measured model usage, settled on completion
+    outputs: tuple[UUID, ...] = ()  # artifacts the run produced outside any assessment
 
     @classmethod
     def succeeded(cls, written: tuple[str, ...] = ()) -> JobResult:
@@ -194,6 +201,8 @@ OPEN_ORDER_STATES = (
     OrderState.LEASED,
 )
 
+MAX_TARGET_PROVENANCE_BYTES = 65_536
+
 
 class OrderRequest(Model):
     """What admission puts on the queue: one asset for one partition, routed or not."""
@@ -208,6 +217,41 @@ class OrderRequest(Model):
     # Fork facts are no part of a request: only scheduling (OpsService.schedule_fix) sets them,
     # after its ForkPolicy and branch checks, so the generic orders door can't steer a fix.
     work_item_id: UUID | None = None  # the remediation work item the order runs, if any
+    target_purl: str | None = None
+    target_sha: str | None = None
+    target_module_path: str | None = None
+    target_release_ref: str | None = None
+    target_provenance: DsseEnvelope | None = None  # DSSE-signed in-toto provenance
+
+    @pydantic.model_validator(mode="after")
+    def _component_target_fields(self) -> OrderRequest:
+        if self.target_module_path is not None and not self.target_module_path.strip():
+            raise ValueError("target_module_path must be non-empty when supplied")
+        if self.target_release_ref is not None and not self.target_release_ref.strip():
+            raise ValueError("target_release_ref must be non-empty when supplied")
+        if (
+            self.target_provenance is not None
+            and len(self.target_provenance.model_dump_json()) > MAX_TARGET_PROVENANCE_BYTES
+        ):
+            raise ValueError(f"target_provenance exceeds {MAX_TARGET_PROVENANCE_BYTES} bytes")
+        fields = (
+            self.target_purl,
+            self.target_sha,
+            self.target_module_path,
+            self.target_release_ref,
+            self.target_provenance,
+        )
+        if any(f is not None for f in fields):
+            if not (
+                self.target_purl is not None
+                and self.target_purl.strip()
+                and self.target_sha is not None
+                and self.target_sha.strip()
+            ):
+                raise ValueError("component target orders require both target_purl and target_sha")
+            if self.repository_id is None:
+                raise ValueError("component target orders require repository_id")
+        return self
 
 
 class DenyIssue(Model):
@@ -280,12 +324,20 @@ class SessionRecord(Model):
     task_sha256: Sha256
     inputs: tuple[SessionFile, ...]
     output: SessionOutput
+    lease_generation: int | None = Field(default=None, gt=0, strict=True)
 
     def __init__(self, **data: object) -> None:
         super().__init__(**data)
         contracts.validate("run-manifest#/$defs/session", self.model_dump(mode="json"))
         if any(a.path >= b.path for a, b in zip(self.inputs, self.inputs[1:], strict=False)):
             raise ValidationError("session inputs must have unique, sorted paths")
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        document = handler(self)
+        if self.lease_generation is None:
+            document.pop("lease_generation", None)
+        return document
 
 
 class ConfigDigest(Model):
@@ -304,12 +356,15 @@ class OrderApproval(Model):
 
 
 class OrderManifest(Model):
-    """What an order's run manifest says about the config it was planned with and its approval."""
+    """What an order's run manifest says about the config it was planned with, its approval, and
+    any server-resolved component PURL target."""
 
     config: tuple[ConfigDigest, ...] = ()
     approval: OrderApproval | None = None
     sessions: tuple[SessionRecord, ...] = ()
     degraded: Mapping[str, int] = Field(default_factory=dict)
+    outputs: tuple[UUID, ...] = ()
+    component_target: ComponentTarget | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -318,6 +373,10 @@ class OrderManifest(Model):
             document.pop("sessions", None)
         if not self.degraded:
             document.pop("degraded", None)
+        if not self.outputs:
+            document.pop("outputs", None)
+        if self.component_target is None:
+            document.pop("component_target", None)
         return document
 
 
@@ -369,17 +428,24 @@ class OrderQueryPosition(Model):
         return base64.urlsafe_b64encode(self.model_dump_json().encode()).decode()
 
 
+# Match the REST set-filter convention; each selector expands SQL binds (and ids sorting
+# also expands CASE branches). This bounds a request's scope, never the order history.
+MAX_ORDER_QUERY_IDS = 500
+
+
 class OrderQueryRequest(Model):
-    states: tuple[OrderState, ...] = ()
+    """Page all matching history; explicit ID selectors carry at most 500 entries each."""
+
+    states: tuple[OrderState, ...] = Field(default=(), max_length=len(OrderState))
     repository_id: UUID | None = None
-    repository_ids: tuple[UUID, ...] = ()
+    repository_ids: tuple[UUID, ...] = Field(default=(), max_length=MAX_ORDER_QUERY_IDS)
     run_batch_id: UUID | None = None
     asset: AssetName | None = None
     q: str = ""
     sort_by: OrderSortBy = OrderSortBy.CREATED_AT
     sort_order: OrderSortOrder = OrderSortOrder.DESC
-    ids: tuple[UUID, ...] | None = None
-    exclude_ids: tuple[UUID, ...] = ()
+    ids: tuple[UUID, ...] | None = Field(default=None, max_length=MAX_ORDER_QUERY_IDS)
+    exclude_ids: tuple[UUID, ...] = Field(default=(), max_length=MAX_ORDER_QUERY_IDS)
     limit: int = Field(default=100, ge=1, le=1000)
     cursor: str | None = None
 
@@ -388,6 +454,17 @@ class OrderQueryRequest(Model):
         return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 
     def position(self) -> OrderQueryPosition | None:
+        # model_copy/model_construct deliberately bypass Pydantic validation. Refuse those
+        # oversized in-process requests here too, before the query owner opens its UoW.
+        for name, maximum in (
+            ("states", len(OrderState)),
+            ("repository_ids", MAX_ORDER_QUERY_IDS),
+            ("ids", MAX_ORDER_QUERY_IDS),
+            ("exclude_ids", MAX_ORDER_QUERY_IDS),
+        ):
+            values = getattr(self, name)
+            if values is not None and len(values) > maximum:
+                raise ValidationError(f"{name} must contain at most {maximum} entries")
         if self.sort_by is OrderSortBy.IDS:
             if self.ids is None:
                 raise ValidationError("sort_by=ids requires ids")
@@ -648,6 +725,8 @@ class RunBatch(Entity):
 class RunOrder(Entity):
     """4a · one unit of work; queued, leased by a worker, finished with an outcome."""
 
+    model_config = pydantic.ConfigDict(json_schema_serialization_defaults_required=True)
+
     run_batch_id: UUID | None = None
     repository_id: UUID | None = None
     artifact_id: UUID | None = None
@@ -660,13 +739,19 @@ class RunOrder(Entity):
     reason: str | None = None
     requested_by: str
     lease_holder: str | None = None
+    lease_generation: int = Field(default=0, ge=0, strict=True)
     lease_expires_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    completed_by: str | None = None
     work_item_id: UUID | None = None  # the remediation work item the order runs, if any
     fork_url: str | None = None  # the mirror the effort runs on (remediate_finding only)
     fork_branch: str | None = None  # its fix branch
     fork_scheduled_at: datetime | None = None  # when scheduling set them, checked
+    input_artifact_id: UUID | None = None  # the asset's input document, if it takes one
+    target_purl: str | None = None
+    target_sha: str | None = None
+    target_module_path: str | None = None
 
 
 FEED_ORDER_STATES = (*FINISHED_ORDER_STATES, OrderState.AWAITING_APPROVAL)

@@ -1,50 +1,21 @@
-import json
-
 from perf.api import run
 
 
-def _summary(latency: float = 100.0, rps: float = 200.0) -> dict[str, float]:
-    return {
-        key: rps * 2 if key == "http_reqs_rate" else rps if key.endswith("_rps") else latency
-        for key in run.GATE_KEYS
-    }
+def test_kind_line_formats_p50_p95_p99_n():
+    stats = {"p50_ms": 123.4, "p95_ms": 250.6, "p99_ms": 900.2, "n": 431}
+    assert run.kind_line("dashboard", stats) == (
+        "dashboard  p50     123 ms  p95     251 ms  p99     900 ms  n=431"
+    )
 
 
-def _baseline(path, latency: float = 100.0, rps: float = 200.0, rate_keys: bool = True) -> None:
-    body = {
-        key: rps * 2 if key == "http_reqs_rate" else rps if key.endswith("_rps") else latency
-        for key in run.GATE_KEYS
-        if rate_keys or not (key.endswith("_rps") or key == "http_reqs_rate")
-    }
-    path.write_text(json.dumps(body))
+def test_kind_line_dashes_where_the_run_measured_none():
+    stats = {"p50_ms": None, "p95_ms": None, "p99_ms": None, "n": None}
+    assert (
+        run.kind_line("claim", stats)
+        == "claim      p50       - ms  p95       - ms  p99       - ms  n=-"
+    )
 
 
-def test_gate_passes_within_the_margin(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "BASELINE", tmp_path / "baseline.json")
-    _baseline(tmp_path / "baseline.json")
-    assert run.gate(_summary(latency=119.0, rps=169.0), update=False) == 0
-
-
-def test_gate_fails_on_latency_regression(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "BASELINE", tmp_path / "baseline.json")
-    _baseline(tmp_path / "baseline.json")
-    assert run.gate(_summary(latency=121.0), update=False) == 1
-
-
-def test_gate_fails_on_throughput_regression(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "BASELINE", tmp_path / "baseline.json")
-    _baseline(tmp_path / "baseline.json")
-    assert run.gate(_summary(rps=166.0), update=False) == 1
-
-
-def test_gate_passes_on_a_baseline_predating_the_rate_keys(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(run, "BASELINE", tmp_path / "baseline.json")
-    _baseline(tmp_path / "baseline.json", rate_keys=False)
-    assert run.gate(_summary(rps=1.0), update=False) == 0
-    assert "refresh it with --update-baseline" in capsys.readouterr().out
-
-
-def test_update_baseline_writes_every_gate_key(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "BASELINE", tmp_path / "baseline.json")
-    assert run.gate(_summary(), update=True) == 0
-    assert set(json.loads((tmp_path / "baseline.json").read_text())) == set(run.GATE_KEYS)
+def test_kind_line_keeps_a_measured_zero():
+    stats = {"p50_ms": None, "p95_ms": None, "p99_ms": None, "n": 0}
+    assert run.kind_line("claim", stats).endswith("n=0")

@@ -94,7 +94,8 @@ def test_describe_lists_fields_with_types_and_requiredness() -> None:
     text = TriageArtifact.describe()
     assert text.splitlines()[0].startswith("TriageArtifact (triage)")
     assert "findings: array of object (required)" in text
-    assert "  verdict: one of true_positive|hardening|undetermined|false_positive|duplicate" in text
+    verdicts = "true_positive|hardening|undetermined|false_positive|not_affected|duplicate"
+    assert f"  verdict: one of {verdicts}" in text
 
 
 def test_repo_state_observation_reads_its_comparison() -> None:

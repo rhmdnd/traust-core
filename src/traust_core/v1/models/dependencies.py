@@ -6,7 +6,6 @@ detail live in artifacts (scanner output, impact analysis), not columns.
 
 from __future__ import annotations
 
-import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -21,6 +20,7 @@ from traust_core.v1.errors import NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
+from traust_core.v1.models.cvss import cvss_base_score
 from traust_core.v1.models.findings import SkillInput
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.vocabulary import (
@@ -217,6 +217,32 @@ class Advisory(Entity):
     published_at: datetime | None = None
 
 
+class AdvisoryNames(Model):
+    """One vulnerability's names: its canonical advisory, then every alias. The canonical one
+    is whichever name core saw first, so it can be a GHSA or GO id with the CVE an alias."""
+
+    advisory_id: UUID  # the canonical advisory
+    identifiers: tuple[str, ...]
+
+    @property
+    def cves(self) -> tuple[str, ...]:
+        """The CVE ids among the names, upper-cased, once each."""
+        return tuple(dict.fromkeys(i.upper() for i in self.identifiers if _CVE_NAME.fullmatch(i)))
+
+    @property
+    def ghsas(self) -> tuple[str, ...]:
+        """The GitHub advisory ids among the names, in GitHub's spelling (OSV's key), once each."""
+        return tuple(
+            dict.fromkeys(
+                f"GHSA-{i[5:].lower()}" for i in self.identifiers if _GHSA_NAME.fullmatch(i)
+            )
+        )
+
+
+_CVE_NAME = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+_GHSA_NAME = re.compile(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}", re.IGNORECASE)
+
+
 class AdvisoryPackage(Entity):
     advisory_id: UUID
     package_id: UUID
@@ -338,38 +364,6 @@ def malicious_id(identifier: str) -> bool:
     return identifier.startswith("MAL-")
 
 
-_CVSS_AV = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}
-_CVSS_AC = {"L": 0.77, "H": 0.44}
-_CVSS_PR_UNCHANGED = {"N": 0.85, "L": 0.62, "H": 0.27}
-_CVSS_PR_CHANGED = {"N": 0.85, "L": 0.68, "H": 0.5}
-_CVSS_UI = {"N": 0.85, "R": 0.62}
-_CVSS_CIA = {"H": 0.56, "L": 0.22, "N": 0.0}
-
-
-def _cvss_roundup(value: float) -> float:
-    i = round(value * 100000)
-    return i / 100000.0 if i % 10000 == 0 else (math.floor(i / 10000) + 1) / 10.0
-
-
-def cvss_base_score(vector: str) -> float | None:
-    """A `CVSS:3.0/` or `CVSS:3.1/` vector's base score (FIRST CVSS v3.1); None for any other."""
-    if not vector.startswith(("CVSS:3.0/", "CVSS:3.1/")):
-        return None
-    try:
-        m = dict(part.split(":", 1) for part in vector.split("/")[1:])
-        changed = m["S"] == "C"
-        pr = (_CVSS_PR_CHANGED if changed else _CVSS_PR_UNCHANGED)[m["PR"]]
-        iss = 1 - (1 - _CVSS_CIA[m["C"]]) * (1 - _CVSS_CIA[m["I"]]) * (1 - _CVSS_CIA[m["A"]])
-        impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 if changed else 6.42 * iss
-        exploitability = 8.22 * _CVSS_AV[m["AV"]] * _CVSS_AC[m["AC"]] * pr * _CVSS_UI[m["UI"]]
-    except (KeyError, ValueError):
-        return None
-    if impact <= 0:
-        return 0.0
-    total = 1.08 * (impact + exploitability) if changed else impact + exploitability
-    return _cvss_roundup(min(total, 10))
-
-
 class AdvisoryRecord(Model):
     """An advisory as its source states it; ranges live here and in the impact artifact,
     never in columns. `advisory_id` is set once the record is stored."""
@@ -472,6 +466,43 @@ class VexStatus(StrEnum):
     UNDER_INVESTIGATION = "under_investigation"
 
 
+_L = DependencyEvidenceLevel
+# The evidence ladder each observed field speaks at. An analyzer's grade is the highest field it
+# actually observed (an explicit negative counts), never just its declared level; a plug-in may
+# emit only fields at or below its declared level. The L1, SBOM and grade fields are core's own.
+EVIDENCE_FIELD_LEVEL: Mapping[str, DependencyEvidenceLevel] = {
+    "govulncheck": _L.SYMBOL,
+    "govulncheck_trace": _L.SYMBOL,
+    "feature_pattern_matches": _L.SYMBOL,  # a positive match alone says affected
+    "symbol_usage_scan": _L.SYMBOL_USAGE,
+    "l4_package_imported": _L.SYMBOL_USAGE,
+    "l4_packages_found": _L.SYMBOL_USAGE,
+    "binary_string_scan": _L.BINARY,
+    "binary_linked_library": _L.BINARY,
+    "binary_symbol_scan": _L.BINARY,
+    "source_import_scan": _L.SYMBOL_USAGE,  # an import is a first-party code reference
+    "manifest_scan": _L.MANIFEST,
+    "notes": _L.NONE,
+    "needs_manual_trace": _L.NONE,
+}
+CORE_EVIDENCE_FIELDS = frozenset(
+    {
+        "l1_depends_on",
+        "l1_version_in_range",
+        "manifest_version",
+        "sbom_scan",
+        "sbom_shipped_version",
+        "evidence_level",
+    }
+)
+_LADDER = (_L.NONE, _L.MANIFEST, _L.BINARY, _L.SYMBOL_USAGE, _L.SYMBOL)
+
+
+def evidence_rank(level: DependencyEvidenceLevel) -> int:
+    """A level's place on the ladder: symbol > symbol-usage > binary > manifest > none."""
+    return _LADDER.index(level)
+
+
 class ImpactEvidence(Model):
     """What each tier observed for one commit, unobserved is None; the impact-analysis
     schema's evidence block."""
@@ -495,6 +526,21 @@ class ImpactEvidence(Model):
     binary_symbol_scan: ImpactBinarySymbolScan | None = None
     sbom_scan: ImpactSbomScan | None = None
     sbom_shipped_version: Version | None = None
+
+    def observed(self) -> dict[str, Any]:
+        """The analysis fields this document states (None is unobserved), core's own excluded."""
+        return {
+            k: v
+            for k, v in self.model_dump(exclude_none=True).items()
+            if k not in CORE_EVIDENCE_FIELDS
+        }
+
+    def observed_level(self) -> DependencyEvidenceLevel | None:
+        """The highest ladder level a stated field speaks at; None when nothing is observed
+        (notes alone measure nothing)."""
+        levels = [EVIDENCE_FIELD_LEVEL[k] for k in self.observed()]
+        graded = [lv for lv in levels if lv is not _L.NONE]
+        return max(graded, key=evidence_rank) if graded else None
 
     def classification(self, ecosystem: Ecosystem = Ecosystem.GO) -> ImpactClassification:
         """The rubric: reachability (govulncheck) decides `affected`; manifest, import and
@@ -802,10 +848,14 @@ class SymbolResolution(Model):
 
 
 class ImpactQuery(Model):
-    """What an analyzer looks for in a checkout: the advisory's package and symbols."""
+    """What an analyzer looks for in a checkout: the advisory's package, the installed version
+    this preparation is for, and the symbols. A commit holding several versions of the package
+    is prepared once per version, so each query names exactly one; None when the commit's SBOMs
+    hold no version of it (its coverage unknown)."""
 
     advisory: AdvisoryRecord
     package: AffectedPackage
+    version: Version | None = None
     symbols: tuple[str, ...] = ()
 
 
@@ -844,6 +894,66 @@ class ImpactExport(Model):
     analyses: int
     classifications: dict[ImpactClassification, int]
     repos: tuple[ImpactExportRepo, ...]
+
+
+class ImpactState(StrEnum):
+    """One tracked ref's outcome for an advisory. The judged states reuse the contracts
+    impact-classification values (affected through not_imported) plus not_in_ecosystem; every
+    other state is a gap that says why it can't be judged (never read as "not affected")."""
+
+    AFFECTED = "affected"
+    LIKELY_AFFECTED = "likely_affected"
+    NOT_OBSERVED = "not_observed"
+    VERSION_NOT_IN_RANGE = "version_not_in_range"
+    NOT_IMPORTED = "not_imported"
+    NOT_IN_ECOSYSTEM = "not_in_ecosystem"
+    UNDETERMINED = "undetermined"
+    UNRESOLVED_MANIFEST = "unresolved_manifest"
+    STALE = "stale"
+    NO_SBOM = "no_sbom"
+    COVERAGE_UNKNOWN = "coverage_unknown"
+
+
+class HeldPackage(Model):
+    """One of the advisory's packages a commit's SBOM holds, at its installed version."""
+
+    ecosystem: Ecosystem
+    name: str
+    version: Version
+    in_range: bool | None  # None: the version can't be ordered against the advisory's spans
+    carried: bool = False  # reached through a base image or an internal library, not held direct
+
+
+class RefImpact(Model):
+    """One tracked ref's answer for one advisory: its state, why if it can't be judged, what
+    it holds of the advisory's packages, and the products shipping the commit."""
+
+    repository_ref_id: UUID
+    repository_id: UUID
+    branch: str | None
+    sha: str
+    state: ImpactState
+    reason: str | None = None
+    evidence: DependencyEvidenceLevel | None = None  # the grade the state rests on
+    held: tuple[HeldPackage, ...] = ()
+    product_slugs: tuple[str, ...] = ()
+
+
+class ImpactAnswer(Model):
+    """The whole-fleet answer for one advisory. Rows carry the refs whose SBOM uses the
+    advisory's ecosystems; the judged rest and every gap are counts by state."""
+
+    advisory_id: UUID | None
+    identifier: AdvisoryIdentifier
+    ecosystems: tuple[Ecosystem, ...] = ()
+    unmodeled_ecosystems: tuple[str, ...] = ()
+    rows: tuple[RefImpact, ...] = ()
+    counts: dict[ImpactState, int] = Field(default_factory=dict)
+    caveats: tuple[str, ...] = ()
+    complete: bool = True
+    fixable: int = 0
+    # the oldest time a tracked line's head was last confirmed (named at import or observation)
+    as_of: datetime | None = None
 
 
 class ImpactScopeMember(Model):
@@ -959,3 +1069,161 @@ class ImpactInput(SkillInput):
 def repo_label(url: str) -> str:
     """The impact-analysis schema's repository identifier: `repo:<host>/<path>`."""
     return "repo:" + url.removeprefix("https://").removeprefix("http://")
+
+
+class MatchScanner(StrEnum):
+    """The deterministic scanners whose advisory matches the adjudication joins (plan step 3):
+    the OSV pre-scan, grype over a syft SBOM (a checkout's or an image's), and govulncheck."""
+
+    OSV = "osv-scanner"
+    GRYPE = "sbom-grype"
+    GOVULNCHECK = "govulncheck"
+
+
+class ScannerMatch(Model):
+    """One scanner's match: an advisory against an installed package version, copied from the
+    tool's output and never typed (D7)."""
+
+    advisory: AdvisoryIdentifier
+    ecosystem: Ecosystem
+    module: str
+    installed_version: Version
+    scanner: MatchScanner
+
+
+class LeadReason(StrEnum):
+    """Why a scanner's candidate is a `dependency_audit` lead rather than a match."""
+
+    NO_INSTALLED_VERSION = "no_installed_version"  # a declared range, a deps.dev resolution
+    ADVISORY_ID_UNMODELLED = "advisory_id_unmodelled"  # missing, or a form Core doesn't model
+    ECOSYSTEM_UNMODELLED = "ecosystem_unmodelled"
+    PACKAGE_UNIDENTIFIED = "package_unidentified"  # no readable name, purl or version
+
+
+class MatchLead(Model):
+    """A scanner's candidate that isn't a match yet: a `dependency_audit` lead with a coverage
+    gap, never dropped (D7) and never a match until a lockfile, SBOM or build establishes the
+    installed version and the advisory and package are readable (plan step 3). `advisory`,
+    `module` and `version_basis` are the tool's own text, None when it gave none."""
+
+    advisory: str | None
+    ecosystem: Ecosystem | None
+    module: str | None
+    declared_version: str | None
+    version_basis: str | None
+    reason: LeadReason
+    scanner: MatchScanner
+
+
+def scanner_candidate(
+    scanner: MatchScanner,
+    advisory: str | None,
+    ecosystem: Ecosystem | None,
+    module: str | None,
+    version: str | None,
+    *,
+    installed: bool = True,
+    identified: bool = True,
+    basis: str | None = None,
+) -> ScannerMatch | MatchLead:
+    """One scanner candidate as a match when its advisory id, package and installed version are
+    readable (`installed`: the tool read the version off a lockfile or SBOM), else a lead
+    naming the first thing missing."""
+    found = AdvisoryIdentifier(advisory) if advisory and is_advisory_identifier(advisory) else None
+    reason = (
+        LeadReason.ADVISORY_ID_UNMODELLED
+        if found is None
+        else LeadReason.PACKAGE_UNIDENTIFIED
+        if module is None or not identified
+        else LeadReason.ECOSYSTEM_UNMODELLED
+        if ecosystem is None
+        else LeadReason.NO_INSTALLED_VERSION
+        if version is None or not installed
+        else None
+    )
+    if reason is None:
+        assert found is not None and ecosystem is not None and module and version
+        return ScannerMatch(
+            advisory=found,
+            ecosystem=ecosystem,
+            module=module,
+            installed_version=Version(version),
+            scanner=scanner,
+        )
+    return MatchLead(
+        advisory=advisory,
+        ecosystem=ecosystem,
+        module=module,
+        declared_version=version,
+        version_basis=basis,
+        reason=reason,
+        scanner=scanner,
+    )
+
+
+def split_candidates(
+    found: Sequence[ScannerMatch | MatchLead],
+) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    return (
+        [c for c in found if isinstance(c, ScannerMatch)],
+        [c for c in found if isinstance(c, MatchLead)],
+    )
+
+
+class MatchOutcome(StrEnum):
+    """What the D8 table files a match as: a finding at the published score, or a `not_affected`
+    report entry. Severity never changes here (D5)."""
+
+    FINDING = "finding"
+    NOT_AFFECTED = "not_affected"
+
+
+class MatchDependency(Model):
+    """The report's `finding.dependency` block for the match, filled from the impact row."""
+
+    advisory: AdvisoryIdentifier
+    module: str
+    ecosystem: Ecosystem
+    installed_version: Version
+    vulnerable_range: str | None = None
+    fixed_version: Version | None = None
+    classification: ImpactClassification | None = None
+    evidence_level: DependencyEvidenceLevel | None = None
+    impact_artifact: str | None = None
+
+
+class RangeStatement(Model):
+    """One source's affected range for the match's package, and whether it holds the installed
+    version (None: the version can't be ordered against it)."""
+
+    source: str
+    advisory: AdvisoryIdentifier
+    vulnerable_range: str
+    in_range: bool | None
+
+
+class MatchAdjudication(Model):
+    """One correlated match (same advisory or alias, ecosystem, module and installed version,
+    every scanner cited) joined to its impact row, filed by the D8 table. `unverified` is every
+    finding but an `affected` one; `gap` names why no row decides it (D11 gap names)."""
+
+    dependency: MatchDependency
+    aliases: tuple[AdvisoryIdentifier, ...] = ()
+    scanners: tuple[MatchScanner, ...]
+    outcome: MatchOutcome
+    unverified: bool
+    gap: ImpactState | None = None
+    range_conflict: tuple[RangeStatement, ...] = ()
+    govulncheck: ImpactGovulncheck | None = None
+    govulncheck_trace: tuple[str, ...] = ()
+    finding_id: UUID | None = None
+    rationale: str
+
+
+class MatchAdjudications(Model):
+    """A commit's scanner matches adjudicated against its impact rows, plus the leads that are
+    not matches yet."""
+
+    repository_ref_id: UUID
+    results: tuple[MatchAdjudication, ...]
+    leads: tuple[MatchLead, ...] = ()

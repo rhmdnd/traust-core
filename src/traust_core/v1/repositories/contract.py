@@ -106,6 +106,7 @@ class SqlTraustUnitOfWork(SqlTablesUnitOfWork):
         )
         self.decisions = findings.SqlDecisionRepository(conn, tables)
         self.decision_approvers = findings.SqlDecisionApproverRepository(conn, tables)
+        self.decision_divergences = findings.SqlDecisionDivergenceRepository(conn, tables)
         self.review_items = findings.SqlReviewItemRepository(conn, tables)
         self.run_batches = traust_ops.SqlRunBatchRepository(conn, tables)
         self.run_orders = traust_ops.SqlRunOrderRepository(conn, tables)
@@ -145,10 +146,16 @@ class AssessmentReads(SqlRepository):
         self._refs = tables.table(REPOSITORY_REF)
 
     def latest_for_repository(
-        self, repository_id: UUID, kinds: Collection[str], statuses: Collection[str]
+        self,
+        repository_id: UUID,
+        kinds: Collection[str],
+        statuses: Collection[str],
+        *,
+        target_purl: str | None = None,
     ) -> Assessment | None:
         assessments, refs = self._assessments, self._refs
         c = assessments.c
+        scope = c.target_purl.is_(None) if target_purl is None else c.target_purl == target_purl
         stmt = (
             sa.select(assessments)
             .select_from(assessments.join(refs, refs.c.id == c.repository_ref_id))
@@ -156,6 +163,7 @@ class AssessmentReads(SqlRepository):
                 refs.c.repository_id == repository_id,
                 c.kind.in_(kinds),
                 c.status.in_(statuses),
+                scope,
             )
             .order_by(c.occurred_at.desc(), c.created_at.desc(), c.id.desc())
             .limit(1)
@@ -206,6 +214,7 @@ class CensusReads(SqlRepository):
             d.c.created_at,
             d.c.assessment_id,
             d.c.repository_ref_id,
+            d.c.challenged_cvss_vector,
         )
         found: list[CensusDecision] = []
         for batch in batches(repository_ids):
@@ -241,9 +250,10 @@ class CensusReads(SqlRepository):
     def occurrences_for_repositories(
         self, repository_ids: Collection[UUID], until: datetime | None = None
     ) -> list[tuple[UUID, str | None, str | None, Decimal | None, datetime]]:
-        """Each of the repositories' findings' latest occurrence's (severity, cvss_vector,
-        cvss_score) in the report order the views fold (the reporting assessment's time,
-        then the occurrence's own), with its first report's assessment time — the clock
+        """Each of the repositories' findings' rated occurrence's (severity, cvss_vector,
+        cvss_score) — the newest carrying a CVSS vector or score, else the newest — in the
+        report order the views fold (the reporting assessment's time, then the occurrence's
+        own), with its first report's assessment time — the clock
         an SLA reads — reports after `until` left out: one windowed read, never an
         occurrence row per finding through the caller. The vector rides along so the
         census bands the same severity the views compute from it."""
@@ -257,6 +267,17 @@ class CensusReads(SqlRepository):
                     .over(
                         partition_by=o.c.finding_id,
                         order_by=(
+                            # rated as the views rate (`rated_occurrence`): the newest
+                            # occurrence carrying a CVSS vector or score, else the newest
+                            sa.case(
+                                (
+                                    sa.or_(
+                                        o.c.cvss_vector.is_not(None), o.c.cvss_score.is_not(None)
+                                    ),
+                                    0,
+                                ),
+                                else_=1,
+                            ),
                             a.c.occurred_at.desc(),
                             o.c.created_at.desc(),
                             o.c.id.desc(),
@@ -302,7 +323,9 @@ class OrderReads(SqlRepository):
         c = orders.c
         collation = "C" if self._connection.dialect.name == "postgresql" else "BINARY"
         reference = sa.func.coalesce(
-            repositories.c.url, sa.cast(c.repository_id, sa.Text), sa.cast(c.id, sa.Text)
+            sa.func.nullif(repositories.c.url, ""),
+            sa.cast(c.repository_id, sa.Text),
+            sa.cast(c.id, sa.Text),
         )
         if query.sort_by is OrderSortBy.IDS:
             value = sa.case(
@@ -338,10 +361,15 @@ class OrderReads(SqlRepository):
         if query.q:
             escaped = query.q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = f"%{escaped}%"
+            lower = (
+                sa.func.lower
+                if self._connection.dialect.name == "postgresql"
+                else sa.func.unicode_lower
+            )
             stmt = stmt.where(
                 sa.or_(
                     *(
-                        sa.func.lower(column).like(pattern, escape="\\")
+                        lower(column).like(pattern, escape="\\")
                         for column in (reference, c.asset, c.state)
                     )
                 )
@@ -349,33 +377,43 @@ class OrderReads(SqlRepository):
         descending = (
             query.sort_order is OrderSortOrder.DESC and query.sort_by is not OrderSortBy.IDS
         )
-        if after is not None:
-            position = after.value
-            if (
-                query.sort_by
-                in {
-                    OrderSortBy.CREATED_AT,
-                    OrderSortBy.STARTED_AT,
-                    OrderSortBy.FINISHED_AT,
-                }
-                and position is not None
-            ):
-                position = datetime.fromisoformat(position)
-            elif query.sort_by is OrderSortBy.ID and position is not None:
-                position = UUID(position)
-            id_after = c.id < after.order_id if descending else c.id > after.order_id
-            if position is None:
-                stmt = stmt.where(value.is_(None), id_after)
-            else:
-                beyond = value < position if descending else value > position
-                stmt = stmt.where(
-                    sa.or_(value.is_(None), beyond, sa.and_(value == position, id_after))
-                )
         direction = sa.desc if descending else sa.asc
-        stmt = stmt.order_by(value.is_(None), direction(value), direction(c.id)).limit(
-            query.limit + 1
-        )
-        rows = self._execute("query orders", stmt).mappings()
+        nullable = query.sort_by in {
+            OrderSortBy.STARTED_AT,
+            OrderSortBy.FINISHED_AT,
+            OrderSortBy.REASON,
+        }
+        position = after.value if after is not None else None
+        if position is not None:
+            if query.sort_by in {
+                OrderSortBy.CREATED_AT,
+                OrderSortBy.STARTED_AT,
+                OrderSortBy.FINISHED_AT,
+            }:
+                position = datetime.fromisoformat(position)
+            elif query.sort_by is OrderSortBy.ID:
+                position = UUID(position)
+        target = query.limit + 1
+        rows = []
+        if after is None or position is not None:
+            nonnull = stmt.where(value.is_not(None)) if nullable else stmt
+            if after is not None:
+                if query.sort_by is OrderSortBy.ID:
+                    seek = c.id < after.order_id if descending else c.id > after.order_id
+                else:
+                    key = sa.tuple_(value, c.id)
+                    cursor = (position, after.order_id)
+                    seek = key < cursor if descending else key > cursor
+                nonnull = nonnull.where(seek)
+            keys = (c.id,) if query.sort_by is OrderSortBy.ID else (value, c.id)
+            nonnull = nonnull.order_by(*(direction(key) for key in keys)).limit(target)
+            rows = list(self._execute("query orders", nonnull).mappings())
+        if nullable and len(rows) < target:
+            nulls = stmt.where(value.is_(None))
+            if after is not None and position is None:
+                nulls = nulls.where(c.id < after.order_id if descending else c.id > after.order_id)
+            nulls = nulls.order_by(direction(c.id)).limit(target - len(rows))
+            rows.extend(self._execute("query orders without sort value", nulls).mappings())
         return [
             (
                 RunOrder.model_validate({column.name: row[column.name] for column in orders.c}),

@@ -9,12 +9,13 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 from traust_core.v1.errors import ValidationError
+from traust_core.v1.models.purl import Purl
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
+from traust_core.v1.providers.tools.grype import match_parts
 from traust_core.v1.providers.tools.osv import Doc, Key, fixed_version, lookup
 from traust_core.v1.providers.tools.toolchain import freeze_flags
 
@@ -40,26 +41,14 @@ class SbomFormatError(ValidationError):
 
 def parse_purl(purl: str) -> Key | None:
     """(OSV ecosystem, package, version) for a supported language purl."""
-    if not purl or not purl.startswith("pkg:"):
+    parsed = Purl.try_parse(purl)
+    if parsed is None:
         return None
-    body = purl[4:].split("?", 1)[0].split("#", 1)[0]
-    ptype, _, rest = body.partition("/")
-    eco = PURL_ECOSYSTEM.get(ptype.lower())
-    if not eco:
+    eco = PURL_ECOSYSTEM.get(parsed.type)
+    if not eco or (eco == "Maven" and not parsed.namespace):
         return None
-    path, _, version = rest.rpartition("@") if "@" in rest else (rest, "", "")
-    parts = [unquote(p) for p in path.split("/") if p]
-    if not parts:
-        return None
-    version = unquote(version)
-    if eco == "Maven":
-        if len(parts) < 2:
-            return None
-        name = f"{parts[-2]}:{parts[-1]}"
-    elif eco == "PyPI":
-        name = re.sub(r"[-_.]+", "-", parts[-1]).lower()
-    else:
-        name = "/".join(parts)
+    name = parsed.package_id
+    version = parsed.version or ""
     if eco == "Go":
         version = version.removeprefix("v")
         if name == "stdlib":
@@ -181,7 +170,7 @@ def mark_grype_duplicates(candidates: list[Doc], grype_doc: Doc) -> dict[str, in
     advisory (id, alias or upstream id); return the counts."""
     seen: dict[Key, set[str]] = {}
     for m in grype_doc.get("matches") or []:
-        art, vuln = m.get("artifact") or {}, m.get("vulnerability") or {}
+        art, vuln = match_parts(m)
         if (key := parse_purl(art.get("purl") or "")) is None:
             continue
         ids = seen.setdefault(key, set())
@@ -233,7 +222,7 @@ def grype_os_installed_matches(grype_doc: Doc, doc: Doc) -> list[Doc]:
     by_id, by_purl = _ownership(doc)
     out = []
     for m in grype_doc.get("matches") or []:
-        art, vuln = m.get("artifact") or {}, m.get("vulnerability") or {}
+        art, vuln = match_parts(m)
         if art.get("type") in OS_PACKAGE_TYPES:
             continue
         paths = [loc.get("path") for loc in art.get("locations") or [] if loc.get("path")]

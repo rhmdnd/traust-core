@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import logging
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cached_property
+from enum import StrEnum
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import UUID
@@ -16,7 +18,7 @@ import sqlalchemy as sa
 import yaml
 from sqlalchemy.engine import Engine
 
-from traust_core.v1 import contracts
+from traust_core.v1 import contracts, data_migrations
 from traust_core.v1.context.attack import load_atlas_catalog, load_attack_catalog
 from traust_core.v1.context.config import (
     SHIPPED_EXTERNAL_TOOLS,
@@ -49,11 +51,11 @@ from traust_core.v1.context.tools import (
     load_toolchain,
     scanner_tools,
 )
+from traust_core.v1.contracts import MigrationError
 from traust_core.v1.errors import (
     ConfigError,
     DocumentError,
     NotFoundError,
-    RepositoryError,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import (
@@ -128,17 +130,23 @@ from traust_core.v1.providers.identity import (
     OidcLogin,
     TokenIdentityProvider,
 )
-from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
+from traust_core.v1.providers.impact import CommandAnalyzer, GovulncheckAnalyzer, SourceScanAnalyzer
 from traust_core.v1.providers.llm_app import LlmAppDetector
 from traust_core.v1.providers.local import LocalCheckout
-from traust_core.v1.providers.mirror import FETCH_TIMEOUT_SECONDS, MirrorCheckout
+from traust_core.v1.providers.mirror import (
+    FETCH_TIMEOUT_SECONDS,
+    LOCAL_SHARED_DIR,
+    MirrorCheckout,
+)
 from traust_core.v1.providers.model_catalog import ModelCatalog, RegistryModelCatalog
 from traust_core.v1.providers.osv import ExportedAdvisoryLookup
+from traust_core.v1.providers.package_manifests import PackageManifestScanner
 from traust_core.v1.providers.package_source import PackageSources
 from traust_core.v1.providers.pqc import PqcScanner, PqcScanTool
 from traust_core.v1.providers.priv_profile import PrivProfiler
 from traust_core.v1.providers.process import ProcessRunner
 from traust_core.v1.providers.product_definitions import ProductDefinitionsCache
+from traust_core.v1.providers.provenance import DsseProvenanceVerifier
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.providers.route_guards import RouteGuardMatrix
 from traust_core.v1.providers.rule_drafts import RuleDraftDirectory
@@ -161,7 +169,7 @@ from traust_core.v1.repositories import (
     create_database_engine,
 )
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
-from traust_core.v1.repositories.sql import Dialect
+from traust_core.v1.repositories.sql import Dialect, on_driver_connection
 from traust_core.v1.repositories.tables import TableFactory
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
 from traust_core.v1.services.artifact_publishing import (
@@ -176,8 +184,15 @@ from traust_core.v1.services.attestation import AttestationService, StatementPol
 from traust_core.v1.services.below_range import BelowRangeService
 from traust_core.v1.services.code_facts import CodeFactsService
 from traust_core.v1.services.compliance import GATE, ComplianceService
+from traust_core.v1.services.component_target import ComponentTargetResolver
+from traust_core.v1.services.dashboards import DashboardService
 from traust_core.v1.services.detection_quality import DetectionQualityService
-from traust_core.v1.services.exposure import ExposureService
+from traust_core.v1.services.exposure import (
+    AdvisoryCvssCache,
+    AdvisoryCvssReader,
+    ExposureService,
+    StoredAdvisories,
+)
 from traust_core.v1.services.findings import (
     FindingDecisions,
     FindingIntake,
@@ -262,8 +277,11 @@ from traust_core.v1.services.remediation import (
 from traust_core.v1.services.remediation_scheduling import RemediationSchedulingService
 from traust_core.v1.services.repo_checkout import RepoCheckoutService
 from traust_core.v1.services.reporting import ReportingService
+from traust_core.v1.services.reports import ReportService
 from traust_core.v1.services.retention import ArtifactRetention
 from traust_core.v1.services.validation import ValidationRecords, ValidationService
+
+log = logging.getLogger(__name__)
 
 U = TypeVar("U", bound=UnitOfWork)
 # A liveness probe asks once, briefly: a slow or unreachable host only delays every readiness read.
@@ -274,6 +292,26 @@ PACKAGE_SOURCE_AGENT = "traust-core (+https://github.com/traust-security/traust-
 
 # NEED(direction): the REST API is a thin adapter over Services, and the SDK becomes a
 # framework (prepare -> run skill -> record) on top of that REST API, not thin wrappers.
+
+
+class StoreState(StrEnum):
+    """A store's standing against the db contract, read without the open gate."""
+
+    EMPTY = "empty"  # no store yet: an open (local) or a deployment bootstraps it
+    PRE_CHANNEL = "pre_channel"  # from before the channel: presumed current, the first
+    # apply stamps it on at the head - nothing runs, nothing re-runs
+    BEHIND = "behind"  # stamped, with pending upgrades
+    CURRENT = "current"  # stamped, up to date
+
+
+@dataclass(frozen=True, slots=True)
+class StoreStatus:
+    """What an operator or doctor asks before a pin bump reaches the store."""
+
+    state: StoreState
+    pending: tuple[contracts.Upgrade, ...] = ()  # the plan, when behind
+
+
 @dataclass(frozen=True)
 class Services:
     assessment: AssessmentService
@@ -298,12 +336,15 @@ class Services:
     detection_quality: DetectionQualityService
     remediation: RemediationService
     insight: InsightService
+    reports: ReportService
+    dashboards: DashboardService
     pqc: PqcService
     remediation_scheduling: RemediationSchedulingService
     verification: VerificationService
     redaction: RedactionPolicy
     reporting: ReportingService
     checkouts: RepoCheckoutService
+    component_targets: ComponentTargetResolver
 
 
 @dataclass(frozen=True)
@@ -322,11 +363,13 @@ class Context:
         clock: Clock | None = None,
         object_store: ObjectStore | None = None,
         process: ProcessRunner | None = None,
+        provenance_verifier: DsseProvenanceVerifier | None = None,
     ) -> None:
         self.config = config
         self.clock: Clock = clock or SystemClock()
         self._object_store = object_store
         self._process = process
+        self._provenance_verifier = provenance_verifier
         self.tools: ProviderRegistry[ToolProvider[Any]] = ProviderRegistry("tool")
         self.sources: ProviderRegistry[SourceProvider] = ProviderRegistry("source")
         self.feeds: ProviderRegistry[FeedProvider] = ProviderRegistry("feed")
@@ -354,7 +397,7 @@ class Context:
         # The SLA view is built only with one: this run's policy, or the default a recorded one
         # replaces.
         self.sla_policy: SlaPolicy | None = None
-        self.default_sla_policy: SlaPolicy | None = None
+        self._default_sla_policy_path: Path | None = None
         # The ATT&CK coverage view raises without its catalog; threat-model lint requires both
         self.attack_catalog: AttackCatalog | None = None
         self.atlas_catalog: AtlasCatalog | None = None
@@ -427,7 +470,22 @@ class Context:
                 self.config.locations.mirror_cache_dir(self.config.home),
                 self.forge_api,
             ),
-            LocalCheckout(self.process, self.clock),
+            LocalCheckout(
+                self.process,
+                self.clock,
+                self.config.locations.mirror_cache_dir(self.config.home) / LOCAL_SHARED_DIR,
+            ),
+        )
+
+    @cached_property
+    def component_targets(self) -> ComponentTargetResolver:
+        """One resolver per Context: the trust policy is read once, on the first order that
+        carries provenance, not on every request's wiring."""
+        return ComponentTargetResolver(
+            self.git,
+            PackageManifestScanner(yaml_documents),
+            provenance_verifier=self._provenance_verifier,
+            trust_policy=self.config.locations.provenance_trust_path(),
         )
 
     @cached_property
@@ -503,6 +561,7 @@ class Context:
         # the names first, so no error about a variable can echo an unregistered name
         check_api_key_sources(registry, self.config.feeds.api_keys)
         api_keys = self.config.feeds.api_key_values()
+        unset = self.config.feeds.unset_api_keys()
         feeds = load_feeds(registry, http=self.http, clock=self.clock)
         sources = load_feed_sources(
             registry,
@@ -511,6 +570,7 @@ class Context:
             clock=self.clock,
             api_keys=api_keys,
             api_key_variables=self.config.feeds.api_keys,
+            unset_api_keys=unset,
         )
         package_sources = load_package_sources(
             registry, http=HttpFetcher(PACKAGE_SOURCE_AGENT, self._http_policy, clock=self.clock)
@@ -528,6 +588,16 @@ class Context:
             self.feed_sources.register(source.name, lambda source=source: source)
         self.package_sources = package_sources
         self.advisories = advisories
+        # only once the feeds registered: a failed load runs nothing, keyless or not
+        for source, variable in unset.items():
+            log.error(
+                "feeds.api_keys.%s names %s, which is unset or empty: %s runs keyless at its "
+                "lower rate limit",
+                source,
+                variable,
+                source,
+                extra={"operation": "feeds.api_key", "outcome": "keyless", "source": source},
+            )
 
     def use_exported_advisories(self, paths: Sequence[Path]) -> None:
         """Air-gapped runs: advisory reads answer from these exported OSV records only."""
@@ -555,9 +625,15 @@ class Context:
         self.sla_policy = _sla_policy(path)
 
     def register_default_sla_policy(self, path: Path) -> None:
-        """Build the SLA view on the policy at `path` (traust: the security pack's) until the
-        deployment records its own (`InsightService.record_sla_policy`)."""
-        self.default_sla_policy = _sla_policy(path)
+        """Register the pack's default; read and validate it only when the SLA view needs it."""
+        self._default_sla_policy_path = path
+        self.__dict__.pop("default_sla_policy", None)
+
+    @cached_property
+    def default_sla_policy(self) -> SlaPolicy | None:
+        if self._default_sla_policy_path is None:
+            return None
+        return _sla_policy(self._default_sla_policy_path)
 
     def register_model_catalog(self, path: Path) -> None:
         """Price spend and build the spend view on the model registry at `path` (contracts
@@ -579,6 +655,12 @@ class Context:
         """The stored census builds' parse, shared by every wired InsightService: services are
         built per request, the parse is once per publication."""
         return ParsedBuilds()
+
+    @cached_property
+    def advisory_cvss_cache(self) -> AdvisoryCvssCache:
+        """The advisory CVSS build's parse, shared by every wired ExposureService: services are
+        built per request, the parse is once per publication."""
+        return AdvisoryCvssCache()
 
     @cached_property
     def window_memo(self) -> WindowMemo:
@@ -725,7 +807,7 @@ class Context:
             checkouts=self.checkouts,
         )
         self.rule_sweeper = OpengrepRuleSweep(
-            self.rule_pack, self.config.process.keep_env, self.checkouts
+            self.rule_pack, self.config.process.keep_env, self.checkouts, load=yaml_documents
         )
 
     def register_rule_drafts(self, root: Path) -> None:
@@ -757,21 +839,149 @@ class Context:
         )
 
     @cached_property
-    def database(self) -> Engine:
-        local = self.config.database.url is None
-        if local:
+    def _store_engine(self) -> Engine:
+        """The configured store's engine - one pool per Context, shared by the
+        open gate (``database``) and the operator's channel calls alike."""
+        if self.config.database.url is None:
             self.config.home.mkdir(parents=True, exist_ok=True)
-        engine = create_database_engine(self.config.record_store_url())
-        if local and not sa.inspect(engine).get_table_names():
-            apply_schema(engine, contracts.database_ddl(Dialect.of(engine)))
-        else:
-            _manifest_scan_pointer(engine, upgrade=local)
-            _default_named_at(engine, upgrade=local)
-            _run_order_fork_columns(engine)  # artifact_run_order's upgrade needs these first
-            _artifact_run_order(engine, upgrade=local)
-            _run_order_fork_scheduled(engine, upgrade=local)
-            _finding_external_ref_scope(engine)
-            _repository_disposition(engine, upgrade=local)
+        return create_database_engine(self.config.record_store_url())
+
+    def _advisory_cvss(self) -> AdvisoryCvssReader:
+        return AdvisoryCvssReader(self.object_store, self.advisory_cvss_cache)
+
+    @cached_property
+    def database(self) -> Engine:
+        engine = self._store_engine
+        local = self.config.database.url is None
+        populated = _store_populated(engine)
+        if local and not populated:
+            dialect = Dialect.of(engine)
+            apply_schema(engine, contracts.database_ddl(dialect))
+            _run_channel(engine, local=True)
+            data_migrations.run(engine, cvss=self._advisory_cvss())
+            log.info(
+                "store bootstrap fresh dialect=%s: baseline schema and the whole channel applied",
+                dialect,
+                extra={"operation": "store.bootstrap", "outcome": "fresh"},
+            )
+        elif populated:
+            # A store from before the channel is presumed current and starts on it
+            # at the head: the stamping is the channel's first act, and the first
+            # script to run after it is the next one shipped. A local store is
+            # brought on by the open (opening the new version is the consent); a
+            # configured database's is its deployment's, never an open's.
+            if _channel_stamped(engine):
+                _run_channel(engine, local=local)
+                _run_data_channel(engine, local=local, cvss=self._advisory_cvss())
+            elif local:
+                # brought on at the head (presumed current), then the data
+                # channel runs: its entries transform rows the stamp presumes
+                # shaped, so a local store applies them on the same open
+                _bring_store_on_channel(engine)
+                _run_data_channel(engine, local=True, cvss=self._advisory_cvss())
+            else:
+                log.warning(
+                    "configured database refused: not on the upgrade channel - its "
+                    "deployment brings it on, not this open",
+                    extra={"operation": "store.bootstrap", "outcome": "refused_off_channel"},
+                )
+                raise ConfigError(
+                    "the database predates the upgrade channel: bring it on with "
+                    "`traust-server db upgrade --apply` (it is presumed current and starts "
+                    "at the channel's head), or Context.apply_db_upgrades()"
+                )
+        # else: a configured empty database is its deployment's, never bootstrapped
+        return engine
+
+    def pending_db_upgrades(self) -> list[contracts.Upgrade]:
+        """The db-contract upgrades this store has not run, planned not applied:
+        names, hashes and declared destructive reasons. Touches no schema -
+        not even the stamp table - so an operator looks before committing.
+        A store from before the channel has nothing pending yet: bringing it
+        on (the first ``apply``) stamps it at the channel's head."""
+        engine = self._planable_store_engine()
+        if not _channel_stamped(engine):
+            return []  # off the channel: the first apply brings it on at the head
+        try:
+            return on_driver_connection(
+                engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, Dialect.of(engine))
+            )
+        except MigrationError as error:
+            raise ConfigError(
+                f"the db contract's upgrade channel refused this store: {error}"
+            ) from error
+
+    def apply_db_upgrades(self, *, allow_destructive: bool = False) -> list[contracts.Upgrade]:
+        """Apply the db-contract upgrade channel deliberately - the operator's
+        call, never an open's. A store from before the channel is brought on
+        first: every shipped script stamped as applied, nothing run, presumed
+        current. A script that declares a destructive reason runs only when the
+        caller acknowledges it: the plan is read first, and a destructive
+        pending script without ``allow_destructive`` is a refusal naming what
+        would run and why. Each script runs whole with its stamp in one
+        transaction; the channel is idempotent and refuses drift either way."""
+        engine = self._planable_store_engine()
+        try:
+            stamped: list[contracts.Upgrade] = []
+            if not _channel_stamped(engine):
+                stamped = _bring_store_on_channel(engine)  # the channel's first act
+            pending = on_driver_connection(
+                engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, Dialect.of(engine))
+            )
+            destructive = [upgrade for upgrade in pending if upgrade.destructive]
+            if destructive and not allow_destructive:
+                raise ConfigError(
+                    f"{len(destructive)} pending upgrade(s) declare destructive work "
+                    f"({_upgrade_plan(destructive)}): read the reasons, then acknowledge "
+                    "with apply_db_upgrades(allow_destructive=True) (the CLI's "
+                    "--allow-destructive flag)"
+                )
+            ran = on_driver_connection(
+                engine, lambda dbapi: contracts.run_db_upgrades(dbapi, Dialect.of(engine))
+            )
+        except MigrationError as error:
+            raise ConfigError(
+                f"the db contract's upgrade channel refused this store: {error}"
+            ) from error
+        return stamped or ran
+
+    def shipped_db_upgrades(self) -> list[contracts.Upgrade]:
+        """Every script the channel ships: what bringing a pre-channel store on
+        presumes done. Read-only - the manifest, never the database."""
+        return contracts.shipped_db_upgrades(Dialect.of(self._store_engine))
+
+    def store_status(self) -> StoreStatus:
+        """The store's standing against the db contract, read without opening
+        through the gate: for doctor and operators, before a refusal surprises
+        them at startup. Behind carries the plan; the other states carry their
+        own remedy in their docstring."""
+        engine = self._store_engine
+        if not _store_populated(engine):
+            return StoreStatus(StoreState.EMPTY)
+        if not _channel_stamped(engine):
+            return StoreStatus(StoreState.PRE_CHANNEL)  # the first apply brings it on
+        try:
+            pending = on_driver_connection(
+                engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, Dialect.of(engine))
+            )
+        except MigrationError as error:
+            raise ConfigError(
+                f"the db contract's upgrade channel refused this store: {error}"
+            ) from error
+        if pending:
+            return StoreStatus(StoreState.BEHIND, tuple(pending))
+        return StoreStatus(StoreState.CURRENT)
+
+    def _planable_store_engine(self) -> Engine:
+        """The store engine for the operator's channel calls. An empty store
+        refuses (bootstrap is an open's, or its deployment's); anything else
+        plans - a store from before the channel starts on it at the head."""
+        engine = self._store_engine
+        if not _store_populated(engine):
+            raise ConfigError(
+                "the store is empty: it is bootstrapped by an open (a local store) or by its "
+                "deployment - there is nothing to plan or apply"
+            )
         return engine
 
     @cached_property
@@ -799,11 +1009,52 @@ class Context:
     def services(self) -> Services:
         return self._wire(SqlTraustUnitOfWork(self.database), PortfolioPolicy())
 
+    def _impact_analyzers(
+        self,
+    ) -> tuple[GovulncheckAnalyzer | SourceScanAnalyzer | CommandAnalyzer, ...]:
+        """The analyzers a deployment runs: arsenal tools it names, plus its declared
+        command plug-ins. A name no arsenal tool carries refuses startup; absent names mean
+        L1 only — the read is complete without analyzers."""
+        wanted = self.config.impact.analyzers
+        arsenal: tuple[GovulncheckAnalyzer | SourceScanAnalyzer, ...] = (
+            GovulncheckAnalyzer(self.process, self.clock),
+            SourceScanAnalyzer(self.clock),
+        )
+        if unknown := set(wanted) - {a.name for a in arsenal}:
+            raise ConfigError(f"impact.analyzers names no arsenal tool: {sorted(unknown)}")
+        return (
+            *(a for a in arsenal if a.name in wanted),
+            *(
+                CommandAnalyzer(
+                    name=p.name,
+                    ecosystem=p.ecosystem,
+                    level=p.level,
+                    tier=p.tier,
+                    run=p.run,
+                    process=self.process,
+                    clock=self.clock,
+                )
+                for p in self.config.impact.plugins
+            ),
+        )
+
     def _wire(self, uow: SqlTraustUnitOfWork, policy: PortfolioPolicy) -> Services:
         hosts = self.config.forge_hosts
         sources = command_source(hosts, clock=self.clock, api=self.forge_api)
-        intake = FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), objects=self.object_store)
+        rating = RatingPolicy(self.config.rating)
+        cvss = self._advisory_cvss()
         ledger = None if self.config.ledger is None else LedgerService(uow, self.config.ledger)
+        intake = FindingIntake(
+            uow,
+            IdentityPolicy(),
+            TaxonomyPolicy(),
+            objects=self.object_store,
+            rating=rating,
+            cvss=cvss,
+            ledger=None
+            if self.config.ledger is None
+            else partial(LedgerService, config=self.config.ledger),
+        )
         identity = self.config.identity
         spend = SpendService(
             uow,
@@ -812,6 +1063,7 @@ class Context:
             self.model_catalog,
             inventory=Inventory(uow, hosts),
         )
+        component_targets = self.component_targets
         ops = OpsService(
             uow,
             self.clock,
@@ -834,10 +1086,12 @@ class Context:
             recording_starts=self.config.recording.start,
             inventory=Inventory(uow, hosts),
             assessments=AssessmentLog(uow),
+            checkouts=self.checkouts,
+            component_targets=component_targets,
+            hosts=hosts,
         )
         validation_records = ValidationRecords(uow, self.object_store, findings=FindingRecords(uow))
         precedents = FindingPrecedents(uow, validation=validation_records)
-        rating = RatingPolicy(self.config.rating)
         review = ReviewPolicy(self.config.valve_salt())
         triage_lint = Lint({TriageArtifact: [VerdictCitations()]})
         decisions = FindingDecisions(
@@ -848,14 +1102,15 @@ class Context:
             clock=self.clock,
             objects=self.object_store,
             review=review,
+            rating=rating,
             restatement=RestatementPolicy(identity.restatement_approvers if identity else 0),
             validation_records=validation_records,
             source=sources,
             hosts=hosts,
             recording=ops,
+            cvss=cvss,
         )
-        rating = RatingPolicy(self.config.rating)
-        views = FindingViewQuery(rating, self.object_store)
+        views = FindingViewQuery(rating, self.object_store, cvss)
         findings = FindingService(
             uow,
             intake,
@@ -865,6 +1120,8 @@ class Context:
             rating,
             self.object_store,
             windows=self.window_memo,
+            advisory_cvss=cvss,
+            advisories=StoredAdvisories(uow),
         )
         assessment = AssessmentService(
             uow,
@@ -894,6 +1151,7 @@ class Context:
             symbols=self.symbols,
             rating=rating,
             recording=ops,
+            advisories=StoredAdvisories(uow),
         )
         portfolio = PortfolioService(
             uow,
@@ -925,15 +1183,14 @@ class Context:
             advisories=self.advisories,
             portfolio=portfolio,
             clock=self.clock,
-            analyzers=(
-                GovulncheckAnalyzer(self.process, self.clock),
-                SourceScanAnalyzer(self.clock),
-            ),
+            analyzers=self._impact_analyzers(),
             sources=command_source(hosts, clock=self.clock, api=self.forge_api),
             hosts=hosts,
             sbom_tool=SyftSbom(self.process, self.clock),
             findings=findings,
+            advisory_cvss=self.advisory_cvss_cache,
             checkout=self.checkouts,
+            ops=ops,
         )
         sync = PortfolioSync(portfolio, sources, clock=self.clock, hosts=hosts)
         catalog = ProviderCatalog(
@@ -1096,6 +1353,68 @@ class Context:
                 PublishSpecs(PublishSpec(VerificationArtifact)), self.object_store, uow
             ),
         )
+        insight = InsightService(
+            (
+                FindingsRollupView(findings, portfolio, assessment),
+                ContainerFindingsView(findings, portfolio, assessment, rating),
+                InsecurePatternsView(findings, portfolio),
+                InventoryExportView(portfolio),
+                CriticalMissesView(detection_quality),
+                BenchmarkScorecardsView(detection_quality),
+                CompliancePrecisionView(detection_quality),
+                trend,
+                ProgramView(spend, ops, self.assets.names),
+                CoverageView(assessment, portfolio, self.clock),
+                ExposureView(exposure, self.clock),
+                DependencyReachView(exposure, portfolio),
+                PqcView(pqc),
+                PqcWorklistView(pqc),
+                pqc_portfolio,
+                PqcVendorsView(pqc, exposure, portfolio),
+                ComplianceDashboardView(compliance),
+                OscalExport(compliance),
+                SarifView(findings, portfolio, self.clock),
+                threats,
+                LocView(code_facts, portfolio, findings, clock=self.clock),
+                RemediationIndexView(remediation, portfolio),
+                FreshnessView(freshness, catalog, assessment, portfolio, self.clock),
+                executive,
+                ScoreboardView(executive, trend, threats, findings, self.clock),
+                PrivilegesView(assessment, portfolio),
+                ValidationFuzzView(assessment, portfolio, validation),
+                census,
+                ReviewCardView(findings, portfolio),
+                TriageView(
+                    ArtifactPublisher(
+                        PublishSpecs(PublishSpec(TriageArtifact)), self.object_store, uow
+                    )
+                ),
+                SlaView(
+                    findings,
+                    portfolio,
+                    lambda: self.sla_policy or self.default_sla_policy,
+                    self.clock,
+                    recorded=None if self.sla_policy else sla_policies,
+                ),
+                # Always in the set: each raises naming its file when its catalog is missing
+                # (the SlaView pattern), never silently absent.
+                SpendView(
+                    spend,
+                    portfolio,
+                    FindingsRollupView(findings, portfolio, assessment),
+                    self.model_catalog,
+                    self.invoices,
+                ),
+                attack,
+            ),
+            self.clock,
+            sla_policies=sla_policies,
+            builds=ArtifactPublisher(
+                PublishSpecs(PublishSpec(InsightBuildsArtifact)), self.object_store, uow
+            ),
+            decisions=findings.decisions,
+            parsed=self.parsed_builds,
+        )
         return Services(
             artifacts=ArtifactPublisher(PublishSpecs(), self.object_store, uow),
             redaction=RedactionPolicy(),
@@ -1115,6 +1434,7 @@ class Context:
             ),
             exposure=exposure,
             checkouts=self.checkouts,
+            component_targets=component_targets,
             below_range=BelowRangeService(
                 exposure,
                 advisories=self.advisories,
@@ -1151,68 +1471,9 @@ class Context:
             remediation_scheduling=RemediationSchedulingService(
                 uow, findings, remediation, verification, ops, portfolio
             ),
-            insight=InsightService(
-                (
-                    FindingsRollupView(findings, portfolio, assessment),
-                    ContainerFindingsView(findings, portfolio, assessment, rating),
-                    InsecurePatternsView(findings, portfolio),
-                    InventoryExportView(portfolio),
-                    CriticalMissesView(detection_quality),
-                    BenchmarkScorecardsView(detection_quality),
-                    CompliancePrecisionView(detection_quality),
-                    trend,
-                    ProgramView(spend, ops, self.assets.names),
-                    CoverageView(assessment, portfolio, self.clock),
-                    ExposureView(exposure),
-                    DependencyReachView(exposure, portfolio),
-                    PqcView(pqc),
-                    PqcWorklistView(pqc),
-                    pqc_portfolio,
-                    PqcVendorsView(pqc, exposure, portfolio),
-                    ComplianceDashboardView(compliance),
-                    OscalExport(compliance),
-                    SarifView(findings, portfolio, self.clock),
-                    threats,
-                    LocView(code_facts, portfolio, findings, clock=self.clock),
-                    RemediationIndexView(remediation, portfolio),
-                    FreshnessView(freshness, catalog, assessment, portfolio, self.clock),
-                    executive,
-                    ScoreboardView(executive, trend, threats, findings, self.clock),
-                    PrivilegesView(assessment, portfolio),
-                    ValidationFuzzView(assessment, portfolio, validation),
-                    census,
-                    ReviewCardView(findings, portfolio),
-                    TriageView(
-                        ArtifactPublisher(
-                            PublishSpecs(PublishSpec(TriageArtifact)), self.object_store, uow
-                        )
-                    ),
-                    SlaView(
-                        findings,
-                        portfolio,
-                        self.sla_policy or self.default_sla_policy,
-                        self.clock,
-                        recorded=None if self.sla_policy else sla_policies,
-                    ),
-                    # Always in the set: each raises naming its file when its catalog is missing
-                    # (the SlaView pattern), never silently absent.
-                    SpendView(
-                        spend,
-                        portfolio,
-                        FindingsRollupView(findings, portfolio, assessment),
-                        self.model_catalog,
-                        self.invoices,
-                    ),
-                    attack,
-                ),
-                self.clock,
-                sla_policies=sla_policies,
-                builds=ArtifactPublisher(
-                    PublishSpecs(PublishSpec(InsightBuildsArtifact)), self.object_store, uow
-                ),
-                decisions=findings.decisions,
-                parsed=self.parsed_builds,
-            ),
+            insight=insight,
+            reports=ReportService(uow, self.object_store, insight, ops, AssessmentLog(uow)),
+            dashboards=DashboardService(uow, portfolio),
         )
 
     @contextmanager
@@ -1254,143 +1515,109 @@ def _sla_policy(path: Path) -> SlaPolicy:
         raise ConfigError(f"SLA policy {path}: {e}") from e
 
 
-def _run_order_fork_columns(engine: Engine) -> None:
-    """contracts added `run_order.fork_url` / `fork_branch`: there is deliberately no upgrade
-    channel (contracts#117 — existing databases alter by hand), so a store whose run_order
-    predates the columns is refused here, with the statements to apply, rather than failing
-    the first remediate_finding order with a raw driver error."""
-    dialect = Dialect.of(engine)
-    schema = "traust_ops" if dialect == Dialect.POSTGRES else None
-    table = "run_order" if dialect == Dialect.POSTGRES else "ops_run_order"
+def _store_populated(engine: Engine) -> bool:
+    """Any namespace's tables count as a populated store: on postgres they live
+    in the traust schemas, not the default one ``get_table_names()`` inspects."""
     inspector = sa.inspect(engine)
-    if not inspector.has_table(table, schema=schema):
-        return
-    columns = {c["name"] for c in inspector.get_columns(table, schema=schema)}
-    if {"work_item_id", "fork_url", "fork_branch"} <= columns:
-        return
-    raise ConfigError(
-        f"the database's {table} predates the fork columns: apply the additive statements "
-        "documented in traust-contracts#117 (its 'Upgrading an existing database' section), "
-        "or recreate the store"
-    )
-
-
-def _manifest_scan_pointer(engine: Engine, *, upgrade: bool) -> None:
-    """contracts added `repository_ref.manifest_sbom_assessment_id`: a local store is upgraded; a
-    configured database's schema is its deployment's, so its absence is refused here rather
-    than failing every read of a commit."""
-    dialect = Dialect.of(engine)
-    schema = "traust" if dialect == Dialect.POSTGRES else None
-
-    def present() -> bool | None:
-        inspector = sa.inspect(engine)
-        if not inspector.has_table("repository_ref", schema=schema):
-            return None
-        columns = inspector.get_columns("repository_ref", schema=schema)
-        return any(c["name"] == "manifest_sbom_assessment_id" for c in columns)
-
-    if present() is not False:
-        return
-    if not upgrade:
-        raise ConfigError(
-            "the database's repository_ref predates manifest_sbom_assessment_id: apply "
-            "traust_core.v1.contracts.manifest_sbom_binding_upgrade(dialect) to it"
+    if Dialect.of(engine) == Dialect.POSTGRES:
+        return any(
+            inspector.get_table_names(schema=schema)
+            for schema in ("traust", "traust_ops", "traust_ledger")
+            if schema in inspector.get_schema_names()
         )
-    try:
-        apply_schema(engine, contracts.manifest_sbom_binding_upgrade(dialect))
-    except RepositoryError:
-        if not present():  # else another process opening the same store upgraded it first
-            raise
+    return bool(inspector.get_table_names())
 
 
-def _default_named_at(engine: Engine, *, upgrade: bool) -> None:
-    """contracts added `repository_ref.default_named_at`."""
-    _additive_column(
-        engine,
-        ("traust", "repository_ref", "default_named_at"),
-        "default_named_at_upgrade",
-        upgrade=upgrade,
-    )
+def _channel_stamped(engine: Engine) -> bool:
+    """The db_upgrade stamp table: the channel's bookkeeping, created by its runner."""
+    schema = "traust" if Dialect.of(engine) == Dialect.POSTGRES else None
+    return sa.inspect(engine).has_table("db_upgrade", schema=schema)
 
 
-def _artifact_run_order(engine: Engine, *, upgrade: bool) -> None:
-    """contracts added `artifact.run_order_id` (contracts#128)."""
-    _additive_column(
-        engine,
-        ("traust", "artifact", "run_order_id"),
-        "artifact_run_order_upgrade",
-        upgrade=upgrade,
-    )
-
-
-def _run_order_fork_scheduled(engine: Engine, *, upgrade: bool) -> None:
-    """contracts added `run_order.fork_scheduled_at` (contracts#130)."""
-    _additive_column(
-        engine,
-        ("traust_ops", "run_order", "fork_scheduled_at"),
-        "run_order_fork_scheduled_upgrade",
-        upgrade=upgrade,
-    )
-
-
-def _repository_disposition(engine: Engine, *, upgrade: bool) -> None:
-    """contracts added `repository.disposition` and its evidence columns (foundry plan
-    repo-unreachable)."""
-    _additive_column(
-        engine,
-        ("traust", "repository", "disposition"),
-        "repository_disposition_upgrade",
-        upgrade=upgrade,
-    )
-
-
-def _finding_external_ref_scope(engine: Engine) -> None:
-    """contracts added `finding_external_ref.assessment_id` (contracts#132) with deliberately
-    no upgrade channel: shared tables are additive-bootstrap only, so a store whose
-    finding_external_ref predates the column is refused here, with the supported recovery
-    path, rather than failing the first finding-link read with a raw driver error."""
+def _bring_store_on_channel(engine: Engine) -> list[contracts.Upgrade]:
+    """A store from before the channel, presumed current, starts on it at the
+    head: every shipped script stamped as applied, nothing run."""
     dialect = Dialect.of(engine)
-    schema = "traust" if dialect == Dialect.POSTGRES else None
-    inspector = sa.inspect(engine)
-    if not inspector.has_table("finding_external_ref", schema=schema):
-        return
-    columns = {c["name"] for c in inspector.get_columns("finding_external_ref", schema=schema)}
-    if "assessment_id" in columns:
-        return
-    raise ConfigError(
-        "the database's finding_external_ref predates assessment_id: the shared tables are "
-        "additive-bootstrap only (traust-contracts#132); recreate the store from the current "
-        "schema, or add the column by hand before opening it"
-    )
-
-
-def _additive_column(
-    engine: Engine, where: tuple[str, str, str], upgrade_door: str, *, upgrade: bool
-) -> None:
-    """A column contracts added with an explicit upgrade: a local store is upgraded; a
-    configured database's schema is its deployment's, so its absence is refused here rather
-    than failing the first read."""
-    namespace, name, column = where
-    dialect = Dialect.of(engine)
-    postgres = dialect == Dialect.POSTGRES
-    schema = namespace if postgres else None
-    table = name if postgres or namespace == "traust" else f"ops_{name}"
-
-    def present() -> bool | None:
-        inspector = sa.inspect(engine)
-        if not inspector.has_table(table, schema=schema):
-            return None
-        return any(c["name"] == column for c in inspector.get_columns(table, schema=schema))
-
-    if present() is not False:
-        return
-    if not upgrade:
-        raise ConfigError(
-            f"the database's {table} predates {column}: apply "
-            f"traust_core.v1.contracts.{upgrade_door}(dialect) to it"
+    stamped = on_driver_connection(engine, lambda dbapi: contracts.stamp_db_channel(dbapi, dialect))
+    if stamped:
+        log.info(
+            "store on the channel dialect=%s scripts=%d names=%s - presumed current, at the head",
+            dialect,
+            len(stamped),
+            [upgrade.name for upgrade in stamped],
+            extra={"operation": "store.channel", "outcome": "on", "count": len(stamped)},
         )
+    return stamped
+
+
+def _run_data_channel(engine: Engine, *, local: bool, cvss: AdvisoryCvssReader) -> None:
+    """The data channel follows the DDL channel's rule: a local store applies it,
+    a configured database's data migrations are its deployment's - pending ones
+    are refused, not applied behind its operator's back."""
+    if local:
+        data_migrations.run(engine, cvss=cvss)
+        return
+    waiting = data_migrations.pending(engine)
+    if waiting:
+        names = ", ".join(entry.name for entry in waiting)
+        log.warning(
+            "configured database refused: behind the data channel, %d entr(y/ies) pending: %s",
+            len(waiting),
+            names,
+            extra={"operation": "store.bootstrap", "outcome": "refused_pending_data"},
+        )
+        raise ConfigError(
+            f"the database is behind the data channel ({len(waiting)} pending: {names}): "
+            "a configured database's data migrations are its deployment's - apply them "
+            "through traust_core.v1.data_migrations.run with its owners"
+        )
+
+
+def _run_channel(engine: Engine, *, local: bool) -> None:
+    """A local store is upgraded through the channel runner; a configured database's
+    upgrades are its deployment's, so pending ones are refused here rather than applied
+    behind its operator's back. The runner drives a raw DBAPI connection in autocommit
+    because it manages its own transactions, one per script with its stamp."""
+    dialect = Dialect.of(engine)
     try:
-        apply_schema(engine, getattr(contracts, upgrade_door)(dialect))
-    except RepositoryError:
-        if not present():  # else another process opening the same store upgraded it first
-            raise
+        if local:
+            on_driver_connection(engine, lambda dbapi: contracts.run_db_upgrades(dbapi, dialect))
+            return
+        pending = on_driver_connection(
+            engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, dialect)
+        )
+    except MigrationError as error:
+        log.error("store refused: the db contract's upgrade channel rejected it - %s", error)
+        raise ConfigError(
+            f"the db contract's upgrade channel refused this store: {error}"
+        ) from error
+    if pending:
+        log.warning(
+            "configured database refused: behind the db contract, %d upgrade(s) pending: %s "
+            "- its deployment applies them, not this open",
+            len(pending),
+            _upgrade_plan(pending),
+            extra={
+                "operation": "store.bootstrap",
+                "outcome": "refused_pending",
+                "count": len(pending),
+            },
+        )
+        raise ConfigError(
+            f"the database is behind the db contract ({len(pending)} upgrade(s) pending: "
+            f"{_upgrade_plan(pending)}): a configured database's upgrades are its "
+            "deployment's - plan them with Context.pending_db_upgrades(), apply with "
+            "Context.apply_db_upgrades() (the `traust-server db upgrade` command wraps both) "
+            "with its owners"
+        )
+
+
+def _upgrade_plan(pending: Iterable[contracts.Upgrade]) -> str:
+    """One fragment per pending script: name, hash prefix, declared destructiveness."""
+    parts = []
+    for upgrade in pending:
+        part = f"{upgrade.name} sha256:{upgrade.sha256[:12]}"
+        if upgrade.destructive:
+            part += f" [destructive: {upgrade.destructive}]"
+        parts.append(part)
+    return "; ".join(parts)

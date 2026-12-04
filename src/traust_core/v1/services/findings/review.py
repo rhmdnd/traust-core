@@ -14,6 +14,7 @@ from traust_core.v1.errors import ConflictError, ForbiddenError, ValidationError
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.common import Page, PageRequest
 from traust_core.v1.models.findings import (
+    REFUTED_VALIDITY,
     Decision,
     Disposition,
     RecordDecision,
@@ -28,7 +29,6 @@ from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.vocabulary import (
     ReviewItemStatus,
     ReviewReason,
-    Validity,
 )
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.findings.claims import retained_claim_artifact
@@ -62,11 +62,14 @@ class ReviewPolicy:
         lint_clean: bool,
     ) -> bool:
         """A machine FP may stand without countersign: at least two concurring FP votes and no
-        dissent, a clean citation lint, confidence of 8 or more, a low / informational claim."""
+        dissent (no confirming vote and none for not_affected, the other refutation), a clean
+        citation lint, confidence of 8 or more, a low / informational claim. A machine
+        not_affected has no such tier: it always waits for a person."""
         return (
             lint_clean
             and not votes.get("true_positive")
             and not votes.get("hardening")
+            and not votes.get("not_affected")
             and votes.get("false_positive", 0) >= 2
             and (confidence or 0) >= 8
             and (claimed or "").strip().lower() in self._CLAIMED_LOW
@@ -76,9 +79,7 @@ class ReviewPolicy:
         """A salted 1-in-10 sample of auto-accepted FPs goes to a person; with no salt, all of them
         (an auto-accept tier without an audit valve isn't one)."""
         decision = normalize_decision(decision)
-        if decision.validity != Validity.FALSE_POSITIVE or (decision.actor or "").startswith(
-            "human:"
-        ):
+        if decision.validity not in REFUTED_VALIDITY or (decision.actor or "").startswith("human:"):
             return None
         if not decision.auto_accept_tier:
             return ReviewReason.ANALYST_REVIEW
@@ -132,7 +133,7 @@ class FindingReview:
                         {finding.id for finding in findings if finding.id}
                     )
                 ]
-            facts = FindingFacts.load(uow, findings, until=None)
+            facts = FindingFacts.load(uow, findings, until=None, cvss=self._views.cvss)
             repository = {finding.id: finding.repository_id for finding in findings}
             cases = [
                 ReviewCase(

@@ -4,7 +4,7 @@ reads, built on demand."""
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +18,7 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
 from tests.v1.services.test_insight import FakeFindings, FakePortfolio, view
 from traust_core.v1.context import Config, Context
-from traust_core.v1.errors import IntegrityError, NotFoundError, ValidationError
+from traust_core.v1.errors import DocumentError, IntegrityError, NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import CodeFactsArtifact, ThreatModelArtifact
 from traust_core.v1.models.assessment import (
     AssessmentKind,
@@ -39,12 +39,19 @@ from traust_core.v1.models.findings import (
     ReviewCaseKind,
     ReviewItem,
 )
-from traust_core.v1.models.insight import ViewFilter, ViewName
+from traust_core.v1.models.insight import (
+    LeastPrivilege,
+    QuickWin,
+    RankedThreat,
+    ViewFilter,
+    ViewName,
+)
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.vocabulary import ReviewReason, SourceType
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.rendering import MarkdownRenderer
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services import insight as insight_module
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -536,12 +543,15 @@ def lang(name: str, code: int) -> LanguageCount:
 class FakeCodeFacts:
     measured: dict[UUID, LanguageStats | Exception]
 
-    def language_stats(
-        self, repository_ref_id: UUID, *, as_of: datetime | None = None
-    ) -> LanguageStats:
-        found = self.measured[repository_ref_id]
-        if isinstance(found, Exception):
-            raise found
+    def language_stats_of(
+        self, repository_ref_ids: Collection[UUID], *, as_of: datetime | None = None
+    ) -> dict[UUID, LanguageStats | str]:
+        found: dict[UUID, LanguageStats | str] = {}
+        for ref in repository_ref_ids:
+            got = self.measured[ref]
+            if isinstance(got, IntegrityError):
+                raise got
+            found[ref] = got if not isinstance(got, Exception) else str(got)
         return found
 
 
@@ -549,9 +559,14 @@ class FakeCodeFacts:
 class LocPortfolio(FakePortfolio):
     refs: dict[UUID, UUID] = field(default_factory=dict)
 
-    def default_ref(self, repository_id: UUID, as_of: datetime | None = None) -> Any:
-        ref = self.refs.get(repository_id)
-        return None if ref is None else type("Ref", (), {"id": ref})()
+    def default_refs(
+        self, repository_ids: Collection[UUID], as_of: datetime | None = None
+    ) -> dict[UUID, Any]:
+        return {
+            repository_id: type("Ref", (), {"id": ref})()
+            for repository_id, ref in self.refs.items()
+            if repository_id in set(repository_ids)
+        }
 
 
 def loc(
@@ -649,6 +664,13 @@ def test_loc_never_hides_broken_measurements() -> None:
         loc({RA: IntegrityError("duplicate language measurements")}, {A: RA}).build(ViewFilter())
 
 
+def test_a_loc_view_outside_its_contract_is_refused_by_the_build() -> None:
+    drifted: dict[UUID, Any] = {RA: LanguageStats(languages=(lang("Go", -5),))}
+    with pytest.raises(DocumentError) as error:
+        loc(drifted, {A: RA}).build(ViewFilter())
+    assert "repositories/0/languages/0/code" in {issue.path for issue in error.value.issues}
+
+
 def test_loc_renders_through_context(engine: Engine, tmp_path: Path) -> None:
     ctx = context(engine, tmp_path)
     doc = CodeFactsArtifact.from_document(
@@ -718,7 +740,8 @@ class FakeExposure:
         assert group_by == ExposureDimension.ADVISORY
         return [
             ExposureRollup(key="CVE-2026-0001", commits=4, exposed=3, affected=2,
-                           by_classification={})
+                           by_classification={"affected": 2, "likely_affected": 1,
+                                              "not_imported": 1})
         ]  # fmt: skip
 
 
@@ -880,7 +903,7 @@ def test_executive_summary_keeps_unrated_credentials_after_known_severities(
     assert payload["credential_leaks"][-1]["severity"] is None
     assert payload["rollup"]["total"]["open"]["unrated"] == 1
     markdown = ctx.services().insight.publish(ViewName.EXECUTIVE_SUMMARY, ViewFilter()).markdown
-    assert "| Hard-coded unrated credential | - |" in markdown
+    assert "| Hard-coded unrated credential | — |" in markdown
     assert "1 unrated" in markdown
 
 
@@ -999,6 +1022,104 @@ def test_hostile_text_can_neither_forge_a_marker_nor_a_decision(where: str) -> N
     assert "[x] false_positive" not in text and "<\\!-- countersign finding=x --\\>" in text
 
 
+def person(d: Decision) -> Decision:
+    return d.model_copy(update={"actor": "human:reviewer"})
+
+
+@pytest.mark.parametrize("kind", [ReviewCaseKind.FP_REASSERTION_BLOCKED, ReviewCaseKind.CONFLICT])
+def test_an_attention_card_shows_the_refutation_its_case_is_about(kind: ReviewCaseKind) -> None:
+    # a later machine not_affected (no auto-accept) is not the prior person's position, and
+    # the fold doesn't accept it, so the card keeps the human false positive
+    finding = view(repository_id=A)
+    human_fp = person(decision(finding, "false_positive", "input is an enum", 0))
+    history = [
+        human_fp,
+        decision(finding, "confirmed", "reached in staging", 1),
+        decision(finding, "not_affected", "machine call", 2),
+    ]
+    view_ = cards([case(kind, finding)], [finding], {finding.finding.id: history})
+    assert view_.build(ViewFilter()).cards[0].refutation == human_fp
+    assert "[ ] false_positive" in md(view_)
+
+
+def test_a_machine_only_conflict_card_keeps_the_machine_refutation() -> None:
+    # no refutation the fold accepts: the card still shows the machine's refuting rationale
+    finding = view(repository_id=A)
+    history = [
+        decision(finding, "confirmed", "reached in staging", 0),
+        decision(finding, "false_positive", "input is an enum", 1),
+    ]
+    view_ = cards(
+        [case(ReviewCaseKind.CONFLICT, finding)], [finding], {finding.finding.id: history}
+    )
+    assert view_.build(ViewFilter()).cards[0].refutation == history[1]
+    assert "> Last false_positive rationale: input is an enum" in md(view_)
+
+
+def test_a_conflict_card_shows_the_refutation_the_fold_weighs() -> None:
+    # evidence grade outranks recency: a person's E1 refutation beats a later auto-accepted
+    # machine E3 one, as in the fold
+    finding = view(repository_id=A)
+    human_na = person(decision(finding, "not_affected", "vendor statement covers it", 0))
+    history = [
+        human_na.model_copy(update={"evidence_grade": "E1"}),
+        decision(finding, "confirmed", "reached in staging", 1),
+        decision(finding, "false_positive", "pattern match only", 2).model_copy(
+            update={"evidence_grade": "E3", "auto_accept_tier": True}
+        ),
+    ]
+    view_ = cards(
+        [case(ReviewCaseKind.CONFLICT, finding)], [finding], {finding.finding.id: history}
+    )
+    assert view_.build(ViewFilter()).cards[0].refutation == history[0]
+    assert "> Last not_affected rationale: vendor statement covers it" in md(view_)
+
+
+def test_a_not_affected_card_names_and_offers_that_refutation() -> None:
+    finding = view(repository_id=A, title="Advisory in a bundled parser")
+    history = [
+        decision(finding, "false_positive", "old call", 0),
+        decision(finding, "not_affected", "vendor statement covers this release", 1),
+    ]
+    view_ = cards([case(ReviewCaseKind.AWAITING_SIGNOFF, finding)], [finding],
+                  {finding.finding.id: history})  # fmt: skip
+    assert view_.build(ViewFilter()).cards[0].refutation == history[1]
+    text = md(view_)
+    assert "DECISION: [ ] not_affected   [ ] keep_open   [ ] defer" in text
+    assert "validity → not_affected" in text and "[ ] false_positive" not in text
+
+
+def test_a_restated_refutation_is_not_the_cards_refutation() -> None:
+    finding = view(repository_id=A)
+    earlier = person(decision(finding, "false_positive", "input is an enum", 0))
+    replaced = person(decision(finding, "not_affected", "wrong call", 1)).model_copy(
+        update={"id": uuid4()}
+    )
+    correction = Decision(
+        finding_id=finding.finding.id,
+        statement_key=uuid4().hex,
+        validity="confirmed",
+        actor="human:reviewer",
+        rationale="the advisory does apply: the parser runs on every request",
+        reason="baseline_rewrite",
+        ticket="REVIEW-1",
+        restates_id=replaced.id,
+        occurred_at=T0 + timedelta(days=2),
+    )
+    view_ = cards([case(ReviewCaseKind.CONFLICT, finding)], [finding],
+                  {finding.finding.id: [earlier, replaced, correction]})  # fmt: skip
+    assert view_.build(ViewFilter()).cards[0].refutation.validity == "false_positive"
+
+
+def test_attention_cards_name_the_refutation_they_offer() -> None:
+    finding = view(repository_id=A)
+    history = [person(decision(finding, "not_affected", "vendor statement", 0))]
+    text = md(cards([case(ReviewCaseKind.FP_REASSERTION_BLOCKED, finding)], [finding],
+                    {finding.finding.id: history}))  # fmt: skip
+    assert "mark not_affected below" in text and "[ ] not_affected" in text
+    assert "false_positive" not in text.split("SECOND SIGNER NEEDED")[1]
+
+
 def test_the_queue_is_cut_to_the_scope_and_grouped() -> None:
     a, b = view(repository_id=A), view(repository_id=B)
     team = uuid4()
@@ -1055,3 +1176,34 @@ def test_an_out_of_vocabulary_dimension_result_is_not_read_as_passing() -> None:
     assert ranked[0].failed == ("privilege",)
     assert ranked[1].failed == ("privilege",)
     assert ranked[2].failed == ()
+
+
+def test_a_register_outside_its_contract_is_refused_by_the_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = insight_module._quick_wins
+
+    def drifted(threats: Sequence[RankedThreat]) -> tuple[QuickWin, ...]:
+        return tuple(w.model_copy(update={"effort": "m"}) for w in real(threats))
+
+    monkeypatch.setattr(insight_module, "_quick_wins", drifted)
+    threats = [threat(A, "T1", severity="critical", mitigations=(QUICK,))]
+    with pytest.raises(DocumentError) as error:
+        register(threats).build(ViewFilter())
+    assert "quick_wins/0/effort" in {issue.path for issue in error.value.issues}
+
+
+def test_a_summary_outside_its_contract_is_refused_by_the_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = insight_module.LeastPrivilege
+
+    def drifted(**fields: Any) -> LeastPrivilege:
+        return real(**{**fields, "profiles": -1})
+
+    monkeypatch.setattr(insight_module, "LeastPrivilege", drifted)
+    view, _ = executive([])
+    with pytest.raises(DocumentError) as error:
+        view.build(ViewFilter())
+    assert "privileges/profiles" in {issue.path for issue in error.value.issues}
+    assert view.compose(ViewFilter()).privileges.profiles == -1

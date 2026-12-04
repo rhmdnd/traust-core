@@ -56,8 +56,8 @@ def test_go_guarded_and_bare_rows(go_asym_repo):
 def test_go_asymmetry_group_detected(go_asym_repo):
     result = _enum(go_asym_repo)
     [asym] = result["asymmetries"]
-    assert asym["unguarded"] == ["/api/callback"]
-    assert set(asym["guarded"]) == {"/api/jobs", "/api/admin"}
+    assert asym["unguarded"] == ["ANY /api/callback"]  # the method too: Go rows are labelled
+    assert set(asym["guarded"]) == {"ANY /api/jobs", "ANY /api/admin"}
     [cb] = _by_pattern(result, "/api/callback")
     assert cb["asymmetry"] is True
 
@@ -1441,23 +1441,95 @@ def test_unparseable_python_is_skipped(tmp_path):
     assert _enum(tmp_path)["routes"] == []
 
 
+_VIEWS = (
+    "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/x')\ndef x():\n    return ''\n"
+)
+
+
+def test_python_too_deep_for_the_parser_is_surfaced_not_fatal(tmp_path: Path) -> None:
+    """100,000 nested unary minuses overflow CPython's parser stack on every interpreter and
+    stack size (a MemoryError): the file is a named unparsed gap, never an abort."""
+    (tmp_path / "deep.py").write_text("from flask import Flask\nx = " + "-" * 100_000 + "1\n")
+    (tmp_path / "views.py").write_text(_VIEWS)
+    result = _enum(tmp_path)
+    assert [r["pattern"] for r in result["routes"]] == ["/x"]
+    [gap] = [g for g in result["coverage_gaps"] if g["system"] == "python"]
+    assert gap["paths"] == ["deep.py"] and "nest deeper than its parser" in gap["reason"]
+
+
+def test_a_recursion_overflow_in_the_parser_is_unparsed(tmp_path: Path, monkeypatch) -> None:
+    """Where a deep file overflows the interpreter's recursion instead (Python 3.11 on a few
+    thousand chained concatenations: how deep depends on the stack), the file is unparsed."""
+    import ast
+
+    real = ast.parse
+
+    def parse(text: str, *args: object, **kwargs: object) -> ast.Module:
+        if kwargs.get("filename") == "deep.py":
+            raise RecursionError("maximum recursion depth exceeded during ast construction")
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", parse)
+    (tmp_path / "deep.py").write_text("from flask import Flask\nDEEP = 1\n")
+    (tmp_path / "views.py").write_text(_VIEWS)
+    result = _enum(tmp_path)
+    assert [r["pattern"] for r in result["routes"]] == ["/x"]
+    assert [g["paths"] for g in result["coverage_gaps"] if g["system"] == "python"] == [["deep.py"]]
+
+
+def test_the_process_running_out_of_memory_is_no_unparsed_file(tmp_path: Path, monkeypatch) -> None:
+    import ast
+
+    real = ast.parse
+
+    def parse(text: str, *args: object, **kwargs: object) -> ast.Module:
+        if kwargs.get("filename") == "deep.py":
+            raise MemoryError("simulated allocation failure")
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", parse)
+    (tmp_path / "deep.py").write_text("from flask import Flask\nDEEP = 1\n")
+    (tmp_path / "views.py").write_text(_VIEWS)
+    with pytest.raises(MemoryError, match="simulated"):
+        _enum(tmp_path)
+
+
 def _ownership_gaps(result: dict) -> list[dict]:
     return [g for g in result["coverage_gaps"] if g["system"].endswith(" ownership")]
 
 
-def test_unclassified_ownership_is_named_per_framework_never_blank(flask_asym_repo: Path) -> None:
-    """Flask has no ownership reader yet: its authenticated id route is a named gap, not a
-    blank `ownership` that reads as nothing to flag."""
-    result = _enum(flask_asym_repo)
-    assert _row(result, "DELETE", "/items/<id>")["ownership"] is None
-    [gap] = _ownership_gaps(result)
-    assert (gap["system"], gap["count"], gap["paths"], gap["evidence"]) == (
-        "flask ownership",
-        1,  # GET /items has no id; POST /items/import is unauthenticated
-        ["app/views.py"],
-        "app/views.py",
+def test_aiohttp_id_routes_are_classified_by_the_aiohttp_reader(tmp_path: Path) -> None:
+    """aiohttp has an ownership reader: its authenticated id route is classified, never a blank
+    and never a gap (frameworks without a reader: see the Sinatra case below)."""
+    _write(
+        tmp_path,
+        "svc/routes.py",
+        "from aiohttp import web\n"
+        "from aiohttp_security import check_authorized\n\n"
+        "async def listing(request):\n"
+        "    await check_authorized(request)\n"
+        "    return web.Response()\n\n"
+        "async def delete_item(request):\n"
+        "    await check_authorized(request)\n"
+        "    return web.Response()\n\n"
+        "async def import_items(request):\n"
+        "    return web.Response()\n\n"
+        "def setup_routes(app):\n"
+        "    app.router.add_get('/items', listing)\n"
+        "    app.router.add_delete('/items/{id}', delete_item)\n"
+        "    app.router.add_post('/items/{id}/import', import_items)\n",
     )
-    assert "UNCLASSIFIED" in gap["reason"] and "CWE-639" in gap["reason"]
+    result = _enum(tmp_path)
+    # it sees the caller and reads nothing: never credited (D35)
+    assert _route(result, "aiohttp", "DELETE", "/items/{id}")["ownership"] == "unknown"
+    assert _ownership_gaps(result) == []
+
+
+def test_flask_id_routes_are_classified_by_the_flask_reader(flask_asym_repo: Path) -> None:
+    result = _enum(flask_asym_repo)
+    # a checkout `login_required` (`.auth`) runs before the view: unknown, never blank
+    assert _row(result, "DELETE", "/items/<id>")["ownership"] == "unknown"
+    assert _ownership_gaps(result) == []
 
 
 def test_privileged_and_unguarded_id_routes_are_no_ownership_gap(tmp_path: Path) -> None:
@@ -1508,6 +1580,16 @@ def test_session_middleware_alone_is_no_authenticated_ownership_gap(tmp_path: Pa
     result = _enum(tmp_path)
     [gap] = _ownership_gaps(result)
     assert (gap["system"], gap["count"]) == ("go-http ownership", 1)  # only the auth one
+    assert "handler the ownership reader couldn't resolve" in gap["reason"]
+
+
+def test_a_framework_with_no_reader_names_its_ownership_gap(tmp_path: Path) -> None:
+    (tmp_path / "app.rb").write_text(
+        "class App < Sinatra::Base\n  use Rack::Auth::Basic do |u, p| check(u, p) end\n"
+        "  get '/notes/:id' do\n    Note.find(params[:id]).to_json\n  end\nend\n"
+    )
+    [gap] = _ownership_gaps(_enum(tmp_path))
+    assert (gap["system"], gap["count"]) == ("sinatra ownership", 1)
     assert "no ownership reader for this framework yet" in gap["reason"]
 
 
@@ -1521,13 +1603,23 @@ def test_a_django_re_path_named_group_is_an_id_route(tmp_path: Path) -> None:
     )
     _write(
         tmp_path,
-        "app/views.py",
-        "from django.contrib.auth.decorators import login_required\n\n"
-        "@login_required\n"
-        "def item(request, id): ...\n",
+        "app/models.py",
+        "from django.conf import settings\nfrom django.db import models\n\n"
+        "class Item(models.Model):\n"
+        "    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)\n",
     )
-    [gap] = _ownership_gaps(_enum(tmp_path))
-    assert (gap["system"], gap["count"]) == ("django-drf ownership", 1)
+    _write(
+        tmp_path,
+        "app/views.py",
+        "from django.contrib.auth.decorators import login_required\n"
+        "from .models import Item\n\n"
+        "@login_required\n"
+        "def item(request, id):\n"
+        "    return Item.objects.get(pk=id)\n",
+    )
+    [row] = _enum(tmp_path)["routes"]
+    # the named group is the id the view reads any item by, never asking who the caller is
+    assert row["ownership"] == "caller-blind" and row["judgement_required"]
 
 
 def test_flask_routes_carry_the_prefixes_they_are_mounted_under(tmp_path: Path) -> None:

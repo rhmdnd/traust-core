@@ -7,7 +7,7 @@ from contextvars import copy_context
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, TypeVar
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -18,6 +18,7 @@ from sqlalchemy.ext.compiler import compiles
 from traust_core.v1.errors import ConflictError, NotFoundError, RepositoryError
 
 _WRITE_INTENT = "traust_write_intent"
+_T = TypeVar("_T")
 
 
 class Dialect(StrEnum):
@@ -36,8 +37,24 @@ def _compact_json(value: Any) -> str:
 
 
 def create_database_engine(url: str | sa.URL) -> Engine:
-    engine = sa.create_engine(url, json_serializer=_compact_json, hide_parameters=True)
-    if engine.dialect.name != "sqlite":
+    postgres = sa.make_url(url).get_backend_name() == "postgresql"
+    engine = sa.create_engine(
+        url,
+        json_serializer=_compact_json,
+        hide_parameters=True,
+        # The audit's 1.24 GB sort spill guard (work_mem) and the contract schemas on the
+        # search path, so raw-text SQL reaches traust.finding whatever the database role's
+        # name (the dev rig's role happening to match the schema masked this). Both are
+        # libpq options, not connect-time statements — a statement leaves the
+        # connection in a transaction, and the upgrade runner needs to reach
+        # autocommit on a freshly checked-out connection.
+        connect_args={
+            "options": ("-c work_mem=64MB -c search_path=traust,traust_ops,traust_ledger,public")
+        }
+        if postgres
+        else {},
+    )
+    if postgres:
         return engine
 
     @sa.event.listens_for(engine, "connect")
@@ -45,6 +62,12 @@ def create_database_engine(url: str | sa.URL) -> Engine:
         dbapi_conn.execute("PRAGMA foreign_keys = ON")
         # Contracts' uuid(): ext/misc/uuid.c in other drivers, registered here.
         dbapi_conn.create_function("uuid", 0, lambda: str(uuid4()))
+        dbapi_conn.create_function(
+            "unicode_lower",
+            1,
+            lambda value: value.lower() if value is not None else None,
+            deterministic=True,
+        )
 
     return engine
 
@@ -160,6 +183,14 @@ def append_only_columns() -> tuple[sa.Column[UUID], sa.Column[datetime]]:
     )
 
 
+def on_driver_connection(engine: Engine, run: Callable[[Any], _T]) -> _T:
+    """Run `run` on a raw DBAPI connection in autocommit, for driver-level tools (the
+    upgrade-channel runner) that manage their own transactions."""
+    with engine.connect() as connection:
+        connection.execution_options(isolation_level="AUTOCOMMIT")
+        return run(connection.connection.dbapi_connection)
+
+
 def apply_schema(engine: Engine, statements: Iterable[str]) -> None:
     try:
         with engine.begin() as conn:
@@ -271,6 +302,11 @@ class SqlUnitOfWork:
         self.connection.info[_WRITE_INTENT] = False
         self._rollback_only = False
 
+    def independent(self) -> SqlUnitOfWork:
+        """A sibling scope over the same engine: its own connection and transaction, so
+        batched work commits without joining a caller's open transaction."""
+        return type(self)(self._engine)
+
 
 class SqlRepository:
     def __init__(self, connection: Connection) -> None:
@@ -337,3 +373,11 @@ class SqlRepository:
             raise RepositoryError(
                 f"{name}: database operation failed", operation=f"{name}.execute"
             ) from e
+
+
+def database_answers(engine: Engine) -> None:
+    """The readiness probe's database check: SELECT 1 against the engine; raises on any
+    failure. Lives here (not in the REST layer) so rest never imports sqlalchemy, and
+    not a repository of its own — a probe, not a table."""
+    with engine.connect() as conn:
+        conn.execute(sa.text("SELECT 1"))

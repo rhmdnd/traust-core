@@ -13,6 +13,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from traust_core.v1 import contracts
+from traust_core.v1.errors import UnresolvedTargetError
+from traust_core.v1.models.component_target import normalize_module_path, parse_component_purl
 from traust_core.v1.models.ledger import DocumentVerification
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
@@ -78,6 +80,7 @@ _DOWNGRADE_RATIONALE = re.compile(
 
 # Families with their own schema whose findings carry no authored audit-report identity.
 _NON_AUDIT = (
+    "backport-report",
     "validation",
     "remediation",
     "verification",
@@ -376,6 +379,106 @@ def check_metadata_repository(report: Report, result: ReportValidation) -> None:
 
 def _is_local_fixture_url(value: str) -> bool:
     return _LOCAL_FIXTURE_RE.fullmatch(value) is not None
+
+
+def check_metadata_target(report: Report, result: ReportValidation) -> None:
+    """When a report declares `metadata.target`, verify PURL syntax, commit/repo consistency,
+    and normalized repo-relative paths."""
+    meta = report.get("metadata") or {}
+    target = meta.get("target")
+    if target is None:
+        return
+    if not isinstance(target, dict):
+        result.error("metadata.target must be an object")
+        return
+    purl = target.get("purl")
+    if isinstance(purl, str):
+        try:
+            parse_component_purl(purl)
+        except UnresolvedTargetError as e:
+            result.error(f"metadata.target.purl: {e}")
+    commit = target.get("commit")
+    meta_commit = meta.get("commit")
+    if (
+        isinstance(commit, str)
+        and isinstance(meta_commit, str)
+        and meta_commit.strip()
+        and commit.lower() != meta_commit.strip().lower()
+    ):
+        result.error(
+            f"metadata.target.commit ({commit}) does not match metadata.commit ({meta_commit})"
+        )
+    target_repo = target.get("repository")
+    meta_repo = meta.get("repository")
+    if (
+        isinstance(target_repo, str)
+        and isinstance(meta_repo, str)
+        and meta_repo.strip()
+        and target_repo.strip().rstrip("/") != meta_repo.strip().rstrip("/")
+    ):
+        result.error(
+            f"metadata.target.repository ({target_repo}) does not match "
+            f"metadata.repository ({meta_repo})"
+        )
+    mod_path = target.get("module_path")
+    if isinstance(mod_path, str):
+        try:
+            normalized = normalize_module_path(mod_path)
+        except UnresolvedTargetError as e:
+            result.error(f"metadata.target.module_path: {e}")
+        else:
+            if normalized != mod_path:
+                result.error(
+                    f"metadata.target.module_path {mod_path!r} must be normalized ({normalized!r})"
+                )
+    verification = target.get("verification")
+    if isinstance(verification, dict):
+        manifest_paths = verification.get("manifest_paths")
+        if manifest_paths is not None and not isinstance(manifest_paths, list):
+            # runs after schema errors too: a malformed shape is a finding, never a crash
+            result.error("metadata.target.verification.manifest_paths must be an array of paths")
+            manifest_paths = None
+        for mp in manifest_paths or ():
+            if not isinstance(mp, str):
+                result.error(
+                    f"metadata.target.verification.manifest_paths entry {mp!r} must be a string"
+                )
+            else:
+                try:
+                    norm_mp = normalize_module_path(mp)
+                except UnresolvedTargetError as e:
+                    result.error(f"metadata.target.verification.manifest_paths: {e}")
+                else:
+                    if norm_mp == "." or norm_mp != mp:
+                        result.error(
+                            f"metadata.target.verification.manifest_paths entry {mp!r} must be a "
+                            "normalized repo-relative file path"
+                        )
+        strategy = verification.get("strategy")
+        has_prov = "provenance" in verification
+        prov = verification.get("provenance")
+        if strategy == "external_provenance":
+            if not isinstance(prov, dict) or not all(
+                isinstance(prov.get(k), str) and prov.get(k).strip()
+                for k in ("source", "ref", "digest")
+            ):
+                result.error(
+                    "metadata.target.verification.provenance requires non-empty source, ref, and "
+                    "digest when strategy is 'external_provenance'"
+                )
+            elif "manifest_version" in prov and (
+                not isinstance(prov["manifest_version"], str)
+                or not prov["manifest_version"].strip()
+            ):
+                result.error(
+                    "metadata.target.verification.provenance.manifest_version must be a "
+                    "non-empty string when present"
+                )
+        elif has_prov:
+            result.error(
+                "metadata.target.verification.provenance must be omitted when strategy is "
+                f"{strategy!r}"
+            )
 
 
 def _cross_validate_review_surfaces(report: Report, result: ReportValidation) -> None:
@@ -716,6 +819,14 @@ def cross_validate_triage(report: Report, result: ReportValidation) -> None:
     for key, actual in declared.items():
         if summary.get(key) != actual:
             result.error(f"summary.{key}: declared {summary.get(key)}, but findings show {actual}")
+    # optional (contracts: triage documents written before the verdict omit it), so it only
+    # reconciles when stated; a not_affected verdict never counts as a false positive
+    not_affected = verdicts.get("not_affected", 0)
+    if "not_affected" in summary and summary["not_affected"] != not_affected:
+        result.error(
+            f"summary.not_affected: declared {summary['not_affected']}, "
+            f"but findings show {not_affected}"
+        )
 
     sev_actual = Counter(
         str(f.get("severity", "")).lower()
@@ -756,6 +867,14 @@ def cross_validate_triage(report: Report, result: ReportValidation) -> None:
                 f"{fid}: verdict 'false_positive' with empty refute_reasons — "
                 "refutation requires evidence"
             )
+        if verdict == "not_affected":
+            if not (f.get("rationale") or "").strip():
+                result.error(
+                    f"{fid}: verdict 'not_affected' without a rationale — "
+                    "the bound evidence that the issue does not apply must be stated"
+                )
+            if rule_s is not None:
+                result.error(f"{fid}: verdict 'not_affected' carries no exclusion rule")
 
         if verdict == "undetermined":
             conf = f.get("confidence")
@@ -785,8 +904,9 @@ def cross_validate_triage(report: Report, result: ReportValidation) -> None:
 
         # a warning: noise-tolerance policies may legitimately override a split vote
         vb = f.get("vote_breakdown")
-        if isinstance(vb, dict) and verdict in ("true_positive", "hardening", "false_positive"):
-            countable = {k: vb.get(k, 0) for k in ("true_positive", "hardening", "false_positive")}
+        voted = ("true_positive", "hardening", "false_positive", "not_affected")
+        if isinstance(vb, dict) and verdict in voted:
+            countable = {k: vb.get(k, 0) for k in voted}
             total = sum(countable.values())
             if total:
                 expected_verdict = "hardening" if weakness else verdict
@@ -933,6 +1053,48 @@ def cross_validate_vuln_findings(report: Report, result: ReportValidation) -> No
             )
         if meta.get("baseline_findings"):
             result.error("metadata.baseline_findings > 0 but metadata.baseline is null")
+
+
+_BACKPORT_STATUSES = ("succeeded", "failed", "skipped")
+
+
+def cross_validate_backport_report(report: Report, result: ReportValidation) -> None:
+    """The backport-report arithmetic and cross-references JSON Schema cannot express (the
+    contract's own model enforces the same): one row per branch, a summary derived from the
+    rows, and a verification hint that names only landed backports of this repository."""
+    rows = [b for b in report.get("target_branches", []) if isinstance(b, dict)]
+    for branch, runs in sorted(Counter(r.get("branch") for r in rows).items()):
+        if runs > 1:
+            result.error(f"target_branches repeats a branch: {branch}")
+    counted = Counter(r.get("status") for r in rows)
+    summary = report.get("summary", {})
+    expected = {"total": len(rows)} | {s: counted[s] for s in _BACKPORT_STATUSES}
+    for name, count in expected.items():
+        declared = summary.get(name, 0)
+        if declared != count:
+            result.error(f"summary.{name} is {declared}, but target_branches has {count}")
+    hint = report.get("verification_hint")
+    if not isinstance(hint, dict):
+        return
+    by_branch = {r.get("branch"): r for r in rows}
+    for target in hint.get("branches", []):
+        name = target.get("target_branch")
+        row = by_branch.get(name)
+        if row is None or row.get("status") != "succeeded":
+            result.error(f"verification_hint names a branch that did not succeed: {name}")
+            continue
+        for key in ("backport_commit", "backport_branch"):
+            if target.get(key) and target.get(key) != row.get(key):
+                result.error(f"verification_hint {key} for {name} is not the landed backport")
+    repository = hint.get("repository")
+    if repository is not None:
+        allowed = {report.get("metadata", {}).get("repository")}
+        allowed.add(report.get("source_fix", {}).get("fork_url"))
+        if repository not in allowed - {None}:
+            # not echoed: a clone URL can carry credentials
+            result.error(
+                "verification_hint.repository must be metadata.repository or source_fix.fork_url"
+            )
 
 
 def cross_validate_verification(report: Report, result: ReportValidation) -> None:
@@ -1323,7 +1485,9 @@ def validate_report(
 
     sid = contracts.schema(schema.partition("#")[0]).get("$id", "")
     if result.passed:
-        if "verification" in sid:
+        if "backport-report" in sid:
+            cross_validate_backport_report(report, result)
+        elif "verification" in sid:
             cross_validate_verification(report, result)
         elif "remediation" in sid:
             cross_validate_remediation(report, result, context.files)
@@ -1351,6 +1515,7 @@ def validate_report(
     # these read findings and metadata directly; a malformed shape already has schema errors
     if not any(k in sid for k in _NON_AUDIT) and _report_shaped(report):
         check_metadata_repository(report, result)
+        check_metadata_target(report, result)
         if strict:
             strict_checks(report, result, context)
     return result
@@ -1375,6 +1540,8 @@ def detect_schema(path: PurePath, text: str, files: ReportFiles) -> str:
         return "threat-model"
     if name.endswith("-impact-analysis.json"):
         return "impact-analysis"
+    if name.endswith("-backport-report.json"):
+        return "backport-report"
     if name == "verification.json" or name.endswith("-verification.json"):
         return "verification"
     if name.endswith("-refuted-register.json"):
