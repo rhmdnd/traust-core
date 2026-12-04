@@ -9,9 +9,21 @@ from typing import Any
 
 from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.candidate_formats import govulncheck_records
-from traust_core.v1.models.vocabulary import ImpactGovulncheck
+from traust_core.v1.models.dependencies import (
+    MatchLead,
+    MatchScanner,
+    ScannerMatch,
+    scanner_candidate,
+    split_candidates,
+)
+from traust_core.v1.models.vocabulary import Ecosystem, ImpactGovulncheck
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.providers.tools.adapter import adapter_result
+from traust_core.v1.providers.tools.adapter import (
+    ScanOutput,
+    adapter_result,
+    listed,
+    text,
+)
 from traust_core.v1.providers.tools.safe_exec import SafeExec
 from traust_core.v1.providers.tools.toolchain import freeze_env
 
@@ -167,6 +179,22 @@ def _findings(candidates: list[dict[str, Any]], repo: Path) -> list[dict[str, An
     return findings
 
 
+# govulncheck's exit codes: 0 a finished scan; 3 vulnerabilities found (text output), so a
+# finished scan only when findings came with it; anything else a scan that did not finish
+# (packages that failed to load, a toolchain mismatch, a crash).
+VULNERABILITIES_FOUND = 3
+
+
+def scan_failure(rc: int, err: str, *, findings: bool) -> str | None:
+    """Why a run did not finish, or None when it did. A failed run's stream holds the config
+    record and no findings; read as a scan, it would claim a clean result. Exit 3 counts as
+    finished only with `findings`. The stderr tail is bounded."""
+    if rc == 0 or (rc == VULNERABILITIES_FOUND and findings):
+        return None
+    tail = err.strip()[-500:] or "no stderr"
+    return f"govulncheck did not finish (exit {rc}); its output is not a scan result: {tail}"
+
+
 def command(govulncheck_bin: str = "govulncheck") -> list[str]:
     """The argv a govulncheck scan runs, from inside the checkout."""
     return [govulncheck_bin, "-json", "./..."]
@@ -208,10 +236,30 @@ def scan(
     )
     if not tool:
         raise RuntimeError(f"govulncheck produced no scan output (exit {rc}): {err.strip()[:500]}")
+    if failure := scan_failure(rc, err, findings=bool(candidates)):
+        raise RuntimeError(failure)
     return adapter_result(
         str(repo),
         "govulncheck",
         _findings(candidates, repo),
         scanned_at=clock.now(),
         scanner_version=tool.get("version") or "",
+    )
+
+
+def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """`parse_stream`'s candidates (the `adapters govulncheck` report) as scanner matches: the
+    module and version of the vulnerable frame, the standard library kept as `stdlib`; a frame
+    missing its module or version is a lead."""
+    return split_candidates(
+        [
+            scanner_candidate(
+                MatchScanner.GOVULNCHECK,
+                text(c.get("osv_id")),
+                Ecosystem.GO,
+                text(c.get("module")),
+                text(c.get("found_version")),
+            )
+            for c in listed(doc, "candidates", "govulncheck")
+        ]
     )

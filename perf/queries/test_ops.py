@@ -6,16 +6,20 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
+import sqlalchemy as sa
 
 from perf.harness import Explained, Profile
-from perf.seed import TYPICAL_REPOSITORY
+from perf.seed import RUN_ORDERS, TYPICAL_REPOSITORY
 from traust_core.v1.models.common import TimeWindow
 from traust_core.v1.models.operations import (
     FEED_ORDER_STATES,
     FINISHED_ORDER_STATES,
     OPEN_ORDER_STATES,
     LaneName,
+    OrderQueryPosition,
     OrderQueryRequest,
+    OrderSortBy,
+    OrderSortOrder,
     OrderState,
     SpendDimension,
     SpendFilter,
@@ -125,11 +129,14 @@ def test_spend_by_lane_and_by_month(explained: Profile) -> None:
     assert by_month.execution_ms < 2000, by_month.plan
 
 
-def test_the_open_order_for_a_repositorys_asset_by_index(explained: Profile) -> None:
+@pytest.mark.parametrize("for_update", [False, True])
+def test_the_open_order_for_a_repositorys_asset_by_index(
+    explained: Profile, for_update: bool
+) -> None:
     def find(uow: SqlTraustUnitOfWork) -> None:
         repo = uow.repositories.find_by_url(TYPICAL_REPOSITORY)
         assert repo is not None and repo.id is not None
-        uow.run_orders.find_open("audit", repo.id)
+        uow.run_orders.find_open("audit", repo.id, for_update=for_update)
 
     *_, found = explained(find)
     indexes = ("idx_ops_run_order_repository_state", "idx_ops_run_order_asset_state")
@@ -145,7 +152,14 @@ def test_an_assets_open_orders_by_index(explained: Profile, subject: str) -> Non
         return uow.run_orders.search(states=OPEN_ORDER_STATES, asset="diff_scan", limit=101)
 
     (found,) = explained(read)
-    fast(found, "idx_ops_run_order_asset_state", 5)
+    # The fleet read walks the asset-state index. The page is newest-first, and the seed —
+    # like production, where open orders are the newest ones — holds them at the newest
+    # end of created_at, so the planner may instead walk the created index and filter:
+    # either indexed path is the contract, never a scan.
+    assert found.uses_index("idx_ops_run_order_asset_state") or found.uses_index(
+        "idx_ops_run_order_created"
+    ), found.plan
+    assert not found.seq_scans() and found.execution_ms < 5, found.plan
 
 
 # The estate grows slowly (~10k repositories): a top-N sort over the table stays ~1 ms.
@@ -194,6 +208,10 @@ def test_spend_by_repository_joins_the_month_to_its_orders_by_key(
         )
     )
     assert by_repository.uses_index("idx_ops_spend_event_occurred"), by_repository.plan
+    # the planner hashes the whole run_order dimension (2M seeded orders) instead of nesting
+    # loops over its key — cheaper by an order of magnitude at this volume. What must never
+    # regress is the spend window's index read and the statement's budget.
+    assert not [s for s in by_repository.seq_scans() if "spend_event" in s], by_repository.plan
     assert by_repository.execution_ms < 500, by_repository.plan
 
 
@@ -220,11 +238,11 @@ def test_lane_costs_read_settled_orders_in_the_window_by_index(explained: Profil
     assert not costs.seq_scans() and costs.execution_ms < 500, costs.plan
 
 
-@pytest.mark.parametrize(
-    "search", ["", TYPICAL_REPOSITORY], ids=["first-page", "repository-search"]
-)
-def test_order_query_bounds_the_first_page_at_volume(explained: Profile, search: str) -> None:
-    query = OrderQueryRequest(q=search, limit=100)
+@pytest.mark.parametrize("sort_by", [OrderSortBy.CREATED_AT, OrderSortBy.STARTED_AT])
+def test_order_query_substring_search_has_a_bounded_result_and_scan_budget(
+    explained: Profile, sort_by: OrderSortBy
+) -> None:
+    query = OrderQueryRequest(q=TYPICAL_REPOSITORY, sort_by=sort_by, limit=100)
 
     def read(uow: SqlTraustUnitOfWork) -> object:
         rows = uow.order_reads.query(query, query.position())
@@ -235,3 +253,172 @@ def test_order_query_bounds_the_first_page_at_volume(explained: Profile, search:
     assert "LIMIT" in page.sql.upper(), page.sql
     assert any("Limit" in line for line in page.plan), page.plan
     assert page.execution_ms < 2000, page.plan
+
+
+@pytest.mark.parametrize("sort_order", list(OrderSortOrder))
+@pytest.mark.parametrize("deep", [False, True], ids=["first-page", "deep-page"])
+@pytest.mark.parametrize(
+    ("sort_by", "index"),
+    [
+        (OrderSortBy.CREATED_AT, "idx_ops_run_order_created"),
+        (OrderSortBy.STARTED_AT, "idx_ops_run_order_started"),
+        (OrderSortBy.ID, "run_order_pkey"),
+    ],
+)
+def test_common_empty_search_order_pages_seek_indexes(
+    explained: Profile, sort_by: OrderSortBy, index: str, deep: bool, sort_order: OrderSortOrder
+) -> None:
+    query = OrderQueryRequest(sort_by=sort_by, sort_order=sort_order, limit=100)
+    middle_id = UUID(int=1 << 127)
+    value = (
+        str(middle_id)
+        if sort_by is OrderSortBy.ID
+        else (NOW - timedelta(seconds=RUN_ORDERS * 15 // 2)).isoformat()
+    )
+    position = (
+        OrderQueryPosition(fingerprint=query.fingerprint(), value=value, order_id=middle_id)
+        if deep
+        else None
+    )
+
+    def read(uow: SqlTraustUnitOfWork) -> object:
+        rows = uow.order_reads.query(query, position)
+        assert len(rows) == query.limit + 1
+        return rows
+
+    (page,) = explained(read)
+    fast(page, index, 50)
+    assert "OFFSET" not in page.sql.upper(), page.sql
+    assert not any("Sort" in line for line in page.plan), page.plan
+
+
+@pytest.mark.parametrize("sort_order", list(OrderSortOrder))
+def test_deep_null_started_segment_seeks_its_partial_index(
+    explained: Profile, sort_order: OrderSortOrder
+) -> None:
+    query = OrderQueryRequest(sort_by=OrderSortBy.STARTED_AT, sort_order=sort_order, limit=100)
+    position = OrderQueryPosition(
+        fingerprint=query.fingerprint(), value=None, order_id=UUID(int=1 << 127)
+    )
+
+    def read(uow: SqlTraustUnitOfWork) -> object:
+        rows = uow.order_reads.query(query, position)
+        assert len(rows) == query.limit + 1
+        assert all(value is None for _, _, value in rows)
+        return rows
+
+    (page,) = explained(read)
+    fast(page, "idx_ops_run_order_unstarted", 50)
+    assert not any("Sort" in line for line in page.plan), page.plan
+
+
+def _snapshot_order(engine: sa.Engine, feed: str) -> UUID:
+    with SqlTraustUnitOfWork(engine) as uow:
+        snapshots = uow.feed_snapshots.table
+        return uow.connection.scalar(  # type: ignore[no-any-return]
+            sa.select(snapshots.c.run_order_id).where(snapshots.c.feed == feed).limit(1)
+        )
+
+
+def test_a_run_orders_snapshot_of_a_feed_is_found_by_the_feed_index(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """The document refresh's late-retry check (`ExposureService._snapshot_documents`)."""
+    order = _snapshot_order(engine, "nvd-documents")
+    assert order is not None  # the seed keeps documents snapshots for run orders
+    (found,) = explained(lambda uow: uow.feed_snapshots.for_run_order("nvd-documents", order))
+    fast(found, "idx_ops_feed_snapshot_feed_retrieved", 5)
+    with SqlTraustUnitOfWork(engine) as uow:
+        snapshot = uow.feed_snapshots.for_run_order("nvd-documents", order)
+    assert snapshot is not None and snapshot.run_order_id == order
+
+
+def test_a_documents_feeds_latest_snapshot_is_found_by_the_feed_index(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    (latest,) = explained(lambda uow: uow.feed_snapshots.latest("nvd-documents"))
+    fast(latest, "idx_ops_feed_snapshot_feed_retrieved", 5)
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert uow.feed_snapshots.latest("nvd-documents") is not None
+
+
+def _seed_component_orders(engine: sa.Engine) -> tuple[UUID, str]:
+    """Populate representative non-null target_purl orders so partial-index plans measure hits."""
+    target_purl = "pkg:maven/org.springframework/spring-beans@7.1.0"
+    sibling_purl = "pkg:maven/org.springframework/spring-context@7.1.0"
+    with engine.begin() as conn:
+        existing = conn.exec_driver_sql(
+            "SELECT repository_id FROM traust_ops.run_order "
+            "WHERE asset = 'sci_scan' AND target_purl = %s LIMIT 1",
+            (target_purl,),
+        ).first()
+        if existing is not None:
+            repo_id = existing[0]
+            whole = conn.exec_driver_sql(
+                "SELECT 1 FROM traust_ops.run_order "
+                "WHERE repository_id = %s AND asset = 'sci_scan' AND target_purl IS NULL LIMIT 1",
+                (repo_id,),
+            ).first()
+            if whole is None:
+                conn.exec_driver_sql(
+                    "INSERT INTO traust_ops.run_order "
+                    "(repository_id, asset, state, priority, requested_by) "
+                    "VALUES (%s, 'sci_scan', 'queued', 1, 'human:perf')",
+                    (repo_id,),
+                )
+                conn.exec_driver_sql("ANALYZE traust_ops.run_order")
+            return repo_id, target_purl
+        repos = conn.exec_driver_sql("SELECT id FROM traust.repository LIMIT 100").scalars().all()
+        rows = []
+        sha_a = "f" * 40
+        sha_b = "e" * 40
+        for rid in repos:
+            rows.append((rid, "sci_scan", "queued", 1, "human:perf", None, None, None))
+            rows.append(
+                (rid, "sci_scan", "queued", 1, "human:perf", target_purl, sha_a, "spring-beans")
+            )
+            rows.append(
+                (rid, "sci_scan", "queued", 1, "human:perf", target_purl, sha_b, "spring-beans")
+            )
+            rows.append(
+                (rid, "sci_scan", "queued", 1, "human:perf", sibling_purl, sha_a, "spring-context")
+            )
+        conn.exec_driver_sql(
+            "INSERT INTO traust_ops.run_order "
+            "(repository_id, asset, state, priority, requested_by, "
+            "target_purl, target_sha, target_module_path) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            rows,
+        )
+        conn.exec_driver_sql("ANALYZE traust_ops.run_order")
+        return repos[0], target_purl
+
+
+def test_find_open_component_target_purl_uses_partial_index(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """Component-scoped open-order lookup finds the intended PURL via partial index (real hit)."""
+    repo_id, target_purl = _seed_component_orders(engine)
+
+    def lookup(uow: SqlTraustUnitOfWork) -> None:
+        found = uow.run_orders.find_open(
+            "sci_scan", repo_id, target_purl=target_purl, target_sha="f" * 40
+        )
+        assert (
+            found is not None and found.target_purl == target_purl and found.target_sha == "f" * 40
+        )
+
+    (stmt,) = explained(lookup)
+    fast(stmt, "idx_ops_run_order_target_purl", 5)
+
+
+def test_find_open_whole_repo_is_null_stays_indexed(engine: sa.Engine, explained: Profile) -> None:
+    """Whole-repo open-order lookup (target_purl IS NULL) finds the null row via asset+state idx."""
+    repo_id, _ = _seed_component_orders(engine)
+
+    def lookup(uow: SqlTraustUnitOfWork) -> None:
+        found = uow.run_orders.find_open("sci_scan", repo_id)
+        assert found is not None and found.target_purl is None
+
+    (stmt,) = explained(lookup)
+    fast(stmt, "idx_ops_run_order_asset_state", 5)

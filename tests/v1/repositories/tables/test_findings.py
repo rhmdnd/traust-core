@@ -85,6 +85,16 @@ def test_algorithm_free_fingerprint_read_has_bounded_sqlite_work(seed: Seed, mis
     assert calls <= 10
 
 
+def test_the_advisories_findings_name_are_listed_once_each(seed: Seed) -> None:
+    assert seed.uow.findings.linked_advisory_ids() == []
+    one, two = seed.advisory(), seed.advisory()
+    seed.advisory()  # named by no finding
+    for advisory in (one, one, two):
+        seed.finding(advisory_id=advisory.id, advisory_match="confirmed")
+    seed.finding()
+    assert seed.uow.findings.linked_advisory_ids() == sorted([one.id, two.id])
+
+
 def test_findings_known_as_an_advisory(seed: Seed) -> None:
     advisory = seed.advisory()
     known = seed.finding(advisory_id=advisory.id, advisory_match="confirmed")
@@ -644,6 +654,28 @@ def test_decision_census_columns_carry_the_fold_in_judgement_order(seed: Seed) -
     until = u.census_reads.decisions_for_repositories([repo.id], until=T0 + timedelta(days=1))
     assert [row.id for row in until] == [first.id]
     assert u.census_reads.decisions_for_repositories([]) == []
+
+
+def test_decision_census_columns_carry_the_challenged_vector(seed: Seed) -> None:
+    repo = seed.repository()
+    vector = "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H"
+    seed.decision(seed.finding(repo), challenged_cvss_vector=vector)
+    [row] = seed.uow.census_reads.decisions_for_repositories([repo.id])
+    assert row.challenged_cvss_vector == vector
+
+
+def test_divergences_are_read_for_the_named_decisions_only(seed: Seed) -> None:
+    reapplied, other = seed.decision(), seed.decision()
+    first = seed.decision_divergence(reapplied, metric="MAV")
+    second = seed.decision_divergence(reapplied, metric="MPR", reason="metric_absent")
+    seed.decision_divergence(other)
+    found = seed.uow.decision_divergences.list_for_decisions({reapplied.id})
+    assert same_rows(found, [first, second])
+    assert {(d.metric, d.reason) for d in found} == {
+        ("MAV", "commit_mismatch"),
+        ("MPR", "metric_absent"),
+    }
+    assert seed.uow.decision_divergences.list_for_decisions(set()) == []
 
 
 def test_label_census_columns_read_first_category_in_recorded_order(seed: Seed) -> None:

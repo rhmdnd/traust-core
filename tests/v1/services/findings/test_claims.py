@@ -82,6 +82,7 @@ def service(
         clock=FixedClock(NOW),
         objects=objects,
         review=ReviewPolicy(),
+        rating=RatingPolicy(RatingConfig()),
         restatement=RestatementPolicy(approvals),
     )
     return FindingService(
@@ -195,7 +196,10 @@ def test_retained_claim_changes_current_projection_not_reported_evidence(claims:
     assert corrected.disposition == before.disposition
     assert claims.findings.occurrences(finding_ids=[claims.finding_id]) == occurrences
     assert claims.findings.locations([occurrences[0].id]) == locations
-    assert claims.findings.list_by_cwe("CWE-120") == [corrected]
+    # the listing stays lean: it carries the fold, not the single get's report prose
+    assert claims.findings.list_by_cwe("CWE-120") == [
+        corrected.model_copy(update={"evidence": (), "remediation": None})
+    ]
     assert claims.findings.list_by_cwe("CWE-89") == []
     assert claims.findings.claim(claims.finding_id, NOW - timedelta(seconds=1)) is None
     [historical] = claims.findings.all(
@@ -220,6 +224,27 @@ def test_retained_claim_changes_current_projection_not_reported_evidence(claims:
     )
     retained = claims.findings.artifacts.read(proposal.artifact_id, FindingClaimArtifact)
     assert retained.claim.title == corrected.finding.title
+
+
+def test_the_view_carries_the_claims_description(claims: Claims) -> None:
+    """The drawer's substance on core rows: the report's prose until a claim is accepted,
+    then the description the accepted claim states — and None on a listing fold, which
+    never reads the report, for an `as_of` that predates the claim."""
+    report = json.loads(claims.original.payload)["findings"][0]
+    before = claims.findings.get(claims.finding_id)
+    assert before.description == report["description"]
+    pending = claims.request()
+    corrected = claims.accept(pending.id)
+    assert corrected.description == (
+        "The destination buffer has the wrong bound, rather than the originally reported source."
+    )
+    assert claims.findings.get(claims.finding_id).description == corrected.description
+    [historical] = claims.findings.all(
+        FindingFilter(
+            repository_id=corrected.finding.repository_id, as_of=NOW - timedelta(seconds=1)
+        )
+    )
+    assert historical.description is None
 
 
 def test_requests_and_acceptance_retry_without_new_rows(claims: Claims) -> None:

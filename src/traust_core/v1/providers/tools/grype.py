@@ -5,13 +5,23 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from traust_core.v1.models.artifacts import AdapterResultArtifact
+from traust_core.v1.models.dependencies import (
+    MatchLead,
+    MatchScanner,
+    ScannerMatch,
+    scanner_candidate,
+    split_candidates,
+)
+from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.process import ProcessRunner
-from traust_core.v1.providers.tools.adapter import adapter_result
+from traust_core.v1.providers.tools.adapter import ScanOutput, adapter_result, listed, text
 from traust_core.v1.providers.tools.toolchain import freeze_env
 
 SCAN_SECONDS = 600.0
@@ -23,12 +33,22 @@ def command(target: str, grype_bin: str = "grype", output_format: str = "json") 
     return [grype_bin, target, "-o", output_format]
 
 
+def match_parts(match: object) -> tuple[dict[str, Any], dict[str, Any]]:
+    """One grype match's artifact and vulnerability; a missing or malformed part reads as empty."""
+    if not isinstance(match, Mapping):
+        return {}, {}
+    artifact, vuln = match.get("artifact"), match.get("vulnerability")
+    return (
+        artifact if isinstance(artifact, dict) else {},
+        vuln if isinstance(vuln, dict) else {},
+    )
+
+
 def parse_matches(doc: dict[str, Any]) -> list[dict[str, Any]]:
     """grype JSON's matches as adapter findings."""
     findings: list[dict[str, Any]] = []
     for match in doc.get("matches", []):
-        vuln = match.get("vulnerability", {})
-        artifact = match.get("artifact", {})
+        artifact, vuln = match_parts(match)
         related = match.get("relatedVulnerabilities", [])
         vuln_id = vuln.get("id", "UNKNOWN")
         description = vuln.get("description", "")
@@ -58,6 +78,34 @@ def parse_matches(doc: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return findings
+
+
+def scanner_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """grype's matches as the adjudicator's scanner matches, each package read from its
+    artifact's purl (`Purl`: its ecosystem, canonical name and stated version). One whose purl,
+    version or advisory id can't be read is a lead, never guessed from its name."""
+    found: list[ScannerMatch | MatchLead] = []
+    for match in listed(doc, "matches", "grype"):
+        artifact, vuln = match_parts(match)
+        raw_id, purl = text(vuln.get("id")), text(artifact.get("purl"))
+        parsed = Purl.try_parse(purl or "")
+        # a Maven purl without its group names no artifact; a missing version is its own reason
+        identified = (
+            parsed is not None
+            and parsed.ecosystem is not None
+            and (parsed.ecosystem != Ecosystem.MAVEN or bool(parsed.namespace))
+        )
+        found.append(
+            scanner_candidate(
+                MatchScanner.GRYPE,
+                raw_id,
+                parsed.ecosystem if parsed else None,
+                parsed.package_id if parsed else text(artifact.get("name")) or purl,
+                (parsed.version if parsed else None) or text(artifact.get("version")),
+                identified=identified,
+            )
+        )
+    return split_candidates(found)
 
 
 def scan(

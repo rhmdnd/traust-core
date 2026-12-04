@@ -93,6 +93,33 @@ def test_stronger_human_evidence_beats_later_weaker_machine_evidence() -> None:
     assert (h.fold().validity, h.fold().assurance) == (FP, "human_reviewed")
 
 
+@pytest.mark.parametrize(
+    "machine_grade",
+    [
+        pytest.param(
+            "E2",
+            marks=pytest.mark.xfail(
+                reason=(
+                    "Equal-grade human/machine precedence is adopter configuration, and either"
+                    " side needs evidence (CVSS remediation plan D15); the configured fold"
+                    " lands with plan step 7 (XWING-3098)"
+                ),
+                strict=True,
+            ),
+            id="equal",
+        ),
+        pytest.param("E3", id="weaker"),
+    ],
+)
+def test_the_latest_human_beats_any_machine(machine_grade: str) -> None:
+    h = History()
+    h.report(1, CONFIRMED, severity="critical", evidence_grade="E2")
+    h.by(ALICE, 2, FP, severity="low", evidence_grade="E2")
+    h.report(3, CONFIRMED, severity="critical", evidence_grade=machine_grade)
+    result = h.fold()
+    assert (result.validity, result.severity) == (FP, "low")
+
+
 def test_a_machine_false_positive_waits_for_signoff_unless_auto_accepted() -> None:
     waiting = History()
     waiting.report(1, FP, evidence_grade="E2")
@@ -139,16 +166,23 @@ def test_reasserting_a_false_positive_after_proof_takes_two_people(
     assert (d.validity, d.fp_reassertion_blocked, d.fp_overridden) == (validity, blocked, False)
 
 
-def test_execution_proof_of_another_answer_decides_without_override() -> None:
+@pytest.mark.parametrize("refutation", [FP, "not_affected"])
+def test_a_machine_refutation_needs_a_person_or_the_auto_accept_tier(refutation: str) -> None:
+    # not_affected takes false_positive's gate (CVSS plan D10): a machine statement of either
+    # refutation, even at execution grade, doesn't stand on its own over a human answer
     h = History()
-    h.by(ALICE, 1, FP, evidence_grade="E1")
-    h.report(2, "not_affected", evidence_grade="E0")
+    h.by(ALICE, 1, CONFIRMED, evidence_grade="E1")
+    h.report(2, refutation, evidence_grade="E0")
+    assert h.fold().validity == CONFIRMED
+
+
+def test_two_later_people_refuting_with_not_affected_keep_that_validity() -> None:
+    h = History()
+    h.report(1, CONFIRMED, evidence_grade="E0")
+    h.by(ALICE, 2, "not_affected", evidence_grade="E0")
+    h.by(BOB, 3, "not_affected", evidence_grade="E0")
     d = h.fold()
-    assert (d.validity, d.fp_overridden, d.fp_reassertion_blocked) == (
-        "not_affected",
-        False,
-        False,
-    )
+    assert (d.validity, d.fp_overridden) == ("not_affected", False)
 
 
 def test_an_execution_false_positive_is_not_decisive() -> None:
@@ -660,3 +694,11 @@ def test_validity_spellings_are_every_stored_value_that_reads_as_it(
     validity: Validity, spellings: set[str]
 ) -> None:
     assert set(validity_spellings(validity)) == spellings
+
+
+def test_tied_people_refuting_take_the_later_statement() -> None:
+    h = History()
+    h.report(1, CONFIRMED, evidence_grade="E0")
+    h.by(ALICE, 2, FP, evidence_grade="E0")
+    h.by(BOB, 2, "not_affected", evidence_grade="E0")  # same occurrence time, stated later
+    assert h.fold().validity == "not_affected"

@@ -4,8 +4,7 @@ import copy
 import json
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, time
 from pathlib import Path
 from time import monotonic
@@ -75,6 +74,11 @@ from traust_core.v1.models.assessment import (
 from traust_core.v1.models.cloud_config import audit_candidates, audit_judgments
 from traust_core.v1.models.code_facts import SymbolFact
 from traust_core.v1.models.common import ArtifactRef, Page, PageRequest, Provenance
+from traust_core.v1.models.component_target import (
+    ComponentTarget,
+    canonical_component_purl,
+    normalize_module_path,
+)
 from traust_core.v1.models.findings import (
     CandidateFormat,
     Decision,
@@ -97,7 +101,7 @@ from traust_core.v1.models.observation import (
     is_deps_manifest,
     is_first_party,
 )
-from traust_core.v1.models.operations import RecordKind
+from traust_core.v1.models.operations import RecordKind, WorkerId
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.checkout import GitCheckout, NumstatRow
 from traust_core.v1.providers.clock import Clock, SystemClock
@@ -108,10 +112,12 @@ from traust_core.v1.services.artifact_publishing import (
     A,
     ArtifactPublisher,
     AssessmentLog,
+    AssessmentReports,
     StagedArtifact,
 )
 from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
+from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.service import FindingService
@@ -119,9 +125,11 @@ from traust_core.v1.services.fuzz import FuzzHarnessReferences
 from traust_core.v1.services.isolation_review import GapInterfaces
 from traust_core.v1.services.lint import Lint, LintContext, LintReport
 from traust_core.v1.services.observation import parse_audit_date
+from traust_core.v1.services.order_binding import order_binding
 from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
+    from traust_core.v1.services.exposure import StoredAdvisories
     from traust_core.v1.services.operations import OpsService
 
 log = logging.getLogger(__name__)
@@ -157,6 +165,23 @@ def clusters(paths: Sequence[str]) -> list[tuple[str, list[str]]]:
     return [(name, sorted(ps)) for name, ps in ranked]
 
 
+def _extract_component_target(doc: AssessmentArtifact) -> ComponentTarget | None:
+    """Parse and normalize optional `metadata.target` from a report artifact."""
+    if not isinstance(doc, ReportArtifact):
+        return None
+    raw = json.loads(doc.payload)
+    target = (raw.get("metadata") or {}).get("target")
+    if target is None:
+        return None
+    try:
+        parsed = ComponentTarget.model_validate(target)
+    except pydantic.ValidationError as e:
+        raise ValidationError(f"invalid metadata.target: {e}") from e
+    normalized_path = normalize_module_path(parsed.module_path)
+    normalized_purl = canonical_component_purl(parsed.purl)
+    return parsed.model_copy(update={"purl": normalized_purl, "module_path": normalized_path})
+
+
 def touches(location: str, paths: Collection[str]) -> bool:
     """A reported location names one of `paths`, allowing for a component- or repo-root prefix."""
     a = location.removeprefix("./").lstrip("/")
@@ -182,7 +207,9 @@ class AssessmentService:
         symbols: SymbolIndex | None = None,  # prepare's diff mode
         rating: RatingPolicy | None = None,  # rate_threats only
         recording: OpsService | None = None,
+        advisories: StoredAdvisories | None = None,  # record doors: report dependency identity
     ) -> None:
+        self._advisories = advisories
         self._uow = uow
         self._inventory = Inventory(uow, hosts)
         self._log = AssessmentLog(uow)
@@ -192,6 +219,7 @@ class AssessmentService:
         self._tools = tools
         self._decisions = decisions
         self._publisher = publisher
+        self._reports = AssessmentReports(self._log, publisher) if publisher is not None else None
         self._findings = findings
         self._git = git
         self._symbols = symbols
@@ -221,18 +249,35 @@ class AssessmentService:
         return ToolRun(results)
 
     def prepare(
-        self, repository_ref_id: UUID, kind: AssessmentKind, diff: DiffRequest | None = None
+        self,
+        repository_ref_id: UUID,
+        kind: AssessmentKind,
+        diff: DiffRequest | None = None,
+        *,
+        component_target: ComponentTarget | None = None,
     ) -> AssessmentSkillInput:
         """What an assessment of one commit starts from: the repository's findings, its latest
         threat model, its baseline audit and, in diff mode, the changes since that audit.
         `DiffRefused` when the diff can't stand in for that audit."""
         if self._findings is None:
             raise ConfigError("prepare needs the finding reads (Context wires them)")
+        if component_target is not None and diff is not None:
+            raise ValidationError("component PURL audits are initial source audits, not diff scans")
         if diff is not None and not self._require_git().is_checkout(diff.checkout):
             raise DiffRefused(
                 "target is not a git checkout — no diff is computable against any baseline"
             )
         subject = self._inventory.subject(repository_ref_id)
+        if component_target is not None:
+            if component_target.commit.lower() != subject.sha.lower():
+                raise ValidationError(
+                    f"component target commit {component_target.commit} != ref sha {subject.sha}"
+                )
+            if component_target.repository.rstrip("/") != subject.repository_url.rstrip("/"):
+                raise ValidationError(
+                    f"component target repository {component_target.repository} != "
+                    f"{subject.repository_url}"
+                )
         line = sorted(default_line(self._inventory.list_refs(subject.repository_id)))
         with self._uow as uow:
             modelled = self._latest_for_refs(
@@ -241,7 +286,7 @@ class AssessmentService:
             threat_model = (
                 uow.artifacts.list_for_assessment(modelled.id) if modelled and modelled.id else []
             )
-            baseline = self._baseline(uow, diff, line)
+            baseline = None if component_target is not None else self._baseline(uow, diff, line)
         document = self._threat_model_document(modelled)
         anchor = None
         if diff is not None:
@@ -268,6 +313,7 @@ class AssessmentService:
             threat_model_document=document,
             baseline_assessment_id=baseline.id if baseline else None,
             diff=self._scope(diff, baseline, anchor, known) if diff and anchor else None,
+            component_target=component_target,
         )
 
     def threat_model_entry_points(
@@ -302,7 +348,13 @@ class AssessmentService:
         self, uow: AssessmentsUnitOfWork, diff: DiffRequest | None, line: list[UUID]
     ) -> Assessment | None:
         if diff is not None and diff.baseline_assessment_id is not None:
-            return self._read(uow.assessments.get(diff.baseline_assessment_id))
+            found = self._read(uow.assessments.get(diff.baseline_assessment_id))
+            if found.target_purl is not None:
+                raise ValidationError(
+                    f"assessment {diff.baseline_assessment_id} is scoped to component "
+                    f"{found.target_purl} and cannot anchor a whole-repository diff"
+                )
+            return found
         return self._latest_for_refs(uow, line, AssessmentKind.SECURE_CODE, ASSESSMENT_COMPLETED)
 
     def _latest_for_refs(
@@ -550,6 +602,7 @@ class AssessmentService:
         provenance: Provenance,
         *,
         run_order_id: UUID,
+        lease_generation: int,
         principal: Principal,
     ) -> AssessmentRecordResult:
         """Record authored secure-code claims as unjudged candidates under the runner's lease."""
@@ -557,11 +610,30 @@ class AssessmentService:
             raise ConfigError("secure-code recording requires operations authorization")
         if self._recording._uow is not self._uow:
             raise ConfigError("secure-code recording and operations must share a unit of work")
-        ref = self._inventory.get_ref(repository_ref_id)
+        ref, repo = self._inventory.resolve(repository_ref_id)
+        target = _extract_component_target(doc)
+        if target is not None:
+            if target.commit.lower() != ref.sha.lower():
+                raise ValidationError(
+                    f"report target commit {target.commit} does not match ref commit {ref.sha}"
+                )
+            if target.repository.rstrip("/") != repo.url.rstrip("/"):
+                raise ValidationError(
+                    f"report target repository {target.repository} does not match {repo.url}"
+                )
         self._recording.check_recording(
-            run_order_id, principal, RecordKind.ASSESSMENT, ref.repository_id, provenance
+            run_order_id,
+            principal,
+            RecordKind.ASSESSMENT,
+            ref.repository_id,
+            provenance,
+            lease_generation=lease_generation,
+            target=target,
         )
-        contracts.validate_json("report#/$defs/canonical_write", doc.payload)
+        document = contracts.validate_json("report#/$defs/canonical_write", doc.payload)
+        doc = type(doc)(doc.payload, document)
+        if doc.metadata.commit is not None and doc.metadata.commit != ref.sha:
+            raise ValidationError("report metadata.commit does not match the prepared ref")
         self._gate(doc)
         assessment = Assessment(
             repository_ref_id=repository_ref_id,
@@ -571,22 +643,47 @@ class AssessmentService:
             assessor="skill:secure-code-audit",
             assessor_version=assessor_version,
             occurred_at=provenance.occurred_at,
+            target_purl=target.purl if target is not None else None,
         )
         prepared, artifact = self._prepare_record(
-            doc, assessment, provenance.artifact, canonicalize_priorities=False
+            doc, assessment, provenance.artifact, authored_order_id=run_order_id
         )
         with self._recording.recording(
             order_id=run_order_id,
+            lease_generation=lease_generation,
             principal=principal,
             kind=RecordKind.ASSESSMENT,
             repository_id=ref.repository_id,
             provenance=provenance,
+            target=target,
         ):
+            replay = self._log.recorded_order(run_order_id, assessment.kind, repository_ref_id, doc)
+            if replay is not None:
+                recorded, report = replay
+                assert recorded.id is not None and report.id is not None
+                return AssessmentRecordResult(
+                    assessment_id=recorded.id,
+                    artifact_id=report.id,
+                    intake=IntakeResult(findings=self.intake_bindings(recorded.id).findings),
+                )
+            assert self._intake is not None
+            candidates = FindingCandidate.of_report(doc.findings, ref.repository_id)
+            for entry, candidate in zip(doc.findings, candidates, strict=True):
+                if entry.fingerprint is None and entry.fingerprint_algo is None:
+                    continue
+                native = self._intake.fingerprint(candidate)
+                if entry.fingerprint != native.value or entry.fingerprint_algo not in (
+                    None,
+                    native.algo,
+                ):
+                    raise ValidationError(
+                        f"report label {candidate.label}: fingerprint stamp mismatch"
+                    )
             recorded, report, intake = self._record_findings(
                 prepared,
                 assessment,
                 artifact,
-                FindingCandidate.of_report(doc.findings, ref.repository_id),
+                candidates,
                 hold_moves=True,
             )
             assert recorded.id is not None and report.id is not None
@@ -605,18 +702,39 @@ class AssessmentService:
         *,
         status: str = ASSESSMENT_COMPLETED,
         run_order_id: UUID | None = None,
+        worker: WorkerId | None = None,
+        lease_generation: int | None = None,
     ) -> Assessment:
         """An assessment of `kind` on the commit holding `doc`, published here unless provenance
         names it (whose bytes must be `doc`'s); the same document at the same time is one run.
         A container, RPM or vuln-scan document's findings (a fuzz report's crashers, each also
         confirmed by its reproducer) are findings of the assessment; a document failing its gate
-        (`check_audit`) is refused. With `run_order_id`, the assessment is that leased order's
-        result, so the order can be checked for what it recorded."""
+        (`check_audit`) is refused. A leased run supplies its order ID, worker and lease
+        generation."""
         contracts.validate_enum("assessment_kind", kind)
         if provenance.artifact is None and self._publisher is None:
             raise ValidationError("record requires a published artifact reference")
         self._gate(doc)
-        ref = self._inventory.get_ref(repository_ref_id)
+        ref, repo = self._inventory.resolve(repository_ref_id)
+        target = _extract_component_target(doc)
+        if target is not None:
+            if target.commit.lower() != ref.sha.lower():
+                raise ValidationError(
+                    f"report target commit {target.commit} does not match ref commit {ref.sha}"
+                )
+            if target.repository.rstrip("/") != repo.url.rstrip("/"):
+                raise ValidationError(
+                    f"report target repository {target.repository} does not match {repo.url}"
+                )
+        guard = order_binding(
+            self._recording,
+            self._uow,
+            run_order_id,
+            ref.repository_id,
+            worker,
+            lease_generation,
+            target=target,
+        )
         assessment = Assessment(
             repository_ref_id=repository_ref_id,
             run_order_id=run_order_id,
@@ -625,9 +743,10 @@ class AssessmentService:
             assessor=assessor,
             assessor_version=assessor_version,
             occurred_at=provenance.occurred_at,
+            target_purl=target.purl if target is not None else None,
         )
         doc, artifact = self._prepare_record(doc, assessment, provenance.artifact)
-        with self._bound(run_order_id, ref.repository_id):
+        with guard:
             stated = REPORTED_FINDINGS.get(kind)
             if stated is None or doc.schema != RECORDED_SCHEMAS[kind]:
                 return self._record(doc, assessment, artifact)[0]
@@ -658,6 +777,11 @@ class AssessmentService:
                 recorded,
                 report.id,
                 {taken.findings[Label(c.id)]: c.reproducer.sha256 for c in doc.crashers},
+                {
+                    taken.findings[Label(c.id)]: (c.id, c.challenged_vector)
+                    for c in doc.crashers
+                    if c.challenged_vector is not None
+                },
             )
             uow.commit()
         return recorded
@@ -682,6 +806,7 @@ class AssessmentService:
             raise ConfigError(
                 "recording findings needs assessment and intake to share a unit of work"
             )
+        candidates = with_exposures(doc, candidates, self._advisories)
         with self._uow as uow:
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             self._intake.check(repository_id, candidates)
@@ -703,7 +828,7 @@ class AssessmentService:
         assessment: Assessment,
         artifact: ArtifactRef | None,
         *,
-        canonicalize_priorities: bool = True,
+        authored_order_id: UUID | None = None,
     ) -> tuple[AssessmentArtifact, ArtifactRef | StagedArtifact[AssessmentArtifact]]:
         contracts.validate_enum("assessment_kind", assessment.kind)
         if (schema := RECORDED_SCHEMAS.get(AssessmentKind(assessment.kind))) is None:
@@ -727,7 +852,7 @@ class AssessmentService:
         digest = sha256_hex(doc.payload)
         written = (
             doc.with_canonical_priorities()
-            if canonicalize_priorities and artifact is None and isinstance(doc, ReportArtifact)
+            if authored_order_id is None and artifact is None and isinstance(doc, ReportArtifact)
             else doc
         )
         if artifact is not None:
@@ -736,9 +861,15 @@ class AssessmentService:
                 raise IntegrityError(
                     f"artifact {artifact.id}: doc digest {digest} != published {published.digest}"
                 )
-        existing = self._recorded(
-            assessment, schema, tuple(dict.fromkeys((digest, sha256_hex(written.payload))))
-        )
+        if authored_order_id is not None:
+            # Avoid staging a known replay. Recording repeats this lookup under the lease lock.
+            existing = self._log.recorded_order(
+                authored_order_id, assessment.kind, assessment.repository_ref_id, doc
+            )
+        else:
+            existing = self._recorded(
+                assessment, schema, tuple(dict.fromkeys((digest, sha256_hex(written.payload))))
+            )
         if existing is not None:
             row = existing[1]
             assert row.id is not None
@@ -775,12 +906,9 @@ class AssessmentService:
                 ):
                     assert held[0].id is not None
                     same_run = self._log.find_at(held[0].id, assessment.occurred_at)
-                    if same_run is None:
+                    if same_run is None or same_run.target_purl != assessment.target_purl:
                         continue
-                    if (
-                        assessment.run_order_id is not None
-                        and same_run.run_order_id != assessment.run_order_id
-                    ):
+                    if same_run.run_order_id != assessment.run_order_id:
                         raise ConflictError(
                             f"assessment {same_run.id} belongs to order "
                             f"{same_run.run_order_id}, not {assessment.run_order_id}"
@@ -850,20 +978,6 @@ class AssessmentService:
             listed = "; ".join(f"{v.item}: {v.message}" for v in violations)
             raise ValidationError(f"{doc.name} report fails its gate: {listed}")
 
-    @contextmanager
-    def _bound(self, run_order_id: UUID | None, repository_id: UUID) -> Iterator[None]:
-        """With `run_order_id`, the writes inside run under that order's live lease on this
-        repository (`OperationsService.bound`) and commit with it; without, they are unbound."""
-        if run_order_id is None:
-            yield
-            return
-        if self._recording is None:
-            raise ConfigError("binding an assessment to its order needs operations")
-        if self._recording._uow is not self._uow:
-            raise ConfigError("binding an assessment and operations must share a unit of work")
-        with self._recording.bound(run_order_id, repository_id):
-            yield
-
     def record_audit(
         self,
         doc: CloudConfigAuditArtifact,
@@ -871,6 +985,8 @@ class AssessmentService:
         provenance: Provenance,
         *,
         run_order_id: UUID | None = None,
+        worker: WorkerId | None = None,
+        lease_generation: int | None = None,
     ) -> tuple[Assessment, list[Decision]]:
         """An audit of the commit (degraded when its report lists gaps) with its published report,
         every finding it states, and its judgment on each as a decision. A provenance without an
@@ -884,10 +1000,17 @@ class AssessmentService:
                 "record_audit needs assessment, intake and decisions to share a unit of work"
             )
         ref = self._inventory.get_ref(repository_ref_id)
+        guard = order_binding(
+            self._recording, self._uow, run_order_id, ref.repository_id, worker, lease_generation
+        )
         doc = CloudConfigAuditArtifact.parse(doc.payload)
         self._gate(doc)
-        self._decisions.require_signable()
         candidates, judgments = audit_candidates(doc, ref.repository_id), audit_judgments(doc)
+        if judgments:
+            if run_order_id is not None:
+                self._decisions.require_order_ledger()
+            else:
+                self._decisions.require_signable()
         requested = Assessment(
             repository_ref_id=repository_ref_id,
             run_order_id=run_order_id,
@@ -897,8 +1020,24 @@ class AssessmentService:
             assessor_version=doc.metadata.harness_version,
             occurred_at=provenance.occurred_at,
         )
-        prepared, artifact = self._prepare_record(doc, requested, provenance.artifact)
-        with self._bound(run_order_id, ref.repository_id), self._uow.write() as uow:
+        prepared, artifact = self._prepare_record(
+            doc, requested, provenance.artifact, authored_order_id=run_order_id
+        )
+        with guard, self._uow.write() as uow:
+            if run_order_id is not None:
+                replay = self._log.recorded_order(
+                    run_order_id, requested.kind, repository_ref_id, doc
+                )
+                if replay is not None:
+                    recorded, _report = replay
+                    assert recorded.id is not None
+                    existing_decisions = self._decisions.for_assessments([recorded.id])
+                    if judgments and not existing_decisions:
+                        raise ConflictError(
+                            f"order {run_order_id} already recorded assessment {recorded.id} "
+                            "without audit decisions"
+                        )
+                    return self._read(recorded), existing_decisions
             assessment, report, taken = self._record_findings(
                 prepared, requested, artifact, candidates
             )
@@ -924,13 +1063,17 @@ class AssessmentService:
         *,
         status: str | None = None,
         as_of: datetime | None = None,
+        target_purl: str | None = None,
     ) -> Assessment | None:
         if as_of is not None and as_of.utcoffset() is None:
             raise ValidationError("as_of must be timezone-aware")
+        normalized_purl = canonical_component_purl(target_purl) if target_purl is not None else None
         spellings = self._kind_spellings(kind)
         with self._uow as uow:
             rows = [
-                uow.assessments.latest(repository_ref_id, value, status, as_of=as_of)
+                uow.assessments.latest(
+                    repository_ref_id, value, status, as_of=as_of, target_purl=normalized_purl
+                )
                 for value in spellings
             ]
             found = max(
@@ -939,6 +1082,22 @@ class AssessmentService:
                 default=None,
             )
             return None if found is None else self._read(found)
+
+    def latest_completed_for_refs(
+        self,
+        repository_ref_ids: Collection[UUID],
+        kind: AssessmentKind,
+        as_of: datetime | None = None,
+    ) -> list[Assessment]:
+        """Each ref's latest completed assessment of `kind`, oldest first; a ref with none is
+        absent. The batched `latest` for a scope."""
+        if as_of is not None and as_of.utcoffset() is None:
+            raise ValidationError("as_of must be timezone-aware")
+        with self._uow as uow:
+            rows = uow.assessments.latest_per_ref(
+                repository_ref_ids, self._kind_spellings(kind), ASSESSMENT_COMPLETED, as_of
+            )
+        return [self._read(row) for row in rows]
 
     @staticmethod
     def _kind_spellings(kind: str) -> list[str]:
@@ -973,6 +1132,11 @@ class AssessmentService:
                     repository_ref_id=filter.repository_ref_id,
                     kind=kind,
                     status=filter.status,
+                    target_purl=(
+                        canonical_component_purl(filter.target_purl)
+                        if filter.target_purl is not None
+                        else None
+                    ),
                     limit=page.limit + 1,
                     after=after,
                 )
@@ -991,14 +1155,19 @@ class AssessmentService:
             rows = uow.assessments.list_for_run_order(run_order_id)
         return sorted((self._read(row) for row in rows), key=lambda a: (a.occurred_at, a.id))
 
-    def latest_recorded(self, repository_id: UUID, kind: AssessmentKind) -> Assessment:
-        """The repository's newest completed or degraded assessment across all its refs."""
+    def latest_recorded(
+        self, repository_id: UUID, kind: AssessmentKind, *, target_purl: str | None = None
+    ) -> Assessment:
+        """The repository's newest completed or degraded assessment across all its refs
+        (whole-repository only when `target_purl` is None, else scoped to that PURL)."""
         self._inventory.get_repository(repository_id)
+        normalized_purl = canonical_component_purl(target_purl) if target_purl is not None else None
         with self._uow as uow:
             found = uow.assessment_reads.latest_for_repository(
                 repository_id,
                 self._kind_spellings(kind),
                 (ASSESSMENT_COMPLETED, ASSESSMENT_DEGRADED),
+                target_purl=normalized_purl,
             )
         if found is None:
             raise NotFoundError(f"no recorded {kind} assessment for repository {repository_id}")
@@ -1018,6 +1187,8 @@ class AssessmentService:
         repository_ids: Collection[UUID],
         kind: AssessmentKind | None,
         page: PageRequest,
+        *,
+        target_purl: str | None = None,
     ) -> Page[Assessment]:
         """The assessments across every ref of these repositories, newest first and
         cursor-paged under the collection listing's own discipline: the batched
@@ -1025,6 +1196,7 @@ class AssessmentService:
         consumer that wants the whole history follows the cursor (the SDK's
         paged iterators do)."""
         after = page.position()
+        normalized_purl = canonical_component_purl(target_purl) if target_purl is not None else None
         refs = [r.id for r in self._inventory.list_refs_of(repository_ids) if r.id]
         kinds = self._kind_spellings(kind) if kind is not None else [None]
         with self._uow as uow:
@@ -1032,11 +1204,31 @@ class AssessmentService:
                 self._read(row)
                 for spelling in kinds
                 for row in uow.assessments.search(
-                    repository_ref_ids=refs, kind=spelling, limit=page.limit + 1, after=after
+                    repository_ref_ids=refs,
+                    kind=spelling,
+                    target_purl=normalized_purl,
+                    limit=page.limit + 1,
+                    after=after,
                 )
             ]
         rows.sort(key=lambda a: (a.occurred_at, a.id), reverse=True)
         return Page.of(rows, page.limit, lambda a: (a.occurred_at, a.id))
+
+    def held_in(
+        self, repository_ids: Collection[UUID], until: datetime | None = None
+    ) -> dict[UUID, dict[UUID, Assessment]]:
+        """Every assessment of these repositories — those after `until` left out — keyed by
+        repository id then assessment id: the whole-scope read a census folds, one query per
+        bind-limit batch of refs, never a cursor page per batch."""
+        refs = self._inventory.list_refs_of(repository_ids)
+        of_ref = {r.id: r.repository_id for r in refs if r.id is not None}
+        held: defaultdict[UUID, dict[UUID, Assessment]] = defaultdict(dict)
+        with self._uow as uow:
+            for row in uow.assessments.list_for_refs(of_ref, until=until):
+                found = self._read(row)
+                if found.id is not None:
+                    held[of_ref[found.repository_ref_id]][found.id] = found
+        return held
 
     def population(
         self, as_of: datetime, filter: AssessmentFilter, repository_ids: Collection[UUID]
@@ -1196,13 +1388,9 @@ class AssessmentService:
 
     def report(self, assessment_id: UUID) -> ReportArtifact | None:
         """The report document the assessment holds; None when it holds none."""
-        if self._publisher is None:
+        if self._reports is None:
             raise ConfigError("reading an audit's report needs the publisher")
-        audit = self._log.get(assessment_id)
-        for _, row in self._log.documents([audit], [ReportArtifact.schema]):
-            assert row.id is not None
-            return self._publisher.read(row.id, ReportArtifact)
-        return None
+        return self._reports.report(assessment_id)
 
     def intake_bindings(self, assessment_id: UUID) -> AssessmentIntakeBindings:
         """Original report or triage row labels bound by their own native intake owner."""
@@ -1223,21 +1411,7 @@ class AssessmentService:
             doc = self.report(assessment_id)
             if doc is None:
                 raise NotFoundError(f"assessment {assessment_id} has no report artifact")
-            repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
-            admitted = {
-                occurrence.finding_id
-                for occurrence in self._findings.occurrences(assessment_id=assessment_id)
-            }
-            bindings: dict[Label, UUID] = {}
-            for candidate in FindingCandidate.of_report(doc.findings, repository_id):
-                finding_id = self._intake.match(repository_id, candidate)
-                if finding_id is None or finding_id not in admitted:
-                    raise IntegrityError(
-                        f"assessment {assessment_id}: report label {candidate.label} "
-                        "does not identify an admitted finding"
-                    )
-                bindings[candidate.label] = finding_id
-            return AssessmentIntakeBindings(findings=bindings)
+            return self._intake.bindings(assessment, doc, strict=True)
 
     def observation_target(
         self, *, repository_id: UUID | None = None, repo_url: str | None = None

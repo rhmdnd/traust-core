@@ -41,7 +41,7 @@ def test_sections_in_order() -> None:
 def test_confirmed_entry() -> None:
     md = render()
     assert "### [HIGH] Heap overflow in parse_alpha (f001)" in md
-    assert "votes 3T/0H/0F/0C" in md
+    assert "votes 3T/0H/0F/0C" in md  # a tally without a not_affected count shows none
     assert "`entry.c:25` | memory-safety | claimed HIGH | confidence 9.0/10" in md
 
 
@@ -165,3 +165,37 @@ def test_undetermined_weakness_is_not_rendered_as_confirmed_backlog() -> None:
     before, later = md.split("## Undetermined")
     assert unknown["id"] not in before
     assert unknown["id"] in later.split("## Dropped")[0]
+
+
+def test_a_not_affected_verdict_is_dropped_with_its_evidence_not_as_a_false_positive() -> None:
+    def not_affected(doc: dict[str, Any]) -> None:
+        doc["findings"].append(
+            {
+                "id": "f010",
+                "title": "Advisory in a bundled parser",
+                "verdict": "not_affected",
+                "file": "entry.c",
+                "line": 12,
+                "rationale": "Vendor statement: this release is not affected. More detail.",
+                "vote_breakdown": {
+                    "true_positive": 0,
+                    "hardening": 0,
+                    "false_positive": 0,
+                    "not_affected": 3,
+                    "cannot_verify": 0,
+                },
+            }
+        )
+        doc["summary"]["not_affected"] = 1
+
+    md = render(document(not_affected))  # rendered at all: no missing verdict bucket
+    dropped = md.split("## Dropped")[1]
+    assert "f010" in dropped
+    assert "not affected: Vendor statement: this release is not affected." in dropped
+    assert "1 not affected" in md.split("## Act on these")[0]
+
+
+def test_a_triage_written_before_the_verdict_shows_no_not_affected_count() -> None:
+    md = render()  # the fixture's summary and tallies state no not_affected count
+    assert "not affected" not in md.split("## Act on these")[0]
+    assert "N/" not in md

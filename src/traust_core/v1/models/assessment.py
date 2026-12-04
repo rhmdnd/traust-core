@@ -16,6 +16,7 @@ from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.artifacts import ReportArtifact
 from traust_core.v1.models.base import AppendOnly, Dto, Model
 from traust_core.v1.models.common import Provenance
+from traust_core.v1.models.component_target import ComponentTarget
 from traust_core.v1.models.findings import (
     FindingCandidate,
     FindingView,
@@ -277,6 +278,7 @@ class AssessmentFilter(Model):
     repository_ref_id: UUID | None = None
     kind: AssessmentKind | None = None
     status: str | None = None
+    target_purl: str | None = None
 
 
 class ThreatFilter(Model):
@@ -322,6 +324,7 @@ class Assessment(AppendOnly):
     assessor: str
     assessor_version: str
     occurred_at: datetime
+    target_purl: str | None = None
 
 
 class CensusAssessment(NamedTuple):
@@ -345,6 +348,7 @@ class Artifact(AppendOnly):
 
 class AssessmentRecordRequest(Model):
     run_order_id: UUID
+    lease_generation: int = Field(strict=True, gt=0)
     repository_ref_id: UUID
     payload: str
     provenance: Provenance
@@ -522,6 +526,8 @@ class PrivilegeProfile(Model):
     rbac_rules: int
     wildcard_rules: int | None = None
     scc_requests: tuple[str, ...] = ()
+    # the profile's own flag: "asked for no SCC" is not "could not tell"; None when unstated
+    no_scc_request_recorded: bool | None = None
     flags: dict[str, int] = Field(default_factory=dict)  # a pattern is present only if it matched
     containers: int | None = None  # None when the profile lists no workloads
     privileged_containers: int | None = None
@@ -588,6 +594,7 @@ class PrivilegeProfile(Model):
             rbac_rules=summary["rbac_rules"],
             wildcard_rules=summary.get("wildcard_rules"),
             scc_requests=tuple(summary.get("scc_requests") or ()),
+            no_scc_request_recorded=summary.get("no_scc_request_recorded"),
             flags={k: len(v) for k, v in (profile.get("rbac_flags") or {}).items() if v},
             namespaces=tuple(profile.get("namespaces") or ()),
             install_modes=tuple(k for k, v in (profile.get("install_modes") or {}).items() if v),
@@ -724,3 +731,4 @@ class AssessmentSkillInput(SkillInput):
     # the diff's named audit, else the default line's newest completed code audit
     baseline_assessment_id: UUID | None = None
     diff: DiffScope | None = None
+    component_target: ComponentTarget | None = None

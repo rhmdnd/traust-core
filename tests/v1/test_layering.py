@@ -14,6 +14,7 @@ ORDER = [
     "repositories",
     "rendering",
     "services",
+    "data_migrations",
     "context",
     "rest",
 ]
@@ -24,7 +25,8 @@ THIRD_PARTY = {
         "pydantic",
         "pydantic_core",
         "cvss",
-    },  # pydantic_core: custom-type core schema (HttpsRepoUrl); cvss: one module, test_architecture
+        "packageurl",
+    },  # pydantic_core: HttpsRepoUrl; cvss & packageurl: one module each (test_architecture)
     # each pair has one module (test_architecture); tree_sitter* are the grammars
     "providers": {
         "pydantic",
@@ -36,10 +38,12 @@ THIRD_PARTY = {
         "tree_sitter_java",
         "tree_sitter_rust",
         "tree_sitter_ruby",
+        "tree_sitter_go",
     },
     "repositories": {"sqlalchemy", "psycopg", "pydantic", "boto3", "botocore"},  # boto*: [s3] extra
     "rendering": {"pydantic"},
     "services": {"pydantic", "traust_ledger"},  # one module: test_architecture
+    "data_migrations": {"sqlalchemy"},
     "context": {"pydantic", "yaml", "sqlalchemy"},
     "rest": {
         "pydantic",

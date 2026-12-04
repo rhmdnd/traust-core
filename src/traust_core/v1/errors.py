@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from enum import StrEnum
 
 
 class TraustError(Exception):
@@ -71,6 +72,29 @@ class ServiceError(TraustError):
         self.endpoint_unreachable = endpoint_unreachable
 
 
+class ScannerFailure(StrEnum):
+    TIMEOUT = "scan_timeout"
+    EXIT = "opengrep_failed"
+    OUTPUT = "invalid_output"
+
+
+class ScannerError(ServiceError):
+    """A scanner process failed without exposing its private input or output."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: ScannerFailure,
+        exit_code: int | None = None,
+        timeout_seconds: int | None = None,
+    ) -> None:
+        super().__init__(message, status=exit_code, operation="opengrep.scan")
+        self.reason = reason
+        self.exit_code = exit_code
+        self.timeout_seconds = timeout_seconds
+
+
 @dataclass(frozen=True, slots=True)
 class Issue:
     path: str
@@ -87,5 +111,19 @@ class DocumentError(ValidationError):
         self.issues = issues
 
 
+class ViewContractError(DocumentError):
+    """A view Core built fails its own contract: Core's fault (500, logged), never the caller's
+    request; it stays a DocumentError, so a caller catching that still catches it."""
+
+
 class RemovedSecretError(DocumentError):
     """A patch carries high-confidence secrets only outside its added lines."""
+
+
+class UnresolvedTargetError(ValidationError):
+    """A component PURL target could not be deterministically verified against the pinned tree."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"unresolved target ({reason}): {detail}")
+        self.reason = reason
+        self.detail = detail

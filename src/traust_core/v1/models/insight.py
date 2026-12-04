@@ -7,7 +7,14 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, SerializeAsAny, computed_field
+from pydantic import (
+    AwareDatetime,
+    ConfigDict,
+    Field,
+    SerializeAsAny,
+    computed_field,
+    field_serializer,
+)
 
 from traust_core.v1.models.assessment import (
     AttackScenario,
@@ -20,10 +27,12 @@ from traust_core.v1.models.base import Model
 from traust_core.v1.models.code_facts import LanguageCount
 from traust_core.v1.models.common import TimeBucket, TimeWindow
 from traust_core.v1.models.compliance import ComplianceRollup, DocVariance
+from traust_core.v1.models.cvss import CvssSource
 from traust_core.v1.models.dependencies import ExposureRollup
 from traust_core.v1.models.detection_quality import ComplianceCalibration, CriticalMiss, Scorecard
 from traust_core.v1.models.findings import (
     Decision,
+    FindingEvidence,
     FindingRollup,
     FindingSeriesPoint,
     FindingView,
@@ -41,8 +50,10 @@ from traust_core.v1.models.pqc import (
     PqcWorklistEntry,
 )
 from traust_core.v1.models.validation import ValidationRollup
+from traust_core.v1.models.values import canonical_decimal
 from traust_core.v1.models.vocabulary import (
     ComplianceFramework,
+    Ecosystem,
     IsolationDimension,
     OwnershipClass,
     RemediationStatus,
@@ -117,6 +128,30 @@ class CompliancePrecision(ViewModel):
     calibration: ComplianceCalibration
 
 
+class ReportFormat(StrEnum):
+    """A rendered report's format: markdown and html for every insight, csv for one with an
+    export table, json for the view itself (the contract-checked model a page renders). Each
+    format carries its media type and file suffix."""
+
+    MARKDOWN = "markdown"
+    HTML = "html"
+    CSV = "csv"
+    JSON = "json"
+
+    @property
+    def media_type(self) -> str:
+        return {
+            "markdown": "text/markdown",
+            "html": "text/html",
+            "csv": "text/csv",
+            "json": "application/json",
+        }[self.value]
+
+    @property
+    def suffix(self) -> str:
+        return {"markdown": "md", "html": "html", "csv": "csv", "json": "json"}[self.value]
+
+
 class ExecutivePanel(StrEnum):
     ATTACK = "attack"
     PQC = "pqc"
@@ -133,7 +168,7 @@ class ViewFilter(Model):
     # category-label values (free text until the weakness classification lands); when set,
     # findings without one of these categories are out of scope
     categories: tuple[str, ...] = ()
-    as_of: datetime | None = None
+    as_of: AwareDatetime | None = None
     window: TimeWindow | None = None
     bucket: TimeBucket = TimeBucket.MONTH
     artifact_id: UUID | None = None
@@ -141,7 +176,7 @@ class ViewFilter(Model):
     executive_panels: tuple[ExecutivePanel, ...] = ()
     assessment_id: UUID | None = None
     report_stem: str | None = None
-    compare_as_of: datetime | None = None
+    compare_as_of: AwareDatetime | None = None
     first_party_divisor: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
     repository_ref_ids: tuple[UUID, ...] | None = None
     pqc_chokepoints: tuple[str, ...] = ()
@@ -171,7 +206,8 @@ class FindingTally(Model):
     hardening: int = 0
     resolved: int = 0
     risk_accepted: int = 0
-    false_positive: int = 0
+    false_positive: int = 0  # the claim was wrong
+    not_affected: int = 0  # a real issue judged inapplicable here (contracts: tally)
     execution_proven: int = 0
     unverified: int = 0
     decided: int = 0  # findings with at least one decision
@@ -180,7 +216,7 @@ class FindingTally(Model):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def tracked(self) -> int:
-        """The findings that aren't false positives."""
+        """The findings that are neither false positives nor not affected."""
         return self.open.total + self.hardening + self.resolved + self.risk_accepted
 
 
@@ -199,7 +235,9 @@ class ProductRollup(Model):
     tally: FindingTally
 
 
-class TopFinding(Model):
+class FindingHeadline(Model):
+    """A finding as a list row names it: the executive summary's credential leaks."""
+
     finding_id: UUID
     repository_url: str
     title: str
@@ -207,6 +245,16 @@ class TopFinding(Model):
     cvss_score: Decimal | None = None
     execution_proven: bool = False
     sla_due: datetime | None = None
+
+    @field_serializer("cvss_score", when_used="json")
+    def _cvss(self, value: Decimal | None) -> str | None:
+        return canonical_decimal(value)
+
+
+class TopFinding(FindingHeadline):
+    """The rollup's top cut, which also says who stated `cvss_score`."""
+
+    cvss_source: CvssSource | None = None
 
 
 class ContainerReport(Model):
@@ -217,10 +265,22 @@ class ContainerReport(Model):
     title: str
 
 
+class ContainerFindingView(FindingView):
+    """The view as the container-findings contract states it: no report prose — the
+    finding's own read serves that, a container fold never carries it."""
+
+    evidence: tuple[FindingEvidence, ...] = Field(default=(), exclude=True)
+    remediation: str | None = Field(default=None, exclude=True)
+
+
 class ContainerFinding(Model):
     view: FindingView
     occurrences: tuple[Occurrence, ...]
     history: tuple[Decision, ...] = ()
+
+    @field_serializer("view")
+    def _view_without_prose(self, view: FindingView) -> ContainerFindingView:
+        return ContainerFindingView.model_validate(dict(view))
 
 
 class ContainerFindings(ViewModel):
@@ -318,11 +378,16 @@ class AcceptedRisk(Model):
     finding_id: UUID
     repository_url: str
     title: str
-    severity: Severity
+    severity: Severity | None  # None: unrated
     cvss_score: Decimal | None = None
+    cvss_source: CvssSource | None = None  # who stated `cvss_score`
     accepted_at: datetime | None = None
     accepted_by: str | None = None
     rationale: str | None = None
+
+    @field_serializer("cvss_score", when_used="json")
+    def _cvss(self, value: Decimal | None) -> str | None:
+        return canonical_decimal(value)
 
 
 class FindingsTrend(ViewModel):
@@ -455,8 +520,10 @@ class PqcVendorRoadmap(ViewModel):
 
 
 class ExposureDashboard(ViewModel):
-    """Dependency exposure from the latest impact analyses, by advisory, product and verdict."""
+    """Dependency exposure from the latest impact analyses as of `as_of`, by advisory, product
+    and verdict."""
 
+    as_of: datetime
     by_advisory: tuple[ExposureRollup, ...] = ()
     by_product: tuple[ExposureRollup, ...] = ()
     by_classification: tuple[ExposureRollup, ...] = ()
@@ -474,6 +541,18 @@ class PackageReach(Model):
     ecosystem: str
     name: str
     repositories: int
+
+
+class ManifestCoverageCounts(Model):
+    """The scope's coverage gaps in D11's names: `coverage_unknown` counts the units with no
+    scan-backed manifest coverage (a missing package proves nothing there, in any ecosystem);
+    `unresolved_manifest` counts, per ecosystem, the units with a manifest the SBOM tool
+    couldn't resolve; `ecosystem_coverage_unknown` counts, per ecosystem, the units whose scan
+    couldn't assess that one ecosystem (Docker on a legacy scan)."""
+
+    coverage_unknown: int
+    unresolved_manifest: Mapping[Ecosystem, int]
+    ecosystem_coverage_unknown: Mapping[Ecosystem, int] = {}
 
 
 class DependencyReach(ViewModel):
@@ -496,6 +575,7 @@ class PrivilegeRow(Model):
     rbac_rules: int
     wildcard_rules: int | None = None
     scc_requests: tuple[str, ...] = ()
+    no_scc_request_recorded: bool | None = None
     flags: Mapping[str, int] = Field(default_factory=dict)
     containers: int | None = None
     privileged_containers: int | None = None
@@ -858,7 +938,7 @@ class ExecutiveSummary(ViewModel):
     """The leadership roll-up; `exposure` is fleet-wide, None for a product or team scope."""
 
     rollup: FindingsRollup
-    credential_leaks: tuple[TopFinding, ...] = ()
+    credential_leaks: tuple[FindingHeadline, ...] = ()
     themes: Mapping[str, int] = Field(default_factory=dict)
     hardening_themes: Mapping[str, int] = Field(default_factory=dict)
     languages: tuple[LanguageSeverity, ...] = ()
@@ -981,6 +1061,19 @@ class SlaDashboard(ViewModel):
     clock_start: SlaClockStart
     as_of: datetime
     profiles: tuple[SlaProfileView, ...]
+
+
+class RenderedReport(Model):
+    """A view built and rendered in one format, on demand; nothing is stored."""
+
+    view: ViewName
+    format: ReportFormat
+    stem: str
+    body: str
+
+    @property
+    def filename(self) -> str:
+        return f"{self.stem}.{self.format.suffix}"
 
 
 class RenderedView(Model):

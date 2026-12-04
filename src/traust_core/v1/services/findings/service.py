@@ -5,14 +5,20 @@ import json
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import cmp_to_key
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
+from traust_core.v1.errors import (
+    ConflictError,
+    IntegrityError,
+    NotFoundError,
+    TraustError,
+    ValidationError,
+)
 from traust_core.v1.models.artifacts import (
     ANALYSIS_ARTIFACTS,
     CodeFactsArtifact,
@@ -21,6 +27,7 @@ from traust_core.v1.models.artifacts import (
     ImpactAnalysisArtifact,
     IsolationReviewArtifact,
     ReportArtifact,
+    SchemaView,
     VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
@@ -42,8 +49,9 @@ from traust_core.v1.models.findings import (
     Finding,
     FindingCandidate,
     FindingClock,
-    FindingCount,
     FindingDimension,
+    FindingEvidence,
+    FindingExposure,
     FindingFilter,
     FindingFix,
     FindingRollup,
@@ -57,6 +65,8 @@ from traust_core.v1.models.findings import (
     Label,
     Location,
     Occurrence,
+    OccurrenceClaim,
+    OccurrenceClaimReport,
     ReviewItem,
     SortDirection,
     SurfaceCoverage,
@@ -82,13 +92,18 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
+    AssessmentReports,
     PublishSpec,
     PublishSpecs,
     stored_bytes,
 )
-from traust_core.v1.services.findings.census import FindingCensus, FindingCensusRow
+from traust_core.v1.services.findings.census import (
+    FindingCensus,
+    FindingCensusRow,
+)
 from traust_core.v1.services.findings.claims import FindingClaims, retained_claim_artifact
 from traust_core.v1.services.findings.decisions import FindingDecisions
+from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts
 from traust_core.v1.services.findings.identity import primary_cwe
 from traust_core.v1.services.findings.intake import (
@@ -97,6 +112,7 @@ from traust_core.v1.services.findings.intake import (
     REBASELINE_MAPPING,
     FindingIntake,
 )
+from traust_core.v1.services.findings.occurrence_claims import OccurrenceClaims
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.records import FindingRecords
@@ -104,6 +120,9 @@ from traust_core.v1.services.findings.review import FindingReview, request
 from traust_core.v1.services.findings.views import FindingViewQuery
 from traust_core.v1.services.findings.windows import WindowMemo, memo_keys
 from traust_core.v1.services.portfolio import Inventory
+
+if TYPE_CHECKING:
+    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredAdvisories
 
 log = logging.getLogger(__name__)
 
@@ -113,10 +132,6 @@ _HELD_DOCUMENTS = {
     VulnFindingsArtifact.schema: VulnFindingsArtifact,
 }
 
-
-# The sorted-window fold's raw-row read size: wide enough that a whole page's survivors
-# usually land in one batch, bounded enough that no fold batch ever holds a scope.
-_WINDOW_BATCH = 500
 
 # The worklist's severity rank, critical first — the order SCI's worklist sorts by (its
 # findingSeverityRank); an unrated or unknown severity sorts last (rank 5).
@@ -142,13 +157,12 @@ def _rated(view: FindingView) -> str:
 
 
 def _scored(view: FindingView) -> float | None:
-    """The occurrence's CVSS score as a number, or None when no occurrence reports one a
-    consumer could parse — the column sorts unscored rows last, the severity tiebreak
-    reads them as zero (SCI's derefFloat of a nil score)."""
-    if view.occurrence is None or view.occurrence.cvss_score is None:
+    """The score the finding counts at (`FindingView.effective_cvss_score`) as a number, or None
+    when unscored: the column sorts unscored rows last, the severity tiebreak reads them as zero."""
+    if (score := view.effective_cvss_score) is None:
         return None
     try:
-        return float(view.occurrence.cvss_score)
+        return float(score)
     except (TypeError, ValueError, ArithmeticError):
         return None
 
@@ -173,6 +187,8 @@ class FindingWindow:
     direction: SortDirection = SortDirection.ASC
 
     def less(self, left: FindingView, right: FindingView) -> bool:
+        if self.column == FindingSort.CVSS and (_scored(left) is None) != (_scored(right) is None):
+            return _scored(right) is None
         cmp = self._compare(left, right)
         if cmp != 0:
             return cmp > 0 if self.direction == SortDirection.DESC else cmp < 0
@@ -195,11 +211,9 @@ class FindingWindow:
             return -_compare_score(_scored(left) or 0.0, _scored(right) or 0.0)
         if self.column == FindingSort.CVSS:
             left_score, right_score = _scored(left), _scored(right)
-            if (left_score is None) != (right_score is None):
-                return 1 if left_score is None else -1
-            if left_score is not None and right_score is not None:
-                return _compare_score(left_score, right_score)
-            return 0
+            if left_score is None or right_score is None:
+                return 0
+            return _compare_score(left_score, right_score)
         if self.column == FindingSort.TITLE:
             return _compare_text(left.finding.title, right.finding.title)
         return _compare_text(str(left.finding.id), str(right.finding.id))
@@ -225,6 +239,12 @@ def _compare_text(left: str, right: str) -> int:
 # The listing's own order, newest first: the default `order` of every `list_in` call.
 # A frozen value, safe to share as an argument default (ruff B008's own escape).
 _NEWEST_WINDOW = FindingWindow()
+
+_EXPOSURE_STATES: Mapping[str, tuple[FindingState, ...]] = {
+    FindingExposure.OPEN: (FindingState.OPEN, FindingState.HARDENING),
+    FindingExposure.CLOSED: (FindingState.RESOLVED, FindingState.ACCEPTED),
+    FindingExposure.FALSE_POSITIVE: (FindingState.FALSE_POSITIVE,),
+}
 
 
 @dataclass
@@ -256,14 +276,17 @@ class FindingService:
         objects: ObjectStore,
         *,
         windows: WindowMemo | None = None,
+        advisory_cvss: AdvisoryCvssReader | None = None,
+        advisories: StoredAdvisories | None = None,  # settling held moves: dependency identity
     ) -> None:
         self._uow = uow
+        self._advisories = advisories
         self._inventory = Inventory(uow)
         self._log = AssessmentLog(uow)
         self.records = FindingRecords(uow)
         self._rating = rating
-        self._views = FindingViewQuery(rating, objects)
-        self._census = FindingCensus(rating, objects)
+        self._views = FindingViewQuery(rating, objects, advisory_cvss)
+        self._census = FindingCensus(rating, objects, advisory_cvss)
         self._objects = objects
         self._windows = windows
         self._shared_depth = 0
@@ -287,6 +310,22 @@ class FindingService:
         self.review = review
         self.precedents = precedents
         self._claims = FindingClaims(uow, objects, self.artifacts, intake, decisions)
+        self._reports = AssessmentReports(self._log, self.artifacts)
+        self._occurrence_claims = OccurrenceClaims(uow, decisions)
+
+    def record_occurrence_claims(
+        self,
+        claims: Sequence[OccurrenceClaim],
+        *,
+        ticket: str,
+        rationale: str,
+        principal: Principal,
+    ) -> OccurrenceClaimReport:
+        """A batch of declared CVSS claims, validated and recorded as governed
+        statements."""
+        return self._occurrence_claims.record(
+            claims, ticket=ticket, rationale=rationale, principal=principal
+        )
 
     def request_claim_correction(
         self,
@@ -336,7 +375,76 @@ class FindingService:
     def get(self, finding_id: UUID) -> FindingView:
         with self._uow as uow:
             (view,) = self._views.views(uow, [uow.findings.get(finding_id)])
-        return view
+        return self._prose(view)
+
+    def _prose(self, view: FindingView) -> FindingView:
+        """The report row the finding was recorded from, as the view's prose
+        (description, evidence, remediation): only this single-get read pays the report
+        read. Prose is optional enrichment, so a report that can't be read or bound never
+        fails the finding's page: `report_row` logs it with its context and traceback (the
+        view carries no marker for it: its contract has no such field)."""
+        assert view.finding.id is not None
+        row = self.report_row(view.finding.id)
+        if row is None:
+            return view
+        return view.model_copy(
+            update={
+                "description": view.description
+                if view.description is not None
+                else row.description,
+                "evidence": tuple(
+                    FindingEvidence(code=block.code, language=block.language, caption=block.caption)
+                    for block in row.evidence
+                ),
+                "remediation": row.remediation,
+            }
+        )
+
+    def report_row(self, finding_id: UUID) -> SchemaView | None:
+        """The row of the newest report that states the finding, chosen through the intake's
+        per-row binding (two rows may share a label): the one selector the finding's page
+        and the remediation hint share. Every report artifact of every assessment reporting
+        the finding is a candidate, newest first; one batched query lists them, so
+        report-less assessments (a later impact analysis's, say) cost no read and never
+        hide an earlier report. A candidate that can't be read or bound is logged with its
+        context and traceback and skipped, so an older report still supplies the row. None
+        when no readable report states the finding."""
+        occurrences = self.occurrences(finding_ids=[finding_id])
+        assessments = self._log.list_by_ids({o.assessment_id for o in occurrences})
+        for assessment, artifact in self._reports.held(assessments):
+            try:
+                report = self._reports.read(artifact)
+                rows = self.intake.row_findings(assessment, report)
+            except (ConflictError, IntegrityError):
+                # the stored report contradicts what intake admitted: someone must act
+                log.error(
+                    "finding %s: report artifact %s of assessment %s cannot be bound",
+                    finding_id,
+                    artifact.id,
+                    assessment.id,
+                    exc_info=True,
+                )
+                continue
+            except TraustError:
+                log.warning(
+                    "finding %s: report artifact %s of assessment %s cannot be read or bound",
+                    finding_id,
+                    artifact.id,
+                    assessment.id,
+                    exc_info=True,
+                )
+                continue
+            row = next(
+                (
+                    row
+                    for row, bound in zip(report.findings, rows, strict=True)
+                    if bound == finding_id
+                ),
+                None,
+            )
+            if row is not None:
+                return row
+        return None
 
     def get_by_fingerprint(
         self, repository_id: UUID, fingerprint: str, fingerprint_algo: str | None = None
@@ -375,7 +483,12 @@ class FindingService:
                 if not found:
                     return []
                 facts = FindingFacts.load(
-                    uow, found, None, repository_ref_id, read_budget=read_budget
+                    uow,
+                    found,
+                    None,
+                    repository_ref_id,
+                    read_budget=read_budget,
+                    cvss=self._views.cvss,
                 )
             return self._views.views(uow, found, as_of=None, facts=facts, read_budget=read_budget)
 
@@ -478,7 +591,11 @@ class FindingService:
             key=lambda pair: (pair[0].created_at, pair[0].occurred_at),
         ):
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
-            candidates = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
+            candidates = with_exposures(
+                doc,
+                REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id),
+                self._advisories,
+            )
             by_label = {c.label: c for c in candidates}
             assert assessment.id is not None
             held += [
@@ -556,7 +673,11 @@ class FindingService:
         CVSS tiebreak, CVSS with unscored last, title, or the finding id — as one bounded
         top-K fold: every batch is folded and released, only the K best rows are held,
         and no cursor follows (a deeper window is a wider `limit`, the consumer's paging
-        decision, not a second walk core repeats)."""
+        decision, not a second walk core repeats).
+
+        A sort whose keys the finding row stamps (severity, cvss) — asked of the current
+        answer, with only cuts the stamp answers — picks the page's ids in one ordered
+        SQL read and builds views for those ids alone."""
         after = page.position()
         if not filter.repository_ids:
             return Page(items=(), next=None)
@@ -587,6 +708,27 @@ class FindingService:
                     after = (last.created_at, last.id)
             return Page.of(kept[:scan], page.limit, key=_cursor)
 
+        if (
+            filter.as_of is None
+            and order.column in (FindingSort.CVSS, FindingSort.SEVERITY)
+            and filter.exposure in (None, *_EXPOSURE_STATES)
+        ):
+            states = None if filter.exposure is None else _EXPOSURE_STATES[filter.exposure]
+            with self._uow as uow:
+                ids = uow.findings.window_ids_for_repositories(
+                    filter.repository_ids,
+                    order.column,
+                    order.direction,
+                    page.limit,
+                    states=states,
+                    severities=filter.severity or None,
+                )
+                views = (
+                    self._views.views(uow, uow.findings.list_by_ids(ids), as_of=None) if ids else []
+                )
+            held = {view.finding.id: view for view in views}
+            return Page(items=tuple(held[finding_id] for finding_id in ids), next=None)
+
         def survivors() -> Iterator[FindingView]:
             """Every view the filter keeps, one bounded fold batch at a time, released —
             over the scope's own batched structure (whole repositories), so a window
@@ -611,34 +753,6 @@ class FindingService:
 
         window = heapq.nsmallest(page.limit, survivors(), key=cmp_to_key(order.compare))
         return Page(items=tuple(window), next=None)
-
-    def count_in(self, filter: FindingSetFilter) -> FindingCount:
-        """The filtered total a paged listing's pager reads: the same keep rule as
-        `list_in`, counted in one census fold — counting views, no locations or cwes
-        read, nothing held — so the number under a worklist's pager costs one bounded
-        walk, not a consumer's page-by-page count of every row.
-
-        Outside a `shared()` build the count rides the process memo the windows ride, so
-        the pager's number and the page's window of one scope cost one fold together
-        instead of one each — what the worklist issues on every refresh. A cold count
-        therefore reads the locations a census skips; the trade is a shared fold for a
-        narrower one, and the memo's TTL bounds how long it is paid."""
-        if self._windows is not None and not self._shared_depth:
-            return FindingCount(
-                total=sum(
-                    1
-                    for view in self._window_views(filter.repository_ids, filter.as_of, census=True)
-                    if filter.keeps(view)
-                )
-            )
-        total = 0
-
-        def tally(batch: Mapping[UUID, Sequence[FindingView]]) -> None:
-            nonlocal total
-            total += sum(1 for views in batch.values() for view in views if filter.keeps(view))
-
-        self.census_fold(filter.repository_ids, tally, as_of=filter.as_of)
-        return FindingCount(total=total)
 
     def _window_views(
         self, repository_ids: Collection[UUID], as_of: datetime | None, *, census: bool = False
@@ -714,57 +828,6 @@ class FindingService:
                 held[repository_id] = views
                 memo.deposit(repository_id, as_of, views, census=census)
 
-    def summary_in(
-        self, repository_ids: Collection[UUID], as_of: datetime | None = None
-    ) -> list[FindingRollup]:
-        """Several repositories' findings counted by state per repository — the batched
-        `summary` under its one set-scoped dimension (`group_by=repository`, the census a
-        consumer renders per repository row): `summary`'s own rule (never-reported
-        findings count nowhere), folded one bounded batch of whole repositories at a
-        time instead of one summary call per repository. A batch holds whole
-        repositories, so each repository's rollup is complete when its batch folds and
-        the views release — the census fold's own discipline, nothing held but the
-        running rollups. A repository with no findings has no row, exactly as `summary`
-        returns no group for one."""
-        by_repo: defaultdict[UUID, list[Finding]] = defaultdict(list)
-        with self._uow as uow:
-            for finding in uow.findings.list_for_repositories(repository_ids):
-                by_repo[finding.repository_id].append(finding)
-            rollups: dict[str, FindingRollup] = {}
-            batch: list[Finding] = []
-            size = 0
-            for findings in by_repo.values():
-                if batch and size + len(findings) > _FACTS_BATCH:
-                    self._summary_batch(uow, batch, as_of, rollups)
-                    batch, size = [], 0
-                batch.extend(findings)
-                size += len(findings)
-            if batch:
-                self._summary_batch(uow, batch, as_of, rollups)
-        return sorted(rollups.values(), key=lambda r: (-r.findings, r.key is None, r.key or ""))
-
-    def _summary_batch(
-        self,
-        uow: TraustUnitOfWork,
-        findings: Sequence[Finding],
-        as_of: datetime | None,
-        rollups: dict[str, FindingRollup],
-    ) -> None:
-        # one facts load per bounded batch of whole repositories, the fold's own
-        # discipline: a whole scope's ids at once would exceed the bind limit. The
-        # census mode loads no locations or cwes — the repository rollup counts
-        # states and effective severities, exactly what a tally reads.
-        facts = FindingFacts.load(uow, findings, until=as_of, objects=self._objects, census=True)
-        groups: defaultdict[str, list[FindingView]] = defaultdict(list)
-        for finding in findings:
-            if not facts.reported_by(finding.id, as_of):  # type: ignore[arg-type]
-                continue  # never reported: no severity, and no baseline holds it either
-            view = self._views.view(facts, finding, as_of, {})
-            if view is not None:
-                groups[str(view.finding.repository_id)].append(view)
-        for key, views in groups.items():
-            rollups[key] = finding_rollup(key, views)
-
     def all(self, filter: FindingFilter) -> list[FindingView]:
         """Every finding `list` pages through, newest first."""
         with self._uow as uow:
@@ -781,8 +844,10 @@ class FindingService:
         inside the block counts over the build's load instead of re-reading it. The memo
         lives only inside the outermost block — nothing outlives the build."""
         self._shared_depth += 1
+        pinned = self._views.cvss.pinned() if self._views.cvss is not None else nullcontext()
         try:
-            yield
+            with pinned:  # and every load counts at one advisory-cvss build
+                yield
         finally:
             self._shared_depth -= 1
             if not self._shared_depth:
@@ -832,6 +897,7 @@ class FindingService:
                 until=as_of,
                 objects=self._objects,
                 census=census,
+                cvss=self._views.cvss,
             )
 
     def all_in(
@@ -841,12 +907,12 @@ class FindingService:
         for a scope. The folded-disposition narrows are `list`'s; callers filter with the view's
         own rules."""
         grouped: defaultdict[UUID, list[FindingView]] = defaultdict(list)
-
-        def keep(batch: Mapping[UUID, Sequence[FindingView]]) -> None:
-            for repository_id, views in batch.items():
-                grouped[repository_id].extend(views)
-
-        self._fold(repository_ids, as_of, census=False, count=keep)
+        with self._uow as uow:
+            for batch, facts in self._scope_batches(repository_ids, as_of):
+                for view in self._views.views(
+                    uow, [f for _, findings in batch for f in findings], as_of, facts=facts
+                ):
+                    grouped[view.finding.repository_id].append(view)
         for views in grouped.values():
             views.sort(key=_newest_first)
         return grouped
@@ -856,12 +922,33 @@ class FindingService:
         repository_ids: Collection[UUID],
         count: Callable[[Mapping[UUID, Sequence[FindingView]]], None],
         as_of: datetime | None = None,
+        *,
+        cwes: bool = False,
     ) -> None:
-        """Fold the scope's findings as counting views — `all_in` without the locations and
-        cwes a tally never reads — one bounded batch of whole repositories at a time, handing
-        each batch to `count`: the counter tallies and releases each batch, so a whole
-        estate's views are never held at once."""
-        self._fold(repository_ids, as_of, census=True, count=count)
+        """Fold the scope's findings as counting views — `all_in` without the locations a
+        tally never reads, and without the cwes unless a panel counts them (`cwes=True`
+        keeps the cwe tags the leak and theme panels read) — one bounded batch of whole
+        repositories at a time, handing each batch to `count`: the counter tallies and
+        releases each batch, so a whole estate's views are never held at once. Inside
+        `shared()` the fold rides the build's one fleet load — full facts, cwes included —
+        instead of re-reading the scope."""
+        with self._uow as uow:
+            for batch, facts in self._scope_batches(repository_ids, as_of, census=not cwes):
+                grouped: defaultdict[UUID, list[FindingView]] = defaultdict(list)
+                for view in self._views.views(
+                    uow,
+                    [f for _, findings in batch for f in findings],
+                    as_of,
+                    facts=facts,
+                    census=True,
+                ):
+                    grouped[view.finding.repository_id].append(view)
+                # each repository's views newest first, the order `all_in` returns them in:
+                # a counting consumer's stable sorts then tie-break exactly as the
+                # whole-scope fold's did
+                for views in grouped.values():
+                    views.sort(key=_newest_first)
+                count(grouped)
 
     def census(
         self,
@@ -877,51 +964,6 @@ class FindingService:
             for rows in self._census.rows(uow, repository_ids, as_of):
                 count(rows)
 
-    def _fold(
-        self,
-        repository_ids: Collection[UUID],
-        as_of: datetime | None,
-        *,
-        census: bool,
-        count: Callable[[Mapping[UUID, Sequence[FindingView]]], None],
-    ) -> None:
-        by_repo: defaultdict[UUID, list[Finding]] = defaultdict(list)
-        with self._uow as uow:
-            for finding in uow.findings.list_for_repositories(repository_ids):
-                by_repo[finding.repository_id].append(finding)
-            batch: list[list[Finding]] = []
-            size = 0
-            for findings in by_repo.values():
-                if batch and size + len(findings) > _FACTS_BATCH:
-                    self._fold_batch(uow, batch, count, as_of, census=census)
-                    batch, size = [], 0
-                batch.append(findings)
-                size += len(findings)
-            if batch:
-                self._fold_batch(uow, batch, count, as_of, census=census)
-
-    def _fold_batch(
-        self,
-        uow: TraustUnitOfWork,
-        batch: Sequence[Sequence[Finding]],
-        count: Callable[[Mapping[UUID, Sequence[FindingView]]], None],
-        as_of: datetime | None,
-        *,
-        census: bool,
-    ) -> None:
-        # one facts load per bounded batch of whole repositories: a whole scope's ids at once
-        # would exceed the bind limit, and a repository's refs must be read once, not once per
-        # batch that happens to hold one of its findings
-        findings = [f for repo_findings in batch for f in repo_findings]
-        grouped: defaultdict[UUID, list[FindingView]] = defaultdict(list)
-        for view in self._views.views(uow, findings, as_of, census=census):
-            grouped[view.finding.repository_id].append(view)
-        # each repository's views newest first, the order `all_in` returns them in: a counting
-        # consumer's stable sorts then tie-break exactly as the whole-scope fold's did
-        for views in grouped.values():
-            views.sort(key=_newest_first)
-        count(grouped)
-
     def on_ref(self, repository_ref_id: UUID) -> list[FindingView]:
         """Findings reported on this named line, with resolution folded on that line."""
         with self._uow as uow:
@@ -931,7 +973,9 @@ class FindingService:
             findings = uow.findings.list_for_repository(ref.repository_id)
             if not findings:
                 return []
-            facts = FindingFacts.load(uow, findings, None, repository_ref_id, objects=self._objects)
+            facts = FindingFacts.load(
+                uow, findings, None, repository_ref_id, objects=self._objects, cvss=self._views.cvss
+            )
             kept = [f for f in findings if not facts.off_line(f.id, line)]
             return self._views.views(uow, kept, facts=facts)
 
@@ -1018,7 +1062,9 @@ class FindingService:
     def _fixes(
         self, uow: TraustUnitOfWork, found: Sequence[Finding], validity: Validity
     ) -> list[FindingFix]:
-        facts = FindingFacts.load(uow, found, until=None, objects=self._objects)
+        facts = FindingFacts.load(
+            uow, found, until=None, objects=self._objects, cvss=self._views.cvss
+        )
         fixed: list[tuple[FindingView, Occurrence, Decision]] = []
         for view in self._views.views(uow, found, None, facts=facts):
             finding_id = view.finding.id
@@ -1075,7 +1121,9 @@ class FindingService:
         every line is the default."""
         with self._uow as uow:
             findings = uow.findings.list_for_repository(repository_id)
-            facts = FindingFacts.load(uow, findings, until=None, objects=self._objects)
+            facts = FindingFacts.load(
+                uow, findings, until=None, objects=self._objects, cvss=self._views.cvss
+            )
             line = default_line(self._inventory.list_refs(repository_id))
         views = (
             self._views.view(facts, f, None, {})
@@ -1093,7 +1141,9 @@ class FindingService:
         largest first. A finding counts in its primary CWE's group, and in each of its labels'."""
         with self._uow as uow:
             findings = uow.findings.list_for_repository(filter.repository_id)
-            facts = FindingFacts.load(uow, findings, until=filter.as_of, objects=self._objects)
+            facts = FindingFacts.load(
+                uow, findings, until=filter.as_of, objects=self._objects, cvss=self._views.cvss
+            )
         groups: defaultdict[str | None, list[FindingView]] = defaultdict(list)
         for finding in findings:
             if not facts.reported_by(finding.id, filter.as_of):  # type: ignore[arg-type]
@@ -1107,12 +1157,43 @@ class FindingService:
             key=lambda r: (-r.findings, r.key is None, r.key or ""),
         )
 
+    def summaries_in(
+        self,
+        repository_ids: Collection[UUID],
+        group_by: FindingDimension,
+        as_of: datetime | None = None,
+    ) -> dict[UUID, list[FindingRollup]]:
+        """Each repository's summary rollups as of `as_of`, keyed by repository id: the batched
+        `summary` for a scope. The folded-disposition narrows are `summary`'s; callers filter
+        with the view's own rules."""
+        groups: dict[UUID, defaultdict[str | None, list[FindingView]]] = {}
+        with self._uow:
+            for batch, facts in self._scope_batches(repository_ids, as_of):
+                for repository_id, findings in batch:
+                    grouped = groups.setdefault(repository_id, defaultdict(list))
+                    for finding in findings:
+                        if not facts.reported_by(finding.id, as_of):  # type: ignore[arg-type]
+                            continue  # never reported: no severity, and no baseline holds it either
+                        view = self._views.view(facts, finding, as_of, {})
+                        if view is not None:
+                            for key in _keys(view, group_by, facts, as_of):
+                                grouped[key].append(view)
+        return {
+            repository_id: sorted(
+                (finding_rollup(key, views) for key, views in found.items()),
+                key=lambda r: (-r.findings, r.key is None, r.key or ""),
+            )
+            for repository_id, found in groups.items()
+        }
+
     def verified_fix_mtta(self, filter: FindingFilter) -> list[VerifiedFixMtta]:
         """First report to the first standing, evidence-backed resolved decision on the line the
         disposition folds; human-only closures never qualify, even if a later report repeats it."""
         with self._uow as uow:
             findings = uow.findings.list_for_repository(filter.repository_id)
-            facts = FindingFacts.load(uow, findings, until=filter.as_of, objects=self._objects)
+            facts = FindingFacts.load(
+                uow, findings, until=filter.as_of, objects=self._objects, cvss=self._views.cvss
+            )
         groups: defaultdict[ScannerSeverity, list[float]] = defaultdict(list)
         for finding in findings:
             assert finding.id is not None
@@ -1153,7 +1234,9 @@ class FindingService:
         bucket's end; new, resolved, false positives and regressions happened within it."""
         with self._uow as uow:
             findings = uow.findings.list_for_repository(filter.repository_id)
-            facts = FindingFacts.load(uow, findings, until=filter.as_of, objects=self._objects)
+            facts = FindingFacts.load(
+                uow, findings, until=filter.as_of, objects=self._objects, cvss=self._views.cvss
+            )
         return _series(self, facts, findings, filter.keeps, bucket, filter.as_of)
 
     def timelines(
@@ -1161,38 +1244,14 @@ class FindingService:
     ) -> dict[UUID, list[FindingSeriesPoint]]:
         """Each repository's series, keyed by repository id: the batched `timeline` for a scope.
         Every finding counts; the folded-disposition narrows are `timeline`'s."""
-        by_repo: defaultdict[UUID, list[Finding]] = defaultdict(list)
         series: dict[UUID, list[FindingSeriesPoint]] = {}
-        with self._uow as uow:
-            for finding in uow.findings.list_for_repositories(repository_ids):
-                by_repo[finding.repository_id].append(finding)
-            batch: list[tuple[UUID, list[Finding]]] = []
-            size = 0
-            for repository_id, findings in by_repo.items():
-                if batch and size + len(findings) > _FACTS_BATCH:
-                    self._replay_batch(uow, batch, series, bucket, as_of)
-                    batch, size = [], 0
-                batch.append((repository_id, findings))
-                size += len(findings)
-            if batch:
-                self._replay_batch(uow, batch, series, bucket, as_of)
+        with self._uow:
+            for batch, facts in self._scope_batches(repository_ids, as_of):
+                for repository_id, findings in batch:
+                    series[repository_id] = _series(
+                        self, facts, findings, _keeps_all, bucket, as_of
+                    )
         return series
-
-    def _replay_batch(
-        self,
-        uow: TraustUnitOfWork,
-        batch: Sequence[tuple[UUID, list[Finding]]],
-        series: dict[UUID, list[FindingSeriesPoint]],
-        bucket: TimeBucket,
-        as_of: datetime | None,
-    ) -> None:
-        # one facts load per bounded batch of whole repositories: a whole scope's ids at once
-        # would exceed the bind limit, and one repository's facts must not span batches
-        facts = FindingFacts.load(
-            uow, [f for _, findings in batch for f in findings], until=as_of, objects=self._objects
-        )
-        for repository_id, findings in batch:
-            series[repository_id] = _series(self, facts, findings, _keeps_all, bucket, as_of)
 
     def _labels(self, repository_id: UUID, url: str, body: dict[str, Any]) -> dict[str, UUID]:
         """A report's own labels (`findings[].id`, `regressions[].id`) to the findings they are."""
@@ -1214,7 +1273,9 @@ class FindingService:
         means first linked to a Jira issue."""
         with self._uow as uow:
             findings = uow.findings.list_for_repository(filter.repository_id)
-            facts = FindingFacts.load(uow, findings, until=filter.as_of, objects=self._objects)
+            facts = FindingFacts.load(
+                uow, findings, until=filter.as_of, objects=self._objects, cvss=self._views.cvss
+            )
             views = [
                 view
                 for view in self._views.views(uow, findings, filter.as_of, facts=facts)
@@ -1228,6 +1289,38 @@ class FindingService:
                     filed[ref.finding_id] = min(at, filed.get(ref.finding_id, at))
         views.sort(key=_newest_first)
         return [self._clock(facts, v, filter.as_of, filed) for v in views]
+
+    def clocks_in(
+        self, repository_ids: Collection[UUID], as_of: datetime | None = None
+    ) -> dict[UUID, list[FindingClock]]:
+        """Each repository's finding clocks, keyed by repository id: the batched `clocks` for
+        a scope. The folded-disposition narrows are `clocks`'s; callers filter with the view's
+        own rules. The clocks read no locations, so each view's `locations` are empty — `all`
+        and `clocks` fill them; a consumer that needs them reads those."""
+        clocked: defaultdict[UUID, list[FindingClock]] = defaultdict(list)
+        with self._uow as uow:
+            for batch, facts in self._scope_batches(repository_ids, as_of):
+                views_of = {
+                    repository_id: [
+                        view
+                        for f in findings
+                        if (view := self._views.view(facts, f, as_of, {})) is not None
+                    ]
+                    for repository_id, findings in batch
+                }
+                ids = [v.finding.id for views in views_of.values() for v in views if v.finding.id]
+                filed: dict[UUID, datetime] = {}
+                for ref in uow.finding_external_refs.list_for_findings(ids, JIRA) if ids else ():
+                    at = ref.created_at
+                    if at and (as_of is None or at <= as_of):
+                        filed[ref.finding_id] = min(at, filed.get(ref.finding_id, at))
+                for repository_id, views in views_of.items():
+                    clocked[repository_id].extend(
+                        self._clock(facts, v, as_of, filed) for v in views
+                    )
+        for found in clocked.values():
+            found.sort(key=lambda clock: _newest_first(clock.view))
+        return clocked
 
     def _clock(
         self,
@@ -1411,6 +1504,7 @@ def _by_severity(counts: Counter[Severity | None]) -> dict[ScannerSeverity, int]
 
 def finding_rollup(key: str | None, views: Sequence[FindingView]) -> FindingRollup:
     states = Counter(v.state() for v in views)
+    not_affected = sum(v.is_not_affected() for v in views)
     opened = Counter(v.effective_severity for v in views if v.state() is FindingState.OPEN)
     return FindingRollup(
         key=key,
@@ -1419,7 +1513,8 @@ def finding_rollup(key: str | None, views: Sequence[FindingView]) -> FindingRoll
         hardening=states[FindingState.HARDENING],
         accepted=states[FindingState.ACCEPTED],
         resolved=states[FindingState.RESOLVED],
-        false_positives=states[FindingState.FALSE_POSITIVE],
+        false_positives=states[FindingState.FALSE_POSITIVE] - not_affected,
+        not_affected=not_affected,
         open_by_severity=_by_severity(opened),
     )
 
@@ -1489,7 +1584,8 @@ class _Replay:
                 if fixed:
                     days = (_day(max(fixed)) - _day(self.first[finding_id])).days
                     fixes.append(max(days, 0))
-            elif state is FindingState.FALSE_POSITIVE and moved:
+            elif state is FindingState.FALSE_POSITIVE and moved and not view.is_not_affected():
+                # a real issue judged not affected closes, but isn't a false positive
                 false_positives += 1
             regressions += sum(d.occurred_at > since and d.reason == _REGRESSION for d in standing)
         self.last = cut
@@ -1525,7 +1621,7 @@ class _Replay:
         if state is FindingState.OPEN:
             self.opened[severity] += 1
         if state in (FindingState.OPEN, FindingState.ACCEPTED):
-            weight = self.service._rating.risk_weight(view.occurrence, severity)
+            weight = self.service._rating.risk_weight(view.effective_cvss_score, severity)
         self.states[state] += 1
         self.standing[finding_id] = (state, severity, weight)
 

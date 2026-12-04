@@ -38,6 +38,7 @@ from traust_core.v1.services.artifact_publishing import (
 from traust_core.v1.services.findings.citations import VerdictCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.precedents import FindingPrecedents
+from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import ReviewPolicy
 from traust_core.v1.services.ledger import LedgerConfig, LedgerService
 from traust_core.v1.services.lint import Lint
@@ -111,6 +112,7 @@ def decisions(
         clock=FixedClock(NOW),
         objects=objects or InMemoryObjectStore(),
         review=ReviewPolicy(**kw),
+        rating=RatingPolicy(RatingConfig()),
     )
 
 
@@ -149,7 +151,8 @@ def test_each_verdict_becomes_a_decision_or_a_review_item(engine: Engine) -> Non
     }
 
     assert set(made) == {tp.id, hard.id, fp.id}
-    assert (made[tp.id].validity, made[tp.id].severity) == ("confirmed", "high")
+    # precondition counts never change a severity (D10): the word stays in the artifact
+    assert (made[tp.id].validity, made[tp.id].severity) == ("confirmed", None)
     assert (made[hard.id].validity, made[hard.id].severity) == ("confirmed", None)
     with SqlTraustUnitOfWork(engine) as uow:
         assert uow.findings.get(hard.id).kind == "weakness"
@@ -419,7 +422,7 @@ def test_record_uses_serialized_findings_instead_of_mutable_views(
 
     [made] = decisions(engine, objects).record(s.assessment_id, doc, PROVENANCE, CHECKOUT)
 
-    assert (made.finding_id, made.validity, made.severity) == (finding.id, "confirmed", "high")
+    assert (made.finding_id, made.validity, made.severity) == (finding.id, "confirmed", None)
     with SqlTraustUnitOfWork(engine) as uow:
         assert uow.findings.get(finding.id).kind == "vulnerability"
         assert uow.findings.get(stranger.id).kind is None
@@ -714,10 +717,57 @@ def test_interrupted_record_retry_keeps_all_admitted_kinds(
     assert {d.id for d in original_decisions} <= {d.id for d in made}
     assert {(d.finding_id, d.validity, d.severity) for d in made} == {
         (weak.id, "confirmed", None),
-        (vulnerability.id, "confirmed", "high"),
+        (vulnerability.id, "confirmed", None),  # D10: no severity from preconditions
     }
     assert pending(engine, pending_weakness) == [("undetermined_finding", False)]
     assert objects.get(objects.stat(ObjectKey.parse(artifact.uri))) == doc.payload
     assert [d.id for d in restored.record(s.assessment_id, doc, PROVENANCE, CHECKOUT)] == [
         d.id for d in made
     ]
+
+
+CLEAN_NA = {
+    "verdict": "not_affected",
+    "vote_breakdown": {
+        "true_positive": 0,
+        "hardening": 0,
+        "false_positive": 0,
+        "not_affected": 3,
+        "cannot_verify": 0,
+    },
+    "confidence": 9.0,
+    "claimed_severity": "low",
+    "rationale": "entry.c:47 never reaches the vulnerable call: the advisory's code is real "
+    "but this build doesn't run it.",
+    "first_links": ["entry.c:47"],
+}
+
+
+def test_a_not_affected_verdict_records_its_own_validity_and_the_refutation_gate(
+    engine: Engine,
+) -> None:
+    s = scan(engine, 2)
+    na, fp = s.findings
+    doc = triage((na, CLEAN_NA), (fp, CLEAN_FP))
+    made = {
+        d.finding_id: d
+        for d in decisions(engine).record(s.assessment_id, doc, PROVENANCE, CHECKOUT)
+    }
+    assert (made[na.id].validity, made[na.id].severity) == ("not_affected", None)
+    # no auto-accept tier: a machine not_affected always waits for a person
+    assert made[na.id].auto_accept_tier is False
+    assert "not affected" in made[na.id].rationale
+    assert (made[fp.id].validity, made[fp.id].auto_accept_tier) == ("false_positive", True)
+    assert pending(engine, na) == [("analyst_review", True)]
+
+
+def test_a_not_affected_vote_is_dissent_against_auto_accepting_a_false_positive(
+    engine: Engine,
+) -> None:
+    s = scan(engine, 1)
+    change = {"vote_breakdown": {**CLEAN_FP["vote_breakdown"], "not_affected": 1}}
+    [made] = decisions(engine).record(
+        s.assessment_id, triage((s.findings[0], {**CLEAN_FP, **change})), PROVENANCE, CHECKOUT
+    )
+    assert (made.validity, made.auto_accept_tier) == ("false_positive", False)
+    assert pending(engine, s.findings[0]) == [("analyst_review", True)]

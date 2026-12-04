@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
@@ -16,9 +16,11 @@ from pydantic import Field
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ConflictError, ForbiddenError, ValidationError
 from traust_core.v1.models import candidate_formats
+from traust_core.v1.models.artifacts import SchemaView
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.candidate_formats import SuppressionStatus
 from traust_core.v1.models.common import CodeHash, CodeSpan, RepoPath
+from traust_core.v1.models.cvss import CvssSource, CvssStatement, SelectedCvss
 from traust_core.v1.models.finding_claims import ClaimLocation
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import canonical_json, sha256_hex
@@ -29,6 +31,7 @@ from traust_core.v1.models.vocabulary import (
     DecisionReason,
     DispositionAssurance,
     DispositionResolution,
+    DivergenceReason,
     EvidenceGrade,
     FindingKind,
     OwaspImpactBasis,
@@ -119,6 +122,9 @@ class IdentityMove(Model):
     matched_by: AliasMatchedBy
     similarity: float | None = None
     path_overlap: float | None = None
+    # the candidate's advisory when its identity is an exposure key: the finding takes the
+    # advisory link with the identity, so its views select the advisory's authority score
+    advisory_id: UUID | None = None
 
 
 class IntakeResult(Model):
@@ -152,6 +158,52 @@ class RecordDecision(Model):
     fixed_repository_ref_id: UUID | None = None
     artifact_id: UUID | None = None
     occurred_at: datetime | None = None
+    # a countersign of a pending challenged vector (D17): the same vector, never a new one
+    challenged_cvss_vector: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+class OccurrenceClaim(Model):
+    """A CVSS claim one occurrence's report stated, declared for recording: the finding
+    by its fingerprint, the assessment whose report stated the claim, and the claim
+    itself — the vector and the score, both present."""
+
+    repository_id: UUID
+    fingerprint_algo: str = Field(min_length=1, max_length=64)
+    fingerprint: str = Field(min_length=1, max_length=512)
+    assessment_id: UUID
+    cvss_vector: str = Field(min_length=1, max_length=512)
+    cvss_score: Decimal = Field(ge=0, le=10)
+
+
+class OccurrenceClaimOutcome(StrEnum):
+    """What the claim door did with one declared claim."""
+
+    RECORDED = "recorded"  # the governed statement is appended
+    ALREADY_RECORDED = "already_recorded"  # the same claim statement exists (idempotent)
+    ALREADY_CARRIED = "already_carried"  # the occurrence's own columns state it
+    CONFLICTING = "conflicting"  # the occurrence carries a different claim
+    UNKNOWN_FINDING = "unknown_finding"  # no finding under the declared fingerprint
+    UNREPORTED = "unreported"  # the assessment did not report the finding
+    INVALID = "invalid"  # the claim fails core's CVSS discipline
+
+
+class OccurrenceClaimResult(Model):
+    """One declared claim's answer: the outcome, the finding and occurrence it bound to,
+    and the decision that recorded it (the audit trail, none when nothing was written)."""
+
+    claim: OccurrenceClaim
+    outcome: OccurrenceClaimOutcome
+    finding_id: UUID | None = None
+    occurrence_id: UUID | None = None
+    decision_id: UUID | None = None
+
+
+class OccurrenceClaimReport(Model):
+    """The batch's answers, one row per declared claim in declaration order, with the
+    count per outcome."""
+
+    results: tuple[OccurrenceClaimResult, ...]
+    counts: Mapping[OccurrenceClaimOutcome, int]
 
 
 class ReviewCaseKind(StrEnum):
@@ -190,16 +242,23 @@ class FindingState(StrEnum):
 
 
 def finding_state(kind: str | None, disposition: Disposition | None) -> FindingState:
-    """The state classification a view serves and a census counts: closed by validity,
-    then by resolution; open splits off hardening (posture debt)."""
+    """The state classification a view serves and a census counts, along the workflow
+    (identified -> verify -> remediate | accept risk | false positive): closed by validity,
+    then by resolution; hardening is a verified defense-in-depth gap - a judged weakness, or
+    the historical hardening validity. Kind alone never decides: an unjudged weakness is
+    identified, so open (contracts: "kind alone does not establish confirmation")."""
     d = disposition
-    if d is not None and d.validity in _CLOSED_VALIDITY:
+    if d is None:
+        return FindingState.OPEN
+    if d.validity in _CLOSED_VALIDITY:
         return FindingState.FALSE_POSITIVE
-    if d is not None and d.resolution == DispositionResolution.RESOLVED:
+    if d.resolution == DispositionResolution.RESOLVED:
         return FindingState.RESOLVED
-    if d is not None and d.resolution == DispositionResolution.RISK_ACCEPTED:
+    if d.resolution == DispositionResolution.RISK_ACCEPTED:
         return FindingState.ACCEPTED
-    if kind == FindingKind.WEAKNESS or (d is not None and d.validity == Validity.HARDENING):
+    if d.validity == Validity.HARDENING or (
+        kind == FindingKind.WEAKNESS and d.validity in _AFFIRMED_VALIDITY
+    ):
         return FindingState.HARDENING
     return FindingState.OPEN
 
@@ -230,10 +289,11 @@ class FindingSetFilter(Model):
 
     The keep rule mirrors the classification SCI's worklist derived per row before the
     push-down (its coreExposureClass, the same policy the SDK's current_finding_detail
-    view states): false_positive and hardening are validity states, closed is an
-    affirmative resolution, everything else is open. A severity set matches the view's
-    effective severity — a finding without one matches no severity cut, exactly as a
-    consumer mapping the view onto a row with no effective severity kept it out."""
+    view states): false_positive (either refutation) and hardening are validity states,
+    closed is an affirmative resolution, everything else is open. A
+    severity set matches the view's effective severity — a finding without one matches no
+    severity cut, exactly as a consumer mapping the view onto a row with no effective
+    severity kept it out."""
 
     repository_ids: tuple[UUID, ...]
     as_of: datetime | None = None
@@ -253,8 +313,10 @@ class FindingSetFilter(Model):
 class FindingExposure(StrEnum):
     """The census classification a cross-repository worklist cuts by (see
     `FindingSetFilter`): the worklist's exposure vocabulary, which is narrower than
-    `FindingState` — the worklist's "closed" merges resolved and risk_accepted, and its
-    "open" keeps everything not affirmatively closed, including `not_affected`."""
+    `FindingState` — the worklist's "closed" merges resolved and risk_accepted, its
+    "false_positive" holds both refutations (false_positive and not_affected, whose
+    validities stay distinct), and its "open" keeps everything not closed by a
+    judgement."""
 
     OPEN = "open"
     HARDENING = "hardening"
@@ -284,13 +346,6 @@ class SortDirection(StrEnum):
     DESC = "desc"
 
 
-class FindingCount(Model):
-    """The filtered total a paged listing's pager reads: one number, from one bounded
-    fold that holds no views."""
-
-    total: int
-
-
 class FindingRollup(Model):
     """The findings in one group by state; key is None for findings without that dimension."""
 
@@ -300,8 +355,9 @@ class FindingRollup(Model):
     hardening: int
     accepted: int
     resolved: int
-    false_positives: int
+    false_positives: int  # the claim was wrong
     open_by_severity: Mapping[ScannerSeverity, int]
+    not_affected: int = 0  # a real issue judged inapplicable here (contracts: rollup category)
 
 
 class VerifiedFixMtta(Model):
@@ -434,11 +490,12 @@ class ExposureKey(Model):
     package: str
 
 
-def _owasp_llm(entry: Any) -> tuple[OwaspLlmCategory, ...]:
-    # Only report findings declare the field; a verification's regressions don't.
-    if "owasp_llm_references" not in dir(entry):
-        return ()
-    return tuple(OwaspLlmCategory(c) for c in entry.owasp_llm_references)
+def _owasp_llm(entry: SchemaView) -> tuple[OwaspLlmCategory, ...]:
+    try:
+        references = entry.owasp_llm_references
+    except AttributeError as exc:
+        raise ValidationError("report finding schema must declare owasp_llm_references") from exc
+    return tuple(OwaspLlmCategory(category) for category in references)
 
 
 class Suppression(Model):
@@ -549,37 +606,53 @@ class FindingCandidate(Model):
         return out
 
     @classmethod
-    def of_report(cls, entries: Iterable[Any], repository_id: UUID) -> list[FindingCandidate]:
-        """The findings a contracts report states (`findings[]`, a verification's `regressions[]`),
-        rated as the report rates them; a location keeps its first line."""
-        return [
-            cls(
-                label=Label(e.id),
-                repository_id=repository_id,
-                title=e.title,
-                kind=getattr(e, "kind", None),
-                description=e.description,
-                cwes=tuple(CweId(c) for c in e.cwes),
-                category=Category(e.category) if e.category else None,
-                owasp_llm_references=_owasp_llm(e),
-                locations=tuple(
-                    CodeSpan(
-                        path=RepoPath(loc.path),
-                        line=_first_line(loc.lines),
-                    )
-                    for loc in e.locations
-                ),
-                reported_severity=ScannerSeverity(e.severity),
-                cvss_vector=e.cvss.vector if e.cvss else None,
-                cvss_score=Decimal(str(e.cvss.score)) if e.cvss else None,
-            )
-            for e in entries
-        ]
+    def of_report(
+        cls, entries: Iterable[SchemaView], repository_id: UUID
+    ) -> list[FindingCandidate]:
+        """The findings an authored report states, rated as the report rates them."""
+        return [cls._report_entry(e, repository_id, _owasp_llm(e)) for e in entries]
+
+    @classmethod
+    def of_regressions(
+        cls, entries: Iterable[SchemaView], repository_id: UUID
+    ) -> list[FindingCandidate]:
+        """Verification regressions use a schema without OWASP LLM references."""
+        return [cls._report_entry(e, repository_id, ()) for e in entries]
+
+    @classmethod
+    def _report_entry(
+        cls,
+        entry: SchemaView,
+        repository_id: UUID,
+        owasp_llm_references: tuple[OwaspLlmCategory, ...],
+    ) -> FindingCandidate:
+        return cls(
+            label=Label(entry.id),
+            repository_id=repository_id,
+            title=entry.title,
+            kind=getattr(entry, "kind", None),
+            description=entry.description,
+            cwes=tuple(CweId(c) for c in entry.cwes),
+            category=Category(entry.category) if entry.category else None,
+            owasp_llm_references=owasp_llm_references,
+            locations=tuple(
+                CodeSpan(path=RepoPath(loc.path), line=_first_line(loc.lines))
+                for loc in entry.locations
+            ),
+            reported_severity=ScannerSeverity(entry.severity),
+            cvss_vector=entry.cvss.vector if entry.cvss else None,
+            cvss_score=(
+                Decimal(str(entry.cvss.score))
+                if entry.cvss and entry.cvss.score is not None
+                else None
+            ),
+        )
 
     @classmethod
     def of_scan(cls, entries: Iterable[Any], repository_id: UUID) -> list[FindingCandidate]:
         """The unverified findings a vuln-scan states (vuln-findings `findings[]`), rated as the
-        scan rates them; `known_findings` are the baseline's and stay out."""
+        scan rates them, an advisory's `cvss` kept as the report's is; `known_findings` are the
+        baseline's and stay out."""
         return [
             cls(
                 label=Label(e.id),
@@ -591,6 +664,10 @@ class FindingCandidate(Model):
                 locations=(CodeSpan(path=RepoPath(e.file), line=e.line),),
                 reported_severity=ScannerSeverity(e.severity),
                 confidence=Confidence(e.confidence),
+                cvss_vector=e.cvss.vector if e.cvss else None,
+                cvss_score=(
+                    Decimal(str(e.cvss.score)) if e.cvss and e.cvss.score is not None else None
+                ),
             )
             for e in entries
         ]
@@ -727,6 +804,18 @@ class Decision(AppendOnly):
     ticket: str | None = None
     auto_accept_tier: bool = False
     occurred_at: datetime
+    # an admitted challenged vector (D13): a machine's proposal, a person's countersign of a
+    # pending one (D17) or core's re-application on a new published Base vector (D18)
+    challenged_cvss_vector: str | None = None
+
+    # The state projection: stamped at insert, never updated, storage only
+    # (serialization-excluded; the repository writes them at insert).
+    folded_state: str | None = Field(default=None, exclude=True)
+    folded_severity: str | None = Field(default=None, exclude=True)
+    folded_decided: bool | None = Field(default=None, exclude=True)
+    folded_proven: bool | None = Field(default=None, exclude=True)
+    folded_unverified: bool | None = Field(default=None, exclude=True)
+    folded_policy_version: str | None = Field(default=None, exclude=True)
 
 
 class CensusDecision(NamedTuple):
@@ -748,6 +837,7 @@ class CensusDecision(NamedTuple):
     created_at: datetime | None
     assessment_id: UUID | None
     repository_ref_id: UUID | None
+    challenged_cvss_vector: str | None = None
 
 
 class DecisionApprover(AppendOnly):
@@ -755,6 +845,23 @@ class DecisionApprover(AppendOnly):
 
     decision_id: UUID
     approver: str
+
+
+class DecisionDivergence(AppendOnly):
+    """A metric a re-application (D18) no longer carries, and why: only the reason is stored,
+    the metric's prior value is the admitting decision's vector's."""
+
+    decision_id: UUID | None = None
+    metric: str
+    reason: DivergenceReason
+
+
+class DroppedMetric(Model):
+    """A metric a re-application dropped, as the fold reads it: its admitted value and why."""
+
+    metric: str
+    prior_value: str
+    reason: DivergenceReason
 
 
 class Restatement(Model):
@@ -843,6 +950,8 @@ class Restatement(Model):
 
 
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
+# core's own actor for a D18 re-application of an admitted challenged vector
+REAPPLIER = "machine:traust-core-rating"
 _JUDGED = (
     "finding_id",
     "assessment_id",
@@ -857,6 +966,10 @@ def statement_key(decision: Decision) -> StatementKey:
     """Hash normalized judged values without rewriting historical statement keys."""
     decision = Decision.model_validate(dict(decision))
     judged = {k: str(v) if (v := getattr(decision, k)) is not None else None for k in _JUDGED}
+    if decision.challenged_cvss_vector is not None:  # only when set: historical keys never move
+        judged["challenged_cvss_vector"] = decision.challenged_cvss_vector
+    if decision.actor == REAPPLIER:  # each re-application is its own transition, at its time
+        judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
         judged["ticket"] = decision.ticket
@@ -898,7 +1011,13 @@ _JUDGEMENTS = {
     "resolution": frozenset(DispositionResolution),
     "severity": frozenset(Severity),
 }
-_CLOSED_VALIDITY = frozenset({Validity.FALSE_POSITIVE, "not_affected"})
+# the two refutations: the claim is wrong (false_positive), or a real issue does not apply
+# here (not_affected). Both close a finding, take the same evidence and the same review gate;
+# the validity stays distinct (contracts: validity, triage verdict)
+REFUTED_VALIDITY = frozenset({Validity.FALSE_POSITIVE, Validity.NOT_AFFECTED})
+_CLOSED_VALIDITY = REFUTED_VALIDITY
+# a verified claim: what makes a weakness a hardening finding rather than an identified one
+_AFFIRMED_VALIDITY = frozenset({Validity.CONFIRMED, Validity.TRUE_POSITIVE, Validity.CORRECTED})
 _CLOSED_RESOLUTION = frozenset(
     {DispositionResolution.RESOLVED, DispositionResolution.RISK_ACCEPTED}
 )
@@ -956,9 +1075,21 @@ def kind_of(kind: str | None, validities: Iterable[str | None]) -> str | None:
     return folded
 
 
+_PROJECTION_FIELDS = (
+    "folded_state",
+    "folded_severity",
+    "folded_decided",
+    "folded_proven",
+    "folded_unverified",
+    "folded_policy_version",
+)
+
+
 def normalize_decision(decision: Decision) -> Decision:
     """Interpret historical classifiers without changing the saved statement or its key."""
     values = decision.model_dump()
+    # serialization-excluded projection columns ride along unchanged
+    values.update({field: getattr(decision, field) for field in _PROJECTION_FIELDS})
     values.update(
         {
             field: classifier
@@ -1057,7 +1188,7 @@ def effective_decisions(
 
 
 def folded_resolutions(
-    decisions: Sequence[Decision], on_default_line: Mapping[UUID, bool]
+    decisions: Sequence[Decision], on_default_line: Mapping[UUID | None, bool]
 ) -> list[Decision]:
     """The resolving decisions `Disposition.fold` reads resolution from: the default line's,
     else the line-free ones."""
@@ -1071,6 +1202,7 @@ def _statements(
         _Statement(d)
         for d in effective_decisions(decisions, normalize)
         if any(getattr(d, field) is not None for field in _JUDGEMENTS)
+        or getattr(d, "challenged_cvss_vector", None) is not None
     ]
 
 
@@ -1082,10 +1214,30 @@ def _strongest(statements: Sequence[_Statement], field: str) -> _Statement | Non
     return next(s for s in reversed(candidates) if s.strength == strength)
 
 
-def _on_line(said: Sequence[_Statement], lines: Mapping[UUID, bool]) -> list[_Statement]:
+def weighed_refutation(decisions: Sequence[Any]) -> Any | None:
+    """The refutation `Disposition.fold` weighs: among the ones it accepts (a person's, or an
+    auto-accepted machine one) the strongest evidence grade, latest within it; with none
+    accepted, the strongest of all refutations, so a machine-only refutation still has one."""
+    refutations = [s for s in _statements(decisions) if s.decision.validity in REFUTED_VALIDITY]
+    accepted = [s for s in refutations if s.human or s.decision.auto_accept_tier]
+    chosen = _strongest(accepted or refutations, "validity")
+    return chosen.decision if chosen else None
+
+
+def _on_line(said: Sequence[_Statement], lines: Mapping[UUID | None, bool]) -> list[_Statement]:
     resolving = [s for s in said if s.decision.resolution in _JUDGEMENTS["resolution"]]
-    default = [s for s in resolving if s.decision.id is not None and lines.get(s.decision.id)]
+    default = [s for s in resolving if lines.get(s.decision.id)]
     return default or [s for s in resolving if s.decision.id not in lines]
+
+
+def refuse_scored_twice(decision: Decision) -> None:
+    """The score contract: a challenged vector is scored by the calculator, so the decision
+    holding it never also carries a severity."""
+    if decision.severity is not None and decision.challenged_cvss_vector is not None:
+        raise ValidationError(
+            f"decision on finding {decision.finding_id}: a challenged CVSS vector carries no "
+            "severity; the calculator scores the vector"
+        )
 
 
 def _admit_statement(
@@ -1097,25 +1249,79 @@ def _admit_statement(
         raise ForbiddenError(f"{actor.ref}: a direct statement needs a verified human")
     if len((decision.rationale or "").strip()) < RATIONALE_MIN_LENGTH:
         raise ValidationError(f"a rationale of at least {RATIONALE_MIN_LENGTH} characters")
-    if all(getattr(decision, field) is None for field in _JUDGEMENTS):
+    if decision.challenged_cvss_vector is None and all(
+        getattr(decision, field) is None for field in _JUDGEMENTS
+    ):
         raise ValidationError("a direct statement selects validity, resolution or severity")
     if decision.occurred_at.tzinfo is None or decision.occurred_at.utcoffset() is None:
         raise ValidationError("a decision occurred_at must include a timezone")
     if decision.occurred_at > now + FUTURE_LIMIT:
         raise ValidationError(f"occurred_at {decision.occurred_at} is more than a day ahead")
     said = _statements(history)
-    if decision.validity == Validity.FALSE_POSITIVE:
+    if decision.challenged_cvss_vector is not None and history:
+        # D16, D17: a person confirms an evidenced proposal; never types or edits a vector
+        # (with no history this is the shape check; the decision service checks it again
+        # against the finding's history, where an empty one has nothing to countersign)
+        proposal = _proposal(said)
+        if (
+            proposal is None
+            or proposal.decision.challenged_cvss_vector != decision.challenged_cvss_vector
+        ):
+            raise ForbiddenError(
+                f"{actor.ref}: a person countersigns the finding's pending challenged vector "
+                "as proposed, never a vector of their own"
+            )
+    if decision.validity in REFUTED_VALIDITY:
         proven = any(s.strength == 0 and s.decision.validity == Validity.CONFIRMED for s in said)
         if proven and any(
-            s.human
-            and s.decision.validity == Validity.FALSE_POSITIVE
-            and s.decision.actor == actor.ref
+            s.human and s.decision.validity in REFUTED_VALIDITY and s.decision.actor == actor.ref
             for s in said
         ):
             raise ForbiddenError(
                 f"{actor.ref}: execution confirmed this finding; "
                 "a second verified human must concur"
             )
+
+
+def _proposal(said: Sequence[_Statement]) -> _Statement | None:
+    """The challenged vector the statements admitted: a machine's (triage, validation, fuzzing,
+    or core's re-application), strongest evidence first, latest within it. A person's vector
+    statement is only ever a countersign of one."""
+    machine = [
+        s for s in said if getattr(s.decision, "challenged_cvss_vector", None) and not s.human
+    ]
+    if not machine:
+        return None
+    strength = min(s.strength for s in machine)
+    return next(s for s in reversed(machine) if s.strength == strength)
+
+
+class DispositionChallenge(Model):
+    """A finding's admitted challenged vector (D13) as the fold reads it: the vector, the
+    decision holding it, and the vectors a person countersigned since it was proposed (D17).
+    Its score, band and whether it applies are `RatingPolicy`'s (D9)."""
+
+    vector: str
+    decision_id: UUID | None = None
+    countersigned: tuple[str, ...] = ()
+
+    @classmethod
+    def of(cls, said: Sequence[_Statement]) -> DispositionChallenge | None:
+        proposal = _proposal(said)
+        if proposal is None:
+            return None
+        signed = {
+            s.decision.challenged_cvss_vector
+            for s in said
+            if s.human
+            and getattr(s.decision, "challenged_cvss_vector", None)
+            and s.at >= proposal.at
+        }
+        return cls(
+            vector=proposal.decision.challenged_cvss_vector,
+            decision_id=proposal.decision.id,
+            countersigned=tuple(sorted(signed)),
+        )
 
 
 class Disposition(Model):
@@ -1132,13 +1338,15 @@ class Disposition(Model):
     awaiting_signoff: bool = False
     severity: Severity | None = None
     last_decision_at: datetime | None = None
+    # the fold's admitted challenged vector: rating input, served as the view's cvss.challenge
+    challenge: DispositionChallenge | None = Field(default=None, exclude=True)
 
     @classmethod
     def fold(
         cls,
         finding_id: UUID,
         decisions: Sequence[Any],
-        on_default_line: Mapping[UUID, bool] | None = None,
+        on_default_line: Mapping[UUID | None, bool] | None = None,
         *,
         normalize: Callable[[Any], Any] = normalize_decision,
     ) -> Disposition:
@@ -1148,32 +1356,38 @@ class Disposition(Model):
         `normalize`: how a decision's classifiers canonicalize — models by default, a
         census's narrow rows through the same crosswalk (`normalize_classifiers`)."""
         said = _statements(decisions, normalize)
-        fp, confirmed = Validity.FALSE_POSITIVE, Validity.CONFIRMED
+        confirmed = Validity.CONFIRMED
         valid = [s for s in said if s.decision.validity in _JUDGEMENTS["validity"]]
+        refuted = REFUTED_VALIDITY
         eligible = [
-            s for s in valid if s.decision.validity != fp or s.human or s.decision.auto_accept_tier
+            s
+            for s in valid
+            if s.decision.validity not in refuted or s.human or s.decision.auto_accept_tier
         ]
         chosen = _strongest(eligible, "validity")
         validity = chosen.decision.validity if chosen else None
         overridden = blocked = False
-        proof = _strongest([s for s in eligible if s.decision.validity != fp], "validity")
+        proof = _strongest([s for s in eligible if s.decision.validity not in refuted], "validity")
         if proof is not None and proof.strength == 0 and proof.decision.validity == confirmed:
-            human_fp = [s for s in valid if s.human and s.decision.validity == fp]
+            human_fp = [s for s in valid if s.human and s.decision.validity in refuted]
             overridden = any(s.at <= proof.at for s in human_fp)
             later = [s for s in human_fp if s.at > proof.at and s.strength == 0]
             if len({s.decision.actor for s in later}) >= 2:
-                validity, overridden = fp, False
+                # the latest refutation's own validity: false_positive or not_affected
+                # ties on occurrence time go to the later statement (history order)
+                latest = max(enumerate(later), key=lambda e: (e[1].at, e[0]))[1]
+                validity, overridden = latest.decision.validity, False
             else:
                 validity = confirmed
                 blocked = bool(later)
         seen = {s.decision.validity for s in valid}
-        conflict = {confirmed, fp} <= seen
+        conflict = confirmed in seen and bool(refuted & seen)
         awaiting = (
             any(
-                s.decision.validity == fp and not s.human and not s.decision.auto_accept_tier
+                s.decision.validity in refuted and not s.human and not s.decision.auto_accept_tier
                 for s in valid
             )
-            and validity != fp
+            and validity not in refuted
             and not any(s.human for s in valid)
             and not conflict
         )
@@ -1206,12 +1420,14 @@ class Disposition(Model):
             awaiting_signoff=awaiting,
             severity=rated.decision.severity if rated else None,
             last_decision_at=said[-1].at if said else None,
+            challenge=DispositionChallenge.of(said),
         )
 
     @classmethod
     def admit(
         cls, history: Sequence[Decision], decision: Decision, actor: Principal | None, now: datetime
     ) -> Disposition:
+        refuse_scored_twice(decision)
         if decision.assessment_id is None:
             _admit_statement(history, decision, actor, now)
         said = _statements(history)
@@ -1228,6 +1444,16 @@ class Disposition(Model):
                 and draft.strength > current.strength
             ):
                 raise ValidationError(f"weaker or ungraded evidence cannot override {field}")
+        if draft.decision.challenged_cvss_vector is not None and not draft.human:
+            current = _proposal(said)
+            if (
+                current is not None
+                and draft.decision.challenged_cvss_vector != current.decision.challenged_cvss_vector
+                and draft.strength > current.strength
+            ):
+                raise ValidationError(
+                    "weaker or ungraded evidence cannot override a challenged vector"
+                )
         return cls.fold(decision.finding_id, [*history, decision])
 
     def is_open(self) -> bool:
@@ -1249,6 +1475,82 @@ class SeverityBasis(StrEnum):
     SCANNER = "scanner"
     JUDGEMENT = "judgement"
     UNRATED = "unrated"
+    AUTHORITY = "authority"
+    # an applied challenged vector's band (D13): over an advisory's published Base vector,
+    # or a finding with no advisory's corrected Base vector
+    ENVIRONMENTAL = "environmental"
+    CORRECTED_BASE = "corrected_base"
+
+
+class CvssChallenge(Model):
+    """An admitted challenged vector as consumers render it (contracts `cvss_challenge`): the
+    calculator's score and band, whether it applies or awaits a countersign (D17), and what a
+    re-application dropped (D18)."""
+
+    vector: str
+    score: Decimal | None
+    severity: Severity
+    basis: SeverityBasis
+    status: Literal["applied", "awaiting_signoff"]
+    decision_id: UUID | None
+    dropped: tuple[DroppedMetric, ...] = ()
+
+    @pydantic.field_serializer("score", when_used="json")
+    def _score(self, value: Decimal | None) -> str | None:
+        return None if value is None else canonical_decimal(value)
+
+    @pydantic.field_serializer("dropped", when_used="json")
+    def _dropped(self, value: tuple[DroppedMetric, ...]) -> list[dict[str, str]]:
+        return [
+            {"metric": d.metric, "prior_value": d.prior_value, "reason": d.reason} for d in value
+        ]
+
+
+class FindingCvss(Model):
+    """A finding's CVSS as consumers render it: the occurrence's score and vector, the severity
+    the vector computes, which source won the effective severity, and every authority's say."""
+
+    score: Decimal | None
+    vector: str | None
+    severity: Severity | None
+    basis: SeverityBasis
+    authority_scores: tuple[CvssStatement, ...] = ()
+    selected: SelectedCvss | None = None
+    conflict: bool = False
+    challenge: CvssChallenge | None = None
+    # the score behind the effective severity, as `RatingPolicy.counted_score` decides
+    counted: Decimal | None = Field(default=None, exclude=True)
+
+    @property
+    def effective_score(self) -> Decimal | None:
+        """The score behind the effective severity: an applied challenge's, else the published
+        one. The SLA floor and the risk weight read it."""
+        return self.counted
+
+    @property
+    def published_score(self) -> Decimal | None:
+        """The score `effective_source` stated: the selected authority's, else the report's."""
+        return self.selected.score if self.selected is not None else self.score
+
+    @property
+    def effective_source(self) -> CvssSource | None:
+        """Who stated `published_score`; None exactly when it is None."""
+        if self.published_score is None:
+            return None
+        return self.selected.source if self.selected is not None else CvssSource.SCANNER
+
+    @pydantic.field_serializer("score", when_used="json")
+    def _score(self, value: Decimal | None) -> str | None:
+        # the same exact score from every backend: SQLite reads 0E-10 and 7.5000000000
+        return canonical_decimal(value)
+
+
+class FindingEvidence(Model):
+    """A code block the report quotes for a finding (`findings[].evidence[]`)."""
+
+    code: str
+    language: str | None = None
+    caption: str | None = None
 
 
 class FindingView(Model):
@@ -1256,15 +1558,45 @@ class FindingView(Model):
     occurrence: Occurrence | None = None
     disposition: Disposition | None = None
     effective_severity: Severity | None = None
+    cvss: FindingCvss | None = None
     sla_due: datetime | None = None
     # When the reporting assessments ran (the occurrence→assessment join, the
     # same clock the census reads for its SLA `first`): None only on a finding
     # no assessment has reported yet.
     first_reported_at: datetime | None = None
     last_reported_at: datetime | None = None
+    # The drawer's substance: the accepted claim's description, else the report's prose for
+    # the finding — None when neither states one (the finding row never carried it).
+    description: str | None = None
     locations: tuple[Location | ClaimLocation, ...] = ()
     cwes: tuple[str, ...] = ()
     labels: tuple[FindingLabel, ...] = ()
+    # The report row the finding's occurrence was recorded from: its quoted evidence and
+    # remediation text; empty when no report states the finding (an imported one, say).
+    evidence: tuple[FindingEvidence, ...] = ()
+    remediation: str | None = None
+
+    @property
+    def cvss_score(self) -> Decimal | None:
+        """The published score `cvss_source` stated; an applied challenge's own score is
+        `cvss.challenge.score`, never this."""
+        if self.cvss is not None:
+            return self.cvss.published_score
+        return self.occurrence.cvss_score if self.occurrence is not None else None
+
+    @property
+    def effective_cvss_score(self) -> Decimal | None:
+        """The score behind `effective_severity`: what the SLA floor and the risk weight read."""
+        if self.cvss is not None:
+            return self.cvss.effective_score
+        return self.occurrence.cvss_score if self.occurrence is not None else None
+
+    @property
+    def cvss_source(self) -> CvssSource | None:
+        """Who stated `cvss_score`; None exactly when it is None."""
+        if self.cvss is not None:
+            return self.cvss.effective_source
+        return CvssSource.SCANNER if self.cvss_score is not None else None
 
     def label(self, taxonomy: str) -> str | None:
         return next((fl.label for fl in self.labels if fl.taxonomy == taxonomy), None)
@@ -1274,13 +1606,16 @@ class FindingView(Model):
 
     def exposure(self) -> str:
         """The census classification a cross-repository worklist cuts by: false_positive
-        and hardening are validity states, closed is an affirmative resolution
-        (resolved or risk accepted), everything else is open — including a finding no
-        decision has touched and one judged not_affected. This is the worklist's own
+        (with not_affected, the other refutation, in the same refuted bucket) and hardening
+        are validity states, closed is an affirmative resolution (resolved or risk accepted),
+        everything else is open — including a finding no decision has touched. This is the
+        worklist's own
         vocabulary (narrower than `state`, which separates accepted from resolved and
         folds weaknesses into hardening); `FindingSetFilter.keeps` narrows by it."""
         if self.disposition is not None:
-            if self.disposition.validity == Validity.FALSE_POSITIVE:
+            if self.disposition.validity in REFUTED_VALIDITY:
+                # the worklist's refuted bucket, as SCI's coreExposureClass and the state
+                # fold group them; the validity itself stays distinct
                 return "false_positive"
             if self.disposition.validity == Validity.HARDENING:
                 return "hardening"
@@ -1292,8 +1627,13 @@ class FindingView(Model):
         return "open"
 
     def state(self) -> FindingState:
-        """Closed by validity, then by resolution; open splits off hardening (posture debt)."""
+        """The workflow state (`finding_state`): kind alone never decides."""
         return finding_state(self.finding.kind, self.disposition)
+
+    def is_not_affected(self) -> bool:
+        """Closed (state false_positive) as a real issue that does not apply here, not as a
+        wrong claim: counts that report false positives leave it out."""
+        return self.disposition is not None and self.disposition.validity == Validity.NOT_AFFECTED
 
 
 class FindingClock(Model):

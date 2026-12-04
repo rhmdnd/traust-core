@@ -83,6 +83,19 @@ def test_image_get_or_add_keeps_the_first_row_for_a_digest(seed: Seed) -> None:
     assert u.images.find_by_digest("sha256:img") == first
 
 
+def test_advisories_and_their_aliases_read_in_batches(seed: Seed) -> None:
+    u = seed.uow
+    cve, other = seed.advisory(identifier="CVE-2026-2000"), seed.advisory()
+    ghsa = seed.advisory(identifier="GHSA-bbbb", alias_of_id=cve.id)
+    go = seed.advisory(identifier="GO-2026-1", alias_of_id=other.id)
+    assert cve.id and other.id and ghsa.id
+    by_name = lambda rows: sorted(rows, key=lambda a: a.identifier)  # noqa: E731
+    assert by_name(u.advisories.list_by_ids([cve.id, ghsa.id])) == by_name([cve, ghsa])
+    assert u.advisories.list_by_ids([]) == []
+    assert by_name(u.advisories.list_aliases_of([cve.id, other.id])) == by_name([ghsa, go])
+    assert u.advisories.list_aliases_of([ghsa.id]) == []  # an alias has no aliases of its own
+
+
 def test_advisory_aliases_and_affected_packages(seed: Seed) -> None:
     u = seed.uow
     cve = seed.advisory(identifier="CVE-2026-1000")
@@ -194,3 +207,20 @@ def test_every_held_package_version_once(seed: Seed) -> None:
     assert sorted(seed.uow.dependencies.list_versions(), key=str) == sorted(
         [(lib.id, "1.0.0"), (lib.id, "1.1.0"), (other.id, "1.0.0")], key=str
     )
+
+
+def test_packages_in_sboms_batches_both_clauses(seed: Seed) -> None:
+    """A large advisory on a large fleet: both in_ clauses bind parameters, and every statement
+    stays under the bind budget (the 999-parameter floor SQLite documents)."""
+    u = seed.uow
+    first, second = seed.sbom(), seed.sbom()
+    held = [
+        seed.dependency(sbom=sbom, package=seed.package(), version="1.0.0")
+        for _ in range(300)
+        for sbom in (first, second)
+    ]
+    outside = seed.dependency(sbom=seed.sbom(), package=seed.package(), version="1.0.0")
+    u.commit()
+    packages = {d.package_id for d in held}
+    found = u.dependencies.list_for_packages_in_sboms(packages, {first.id, second.id})  # type: ignore[arg-type]
+    assert same_rows(found, [d for d in held if d is not outside])

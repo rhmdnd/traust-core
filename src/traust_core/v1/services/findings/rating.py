@@ -3,15 +3,26 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Protocol
 
 import pydantic
 
 from traust_core.v1.models.assessment import Threat
 from traust_core.v1.models.base import Model
-from traust_core.v1.models.cvss import severity_of
+from traust_core.v1.models.cvss import (
+    CvssScore,
+    CvssSource,
+    CvssStatement,
+    EffectiveCvss,
+    SelectedCvss,
+    severity_of,
+)
 from traust_core.v1.models.findings import (
     LIKELIHOOD_FACTORS,
+    CvssChallenge,
     Disposition,
+    DroppedMetric,
+    FindingCvss,
     Occurrence,
     RatingInputs,
     RiskLevel,
@@ -24,6 +35,8 @@ from traust_core.v1.models.vocabulary import (
     ScannerSeverity,
     Severity,
 )
+from traust_core.v1.services.findings import challenge as challenged
+from traust_core.v1.services.findings.cvss import conflicting
 
 _DEFAULT_RESOLVE_DAYS: Mapping[Severity, int | None] = {
     Severity.CRITICAL: 30,
@@ -125,11 +138,63 @@ class RatingConfig(Model):
 
 
 class SeverityLabel(Model):
-    """The severity a finding shows, and which source won it: the CVSS band a scored
-    occurrence computes, the scanner's word, or a judgement's re-rating."""
+    """The severity a finding shows, and which source won it: the selected authority's band,
+    the CVSS band a scored occurrence computes, the scanner's word, or a judgement's re-rating."""
 
     severity: Severity | None
     basis: SeverityBasis
+
+
+def rated_occurrence(reported: Sequence[Occurrence]) -> Occurrence | None:
+    """The occurrence a finding is rated from, `reported` in report order: the newest that
+    carries a CVSS vector or score, else the newest. A later occurrence with no CVSS (an impact
+    analysis's, filed under a report's exposure identity) never hides an earlier score, and
+    none is invented for it. The views, the census and the decision stamp all rate from this."""
+    scored = [o for o in reported if o.cvss_vector or o.cvss_score is not None]
+    return scored[-1] if scored else reported[-1] if reported else None
+
+
+def finding_cvss(
+    occurrence: Occurrence | None,
+    label: SeverityLabel,
+    picked: EffectiveCvss | None = None,
+    challenge: challenged.ChallengeState | None = None,
+) -> FindingCvss | None:
+    """The cvss block for a finding shown with `occurrence`: its score, vector and computed
+    severity, the label's basis, (`picked`) every authority's statement and the selected one,
+    and (`challenge`) its admitted challenged vector."""
+    if occurrence is None:
+        return None
+    authority = [s for s in picked.scores if s.source is not CvssSource.SCANNER] if picked else []
+    chosen = picked.chosen if picked is not None else None
+    return FindingCvss(
+        counted=RatingPolicy.counted_score(occurrence, chosen, challenge),
+        score=occurrence.cvss_score,
+        vector=occurrence.cvss_vector,
+        severity=severity_of(occurrence.cvss_vector),
+        basis=label.basis,
+        authority_scores=tuple(CvssStatement.of(s) for s in authority),
+        selected=None if chosen is None else SelectedCvss(**CvssStatement.of(chosen).model_dump()),
+        conflict=conflicting(authority),
+        challenge=None
+        if challenge is None
+        else CvssChallenge(
+            vector=challenge.vector,
+            score=challenge.score,
+            severity=challenge.severity,
+            basis=SeverityBasis(challenge.basis),
+            status=challenge.status,  # type: ignore[arg-type]
+            decision_id=challenge.decision_id,
+            dropped=challenge.dropped,
+        ),
+    )
+
+
+class Scored(Protocol):
+    """What `counted_score` reads of a report: an `Occurrence`, or a census row."""
+
+    @property
+    def cvss_score(self) -> Decimal | None: ...
 
 
 class RatingPolicy:
@@ -171,13 +236,81 @@ class RatingPolicy:
         )
 
     def severity_label(
-        self, occurrence: Occurrence | None, disposition: Disposition | None
+        self,
+        occurrence: Occurrence | None,
+        disposition: Disposition | None,
+        chosen: CvssScore | None = None,
+        *,
+        advisory: bool | None = None,
     ) -> SeverityLabel:
-        """The label and its provenance: the band the occurrence's vector computes, else a
+        """The label and its provenance: an applied challenged vector's band (D13, D17), else
+        the selected authority's band, else the band the occurrence's vector computes, else a
         judgement's re-rating, else the scanner's word — the score, never a word, is the
-        authority for what was scored; a recorded decision, not the report's first word,
-        corrects the rest (the remediation plan's step 7 tightens that correction to
-        evidence-backed decisions)."""
+        authority for what was scored. KEV and EPSS never enter it."""
+        state = self.challenge_state(occurrence, disposition, chosen, advisory=advisory)
+        if state is not None and state.applied:
+            return SeverityLabel(severity=state.severity, basis=SeverityBasis(state.basis))
+        return self._published(occurrence, disposition, chosen)
+
+    @staticmethod
+    def counted_score(
+        occurrence: Scored | None,
+        chosen: CvssScore | None,
+        challenge: challenged.ChallengeState | None = None,
+    ) -> Decimal | None:
+        """The score a finding counts at for its SLA floor and risk weight: an applied
+        challenge's (its severity's own score), else the selected statement's, else the
+        occurrence's."""
+        if challenge is not None and challenge.applied:
+            return challenge.score
+        if chosen is not None:
+            return chosen.score
+        return occurrence.cvss_score if occurrence is not None else None
+
+    def challenge_state(
+        self,
+        occurrence: Occurrence | None,
+        disposition: Disposition | None,
+        chosen: CvssScore | None = None,
+        dropped: Sequence[DroppedMetric] = (),
+        *,
+        advisory: bool | None = None,
+    ) -> challenged.ChallengeState | None:
+        """What the finding's admitted challenged vector does today: scored by the calculator,
+        re-applied on a changed published Base vector (D18), applied unless it lowers the band
+        it would replace without a person's countersign (D17). `dropped`: the metrics a recorded
+        re-application dropped, for display."""
+        if disposition is None or disposition.challenge is None:
+            return None
+        authority = (
+            chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
+        )
+        base = authority.vector if authority is not None else None
+        if base is None and occurrence is not None:
+            base = occurrence.cvss_vector
+        # an Environmental challenge is over an advisory's published Base vector: the
+        # authority's, else (no authority statement kept) the report's copy of it. `advisory`:
+        # whether the finding names one; unknown to a caller, an authority statement says so
+        environmental = authority is not None if advisory is None else advisory
+        return challenged.resolve(
+            disposition.challenge,
+            advisory=environmental,
+            base_vector=base,
+            published=self._published(occurrence, disposition, chosen).severity,
+            dropped=dropped,
+        )
+
+    def _published(
+        self,
+        occurrence: Occurrence | None,
+        disposition: Disposition | None,
+        chosen: CvssScore | None = None,
+    ) -> SeverityLabel:
+        if chosen is not None and chosen.source is not CvssSource.SCANNER:
+            # an authority's selected score sets it unless a severity decision stands (D20)
+            if disposition is not None and disposition.severity is not None:
+                return SeverityLabel(severity=disposition.severity, basis="judgement")
+            return SeverityLabel(severity=severity_of(chosen.vector), basis="authority")
         if occurrence is not None and (band := severity_of(occurrence.cvss_vector)) is not None:
             return SeverityLabel(severity=band, basis="computed")
         if disposition is not None and disposition.severity is not None:
@@ -187,10 +320,15 @@ class RatingPolicy:
         return SeverityLabel(severity=None, basis="unrated")
 
     def effective_severity(
-        self, occurrence: Occurrence | None, disposition: Disposition | None
+        self,
+        occurrence: Occurrence | None,
+        disposition: Disposition | None,
+        chosen: CvssScore | None = None,
+        *,
+        advisory: bool | None = None,
     ) -> Severity | None:
         """`severity_label`'s severity, without the provenance."""
-        return self.severity_label(occurrence, disposition).severity
+        return self.severity_label(occurrence, disposition, chosen, advisory=advisory).severity
 
     def sla_due(
         self, severity: Severity | None, opened_at: datetime, cvss_score: Decimal | None = None
@@ -204,10 +342,10 @@ class RatingPolicy:
         days = sla.resolve_days.get(severity)
         return None if days is None else opened_at + timedelta(days=days)
 
-    def risk_weight(self, occurrence: Occurrence | None, severity: Severity | None) -> float | None:
+    def risk_weight(self, cvss_score: Decimal | None, severity: Severity | None) -> float | None:
         """What a finding adds to a risk index: its CVSS score, else its band's midpoint."""
-        if occurrence is not None and occurrence.cvss_score is not None:
-            return float(occurrence.cvss_score)
+        if cvss_score is not None:
+            return float(cvss_score)
         return _BAND_MIDPOINT[severity] if severity is not None else None
 
     def threat_rating(self, threat: Threat) -> RiskRatingBand:

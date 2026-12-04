@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from datetime import datetime
+from heapq import merge
+from itertools import islice
 from typing import Protocol
 from uuid import UUID
 
@@ -33,9 +35,20 @@ ASSESSMENT = TableSpec(
         text_column("assessor"),
         text_column("assessor_version"),
         timestamp_column("occurred_at"),
+        text_column("target_purl", nullable=True),
     ),
     append_only=True,
 )
+
+
+def _oldest(a: Assessment) -> tuple[datetime, datetime, UUID | None]:
+    """`_many`'s (occurred_at, created_at, id) order, the key a batched merge keeps."""
+    return (a.occurred_at, a.created_at, a.id)
+
+
+def _newest(a: Assessment) -> tuple[datetime, UUID | None]:
+    """`_page`'s (occurred_at, id) order, the key a batched merge keeps."""
+    return (a.occurred_at, a.id)
 
 
 class AssessmentRepository(RecordRepository[Assessment], Protocol):
@@ -52,15 +65,22 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
         status: str | None = None,
         *,
         as_of: datetime | None = None,
+        target_purl: str | None = None,
     ) -> Assessment | None: ...
     def latest_for_refs(
         self,
         repository_ref_ids: Collection[UUID],
         kind: str | Collection[str],
         status: str | Collection[str],
+        *,
+        target_purl: str | None = None,
     ) -> Assessment | None: ...
     def latest_per_ref(
-        self, repository_ref_ids: Collection[UUID], kinds: Collection[str], status: str
+        self,
+        repository_ref_ids: Collection[UUID],
+        kinds: Collection[str],
+        status: str,
+        as_of: datetime | None = None,
     ) -> list[Assessment]: ...
     def latest_per_ref_and_kind(
         self,
@@ -83,6 +103,7 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
         kind: str | None = None,
         *,
         assessor_version: str | None = None,
+        until: datetime | None = None,
         read_budget: RecordBudget | None = None,
     ) -> list[Assessment]: ...
     def list_for_run_order(self, run_order_id: UUID) -> list[Assessment]: ...
@@ -101,6 +122,7 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
         repository_ref_ids: Collection[UUID] | None = None,
         kind: str | None = None,
         status: str | None = None,
+        target_purl: str | None = None,
         assessor_version: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -163,9 +185,11 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         status: str | None = None,
         *,
         as_of: datetime | None = None,
+        target_purl: str | None = None,
     ) -> Assessment | None:
         c = self.table.c
-        conditions = [c.repository_ref_id == repository_ref_id, c.kind == kind]
+        scope = c.target_purl.is_(None) if target_purl is None else c.target_purl == target_purl
+        conditions = [c.repository_ref_id == repository_ref_id, c.kind == kind, scope]
         if status is not None:
             conditions.append(c.status == status)
         if as_of is not None:
@@ -184,16 +208,20 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         repository_ref_ids: Collection[UUID],
         kind: str | Collection[str],
         status: str | Collection[str],
+        *,
+        target_purl: str | None = None,
     ) -> Assessment | None:
         if not repository_ref_ids:
             return None
         c = self.table.c
+        scope = c.target_purl.is_(None) if target_purl is None else c.target_purl == target_purl
         stmt = (
             self._select()
             .where(
                 c.repository_ref_id.in_(list(repository_ref_ids)),
                 c.kind.in_([kind] if isinstance(kind, str) else kind),
                 c.status.in_([status] if isinstance(status, str) else status),
+                scope,
             )
             .order_by(c.occurred_at.desc(), c.created_at.desc(), c.id.desc())
             .limit(1)
@@ -203,9 +231,14 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         return None if row is None else self._to_record(row)
 
     def latest_per_ref(
-        self, repository_ref_ids: Collection[UUID], kinds: Collection[str], status: str
+        self,
+        repository_ref_ids: Collection[UUID],
+        kinds: Collection[str],
+        status: str,
+        as_of: datetime | None = None,
     ) -> list[Assessment]:
-        """Each ref's latest assessment of any of `kinds` with `status`, in bounded batches."""
+        """Each ref's latest assessment of any of `kinds` with `status`, in bounded batches;
+        those after `as_of` are left out."""
         c = self.table.c
         newest = (c.occurred_at.desc(), c.created_at.desc(), c.id.desc())
         rank = sa.func.row_number().over(partition_by=c.repository_ref_id, order_by=newest)
@@ -214,7 +247,13 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
             ranked = (
                 self._select()
                 .add_columns(rank.label("rank"))
-                .where(c.repository_ref_id.in_(batch), c.kind.in_(list(kinds)), c.status == status)
+                .where(
+                    c.repository_ref_id.in_(batch),
+                    c.kind.in_(list(kinds)),
+                    c.status == status,
+                    c.target_purl.is_(None),
+                    *([] if as_of is None else [c.occurred_at <= as_of]),
+                )
                 .subquery()
             )
             stmt = sa.select(*(ranked.c[col.name] for col in c)).where(ranked.c.rank == 1)
@@ -278,7 +317,10 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         until: datetime | None,
     ) -> list[sa.ColumnElement[bool]]:
         c = self.table.c
-        conditions: list[sa.ColumnElement[bool]] = [c.repository_ref_id.in_(list(batch))]
+        conditions: list[sa.ColumnElement[bool]] = [
+            c.repository_ref_id.in_(list(batch)),
+            c.target_purl.is_(None),
+        ]
         if kinds is not None:
             conditions.append(c.kind.in_(list(kinds)))
         if status is not None:
@@ -326,6 +368,7 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         repository_ref_ids: Collection[UUID] | None = None,
         kind: str | None = None,
         status: str | None = None,
+        target_purl: str | None = None,
         assessor_version: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -333,8 +376,9 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         after: tuple[datetime, UUID] | None = None,
     ) -> list[Assessment]:
         """Newest first by occurred_at; `since` inclusive, `until` exclusive. One
-        ref (`repository_ref_id`) or a set of them (`repository_ref_ids` — the
-        batched shape, one query over the set); an empty set matches nothing."""
+        ref (`repository_ref_id`) or a set of them (`repository_ref_ids` — the batched
+        shape, one query per bind-limit batch merged back into one page, so a whole
+        scope's refs cannot exceed the bind limit); an empty set matches nothing."""
         c = self.table.c
         conditions = []
         if since is not None:
@@ -343,15 +387,32 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
             conditions.append(c.occurred_at < until)
         if repository_ref_id is not None:
             conditions.append(c.repository_ref_id == repository_ref_id)
-        if repository_ref_ids is not None:
-            conditions.append(c.repository_ref_id.in_(repository_ref_ids))
         if kind is not None:
             conditions.append(c.kind == kind)
         if status is not None:
             conditions.append(c.status == status)
+        if target_purl is not None:
+            conditions.append(c.target_purl == target_purl)
         if assessor_version is not None:
             conditions.append(c.assessor_version == assessor_version)
-        return self._page("search", *conditions, limit=limit, after=after, at="occurred_at")
+        if repository_ref_ids is None:
+            return self._page("search", *conditions, limit=limit, after=after, at="occurred_at")
+        refs = list(repository_ref_ids)
+        if not refs:
+            return []
+        # Each batch's own top `limit` after the cursor contains the merged page's rows.
+        pages = (
+            self._page(
+                f"search {len(batch)} refs",
+                *conditions,
+                c.repository_ref_id.in_(batch),
+                limit=limit,
+                after=after,
+                at="occurred_at",
+            )
+            for batch in self._batches(refs)
+        )
+        return list(islice(merge(*pages, key=_newest, reverse=True), limit))
 
     def feed_after(self, after: tuple[datetime, UUID] | None, limit: int) -> list[Assessment]:
         return self._page("feed", limit=limit, after=after, oldest_first=True)
@@ -362,17 +423,27 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         kind: str | None = None,
         *,
         assessor_version: str | None = None,
+        until: datetime | None = None,
         read_budget: RecordBudget | None = None,
     ) -> list[Assessment]:
+        """The refs' assessments (of `kind`, those after `until` left out), oldest first,
+        read in bind-limit batches so a whole scope's refs cannot exceed the bind limit."""
         c = self.table.c
-        where = [c.repository_ref_id.in_(repository_ref_ids)]
+        conditions = []
         if kind is not None:
-            where.append(c.kind == kind)
+            conditions.append(c.kind == kind)
         if assessor_version is not None:
-            where.append(c.assessor_version == assessor_version)
-        return self._many(
-            f"list {kind or 'all'} for {len(repository_ref_ids)} refs",
-            *where,
-            order_by=(c.occurred_at,),
-            read_budget=read_budget,
+            conditions.append(c.assessor_version == assessor_version)
+        if until is not None:
+            conditions.append(c.occurred_at <= until)
+        batches = (
+            self._many(
+                f"list {kind or 'all'} for {len(batch)} refs",
+                c.repository_ref_id.in_(batch),
+                *conditions,
+                order_by=(c.occurred_at,),
+                read_budget=read_budget,
+            )
+            for batch in self._batches(repository_ref_ids)
         )
+        return list(merge(*batches, key=_oldest))

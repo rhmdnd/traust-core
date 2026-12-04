@@ -8,6 +8,7 @@ import pytest
 from traust_core.v1.errors import ConfigError, ServiceError, ValidationError
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import (
+    DOCUMENT_BYTES,
     MAX_PAGES,
     ApiKey,
     FeedSource,
@@ -224,6 +225,7 @@ class _Http:
         self.answers = answers or {}
         self.sent: list[tuple[str, object]] = []
         self.headers: list[dict[str, str] | None] = []
+        self.limits: list[int | None] = []
 
     def _answer(self, url: str, body: object) -> bytes:
         self.sent.append((url, body))
@@ -238,8 +240,10 @@ class _Http:
         headers: dict[str, str] | None = None,
         *,
         secret_headers: dict[str, str] | None = None,
+        limit: int | None = None,
     ) -> bytes:
         self.headers.append(secret_headers)
+        self.limits.append(limit)
         return self._answer(url, None)
 
     def post_json(self, url: str, doc: object) -> bytes:
@@ -259,6 +263,7 @@ def source(
     probe: Probe | None = LOG4SHELL,
     http: _Http | None = None,
     api_key: ApiKey | None = None,
+    keyless: str | None = None,
 ) -> FeedSource:
     fetcher = http or _Http()
     return FeedSource(
@@ -272,6 +277,7 @@ def source(
         probe_http=fetcher,  # type: ignore[arg-type]
         clock=FixedClock(AT),
         api_key=api_key,
+        keyless=keyless,
     )
 
 
@@ -423,6 +429,44 @@ def test_a_refused_keyed_request_names_the_key() -> None:
     assert "correct its URL" in source(http=http).check().detail
 
 
+KEYLESS = "sent keyless because NVD_API_KEY is unset or empty"
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_a_keyless_refusal_of_a_keyed_source_reads_as_its_rate_limit(status: int) -> None:
+    refused = ServiceError(f"https://nvd.test/x: HTTP {status}", status=status)
+    http = _Http(
+        {
+            "https://nvd.test/cves?cveId=CVE-2021-44228": refused,
+            "https://nvd.test/cves?cveId=CVE-2026-0001": refused,
+        }
+    )
+    nvd = source(http=http, keyless=KEYLESS)
+    with pytest.raises(ServiceError, match="keyless rate limit") as raised:
+        nvd.document("CVE-2026-0001")
+    assert raised.value.status == status and "NVD_API_KEY is unset" in str(raised.value)
+    readiness = nvd.check()
+    assert not readiness.ready and readiness.detail.count("keyless rate limit") == 1
+    assert "cveId" not in readiness.detail and "nvd.test" in readiness.detail  # host, never URL
+    assert http.headers == [None, None]  # still sent, keyless
+
+
+def test_a_keyless_source_says_nothing_of_rate_limits_for_other_errors() -> None:
+    missing = ServiceError("https://nvd.test/x: HTTP 404", status=404)
+    http = _Http({"https://nvd.test/cves?cveId=CVE-2026-0001": missing})
+    with pytest.raises(ServiceError) as raised:
+        source(http=http, keyless=KEYLESS).document("CVE-2026-0001")
+    assert "rate limit" not in str(raised.value)
+
+
+def test_a_keyed_source_ignores_a_keyless_reason() -> None:
+    refused = ServiceError("https://nvd.test/x: HTTP 403", status=403)
+    http = _Http({"https://nvd.test/cves?cveId=CVE-2026-0001": refused})
+    with pytest.raises(ServiceError, match=r"feeds\.api_keys\.nvd") as raised:
+        source(http=http, api_key=NVD_KEY, keyless=KEYLESS).document("CVE-2026-0001")
+    assert "keyless" not in str(raised.value)
+
+
 def test_a_post_source_cannot_hold_a_key() -> None:
     with pytest.raises(ConfigError, match="GET source only"):
         source(post=True, api_key=NVD_KEY)
@@ -511,3 +555,29 @@ def test_a_key_checks_its_own_header_and_value(
 
 def test_parse_gives_a_key_that_sends_its_header() -> None:
     assert ApiKey.parse("apiKey", SECRET).headers() == {"apiKey": SECRET}
+
+
+def test_a_document_is_read_under_its_sources_cap_and_a_probe_without_one() -> None:
+    http = _Http()
+    capped = FeedSource(
+        "nvd", "https://nvd.test/", template="https://nvd.test/cves?cveId={ident_upper}",
+        ident="cve", post=False, probe=LOG4SHELL, http=http,  # type: ignore[arg-type]
+        probe_http=http,  # type: ignore[arg-type]
+        clock=FixedClock(AT), max_bytes=1024,
+    )  # fmt: skip
+    capped.document("CVE-2021-44228")
+    capped.check()
+    source(http=(default := _Http())).document("CVE-2021-44228")
+    assert http.limits == [1024, None] and default.limits == [DOCUMENT_BYTES]
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_a_document_cap_below_one_byte_is_a_config_error(cap: int) -> None:
+    http = _Http()
+    with pytest.raises(ConfigError, match="nvd: a document size cap is at least one byte"):
+        FeedSource(
+            "nvd", "https://nvd.test/", template="https://nvd.test/cves?cveId={ident_upper}",
+            ident="cve", post=False, probe=None, http=http,  # type: ignore[arg-type]
+            probe_http=http,  # type: ignore[arg-type]
+            clock=FixedClock(AT), max_bytes=cap,
+        )  # fmt: skip

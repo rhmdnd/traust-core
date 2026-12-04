@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from typing import Any
 
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.artifacts import ArtifactDocument, TriageArtifact
@@ -29,7 +30,7 @@ def _is_not_citation(link: str) -> bool:
     return bool(re.search(r"(?:^|[/\s])n/a(?:$|[/\s])", lower))
 
 
-_DISMISSALS = {"false_positive", "hardening"}
+_DISMISSALS = {"false_positive", "not_affected", "hardening"}
 
 
 class VerdictCitations:
@@ -63,7 +64,10 @@ class VerdictCitations:
             )
             for f in subject.findings
             if f.verdict != "duplicate"
-            for path, line, origin in citations(f.first_links, f.rationale)
+            for path, line, origin in [
+                *citations(f.first_links, f.rationale),
+                *challenge_citations(f.challenged_vector),
+            ]
             if (defect := _defect(context.files, path, line))
         ]
 
@@ -82,7 +86,31 @@ def citations(links: tuple[str, ...], rationale: str | None) -> list[tuple[str, 
     return [c for c in found() if c[:2] not in seen and not seen.add(c[:2])]
 
 
-def _defect(files: CitationFiles, path: str, line: int) -> str | None:
+# a challenged metric's citation is a structured field, not prose: any path, extensionless
+# files (Makefile:12) included
+EVIDENCE_CITATION = re.compile(r"([\w.\-]+(?:/[\w.\-]+)*):(\d{1,6})(?:-\d{1,6})?")
+
+
+def challenge_citations(challenged: Any) -> list[tuple[str, int | None, str]]:
+    """(path, line, where) each changed metric of a challenged vector cites (D10, D13): a
+    citation that doesn't resolve refuses the whole verdict's lint, so the proposal isn't
+    admitted. One that doesn't parse has no line, and is a defect."""
+    if challenged is None:
+        return []
+    found = []
+    for metric in challenged.metrics:
+        for evidence in metric.evidence:
+            if evidence.kind != "citation":
+                continue
+            where = f"challenged_vector.{metric.metric}"
+            m = EVIDENCE_CITATION.fullmatch(evidence.citation or "")
+            found.append((m[1], int(m[2]), where) if m else (evidence.citation or "", None, where))
+    return found
+
+
+def _defect(files: CitationFiles, path: str, line: int | None) -> str | None:
+    if line is None:
+        return f"{path!r}: not a path:line citation"
     matches = files.matches(path)
     if not matches:
         return f"{path}:{line}: file not found under the checkout"
