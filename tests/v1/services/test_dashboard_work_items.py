@@ -90,28 +90,36 @@ def _folded(engine: Engine, home: Path, repository_ids: list[UUID]) -> Counter[s
     )
 
 
-def test_the_status_counts_match_the_fold(seeded, tmp_path: Path) -> None:
+def test_the_status_counts_match_the_fold(
+    seeded: tuple[Engine, dict[str, UUID]], tmp_path: Path
+) -> None:
     engine, repos = seeded
     got = _query(engine, tuple(repos[name] for name in GRANT), group_by=("status",))
     expected = _folded(engine, tmp_path, [repos[name] for name in GRANT])
     assert got == {(status,): float(count) for status, count in expected.items()}
 
 
-def test_every_status_and_tied_pair_counts_as_stated(seeded) -> None:
+def test_every_status_and_tied_pair_counts_as_stated(
+    seeded: tuple[Engine, dict[str, UUID]],
+) -> None:
     engine, repos = seeded
     got = _query(engine, tuple(repos[name] for name in GRANT), group_by=("status",))
     expected = Counter(status for repo, _, status in ITEMS if repo in GRANT)
     assert got == {(status,): float(count) for status, count in expected.items()}
 
 
-def test_nothing_outside_the_grant_contributes(seeded) -> None:
+def test_nothing_outside_the_grant_contributes(
+    seeded: tuple[Engine, dict[str, UUID]],
+) -> None:
     engine, repos = seeded
     got = _query(engine, tuple(repos[name] for name in GRANT), group_by=("repository",))
     assert {key[0] for key in got} == {str(repos[name]) for name in GRANT}
     assert sum(got.values()) == sum(1 for repo, _, _ in ITEMS if repo in GRANT)
 
 
-def test_the_subject_refuses_what_it_does_not_serve(seeded) -> None:
+def test_the_subject_refuses_what_it_does_not_serve(
+    seeded: tuple[Engine, dict[str, UUID]],
+) -> None:
     engine, repos = seeded
     granted = tuple(repos[name] for name in GRANT)
     with pytest.raises(ValidationError, match="does not group by"):
@@ -178,3 +186,9 @@ def test_a_tie_at_one_moment_breaks_on_the_decision_id_as_the_fold_does(
 def test_the_step_ordinal_covers_every_status() -> None:
     sql = _facts_sql(Subject.WORK_ITEMS, products=False)
     assert all(f"WHEN '{status}'" in sql for status in RemediationStatus)
+
+
+def test_the_grant_constrains_the_ranked_decisions() -> None:
+    sql = _facts_sql(Subject.WORK_ITEMS, products=False, scoped=True)
+    ranked = sql[sql.index("FROM decision") : sql.index(") said")]
+    assert "srr.repository_id IN" in ranked

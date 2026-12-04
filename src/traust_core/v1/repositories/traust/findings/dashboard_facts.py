@@ -70,9 +70,15 @@ _WORK_ITEM_SOURCE = f"""FROM assessment a
                 ORDER BY {_STEP_CASE} DESC, occurred_at, created_at, id
             ) AS rn
         FROM decision d
-        WHERE d.reason IN ({_REASONS})
+        WHERE d.reason IN ({_REASONS}){{scope}}
     ) said ON said.assessment_id = a.id AND said.rn = 1
     WHERE a.kind = 'remediation'"""
+# the grant reaches the ranked decisions: neither engine pushes a predicate through the window
+_WORK_ITEM_SCOPE = """ AND d.assessment_id IN (
+        SELECT s.id FROM assessment s
+        JOIN repository_ref srr ON srr.id = s.repository_ref_id
+        WHERE srr.repository_id IN :work_item_repository_ids
+    )"""
 
 _REPOSITORY_SELECT = """
     SELECT r.id, r.id AS repository_id
@@ -98,6 +104,8 @@ def _facts_sql(subject: Subject, products: bool, scoped: bool = False) -> str:
     it (the caller binds the same repository ids)."""
     select = _SELECTS[subject]
     source = _SOURCES[subject]
+    if subject is Subject.WORK_ITEMS:
+        source = source.format(scope=_WORK_ITEM_SCOPE if scoped else "")
     if products:
         select += ",\n            estate.product AS product"
         source += _ESTATE_JOIN.format(scope=_ESTATE_SCOPE if scoped else "")
@@ -135,6 +143,8 @@ class SqlDashboardFacts:
         if scoped:
             conditions.append("repository_id IN :repository_ids")
             binds["repository_ids"] = [str(identifier) for identifier in repository_ids]
+            if subject is Subject.WORK_ITEMS:
+                binds["work_item_repository_ids"] = list(binds["repository_ids"])
             if products:
                 binds["estate_repository_ids"] = list(binds["repository_ids"])
         for index, (column, values) in enumerate(predicates):

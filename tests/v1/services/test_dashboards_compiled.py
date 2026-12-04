@@ -141,8 +141,9 @@ def _clause(query: DashboardQuery, sql: str) -> str:
     products = Dimension.PRODUCT in (*query.group_by, *query.where)
     scoped = bool(query.repository_ids or query.product_ids or query.team_ids)
     facts = _facts_sql(query.subject, products, scoped)
-    assert sql.startswith(facts)
-    return sql[len(facts) :]
+    written = re.sub(r"\(?__\[POSTCOMPILE_([A-Za-z0-9_]+)\]\)?", r":\1", sql)
+    assert written.startswith(facts)
+    return written[len(facts) :]
 
 
 def _catalog_tokens(dialect: str) -> set[str]:
@@ -175,7 +176,7 @@ def test_every_identifier_in_the_compiled_statement_comes_from_the_catalog(
     allowed = _catalog_tokens(dialect) | _STRUCTURE
     for query in _adversarial():
         sql = _compiled(query, dialect)
-        clause = re.sub(r"__\[POSTCOMPILE_[A-Za-z0-9_]*\]", " ", _clause(query, sql))
+        clause = re.sub(r":[A-Za-z_][A-Za-z0-9_]*", " ", _clause(query, sql))
         used = {token.lower() for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", clause)}
         unexplained = {token for token in used if token not in allowed}
         assert not unexplained, f"identifiers not in the catalog: {unexplained}"
