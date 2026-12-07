@@ -28,6 +28,7 @@ from traust_core.v1.models.operations import (
     OrderSortOrder,
     RunOrder,
 )
+from traust_core.v1.models.vocabulary import ScannerSeverity
 from traust_core.v1.repositories import traust_ledger, traust_ops
 from traust_core.v1.repositories.sql import SqlRepository
 from traust_core.v1.repositories.tables import (
@@ -251,7 +252,8 @@ class CensusReads(SqlRepository):
         self, repository_ids: Collection[UUID], until: datetime | None = None
     ) -> list[tuple[UUID, str | None, str | None, Decimal | None, datetime]]:
         """Each of the repositories' findings' rated occurrence's (severity, cvss_vector,
-        cvss_score) — the newest carrying a CVSS vector or score, else the newest — in the
+        cvss_score) — the newest carrying a CVSS vector or score, else the newest stating a
+        severity, else the newest — in the
         report order the views fold (the reporting assessment's time, then the occurrence's
         own), with its first report's assessment time — the clock
         an SLA reads — reports after `until` left out: one windowed read, never an
@@ -269,6 +271,7 @@ class CensusReads(SqlRepository):
                         order_by=(
                             # rated as the views rate (`rated_occurrence`): the newest
                             # occurrence carrying a CVSS vector or score, else the newest
+                            # stating a severity, else the newest
                             sa.case(
                                 (
                                     sa.or_(
@@ -276,7 +279,8 @@ class CensusReads(SqlRepository):
                                     ),
                                     0,
                                 ),
-                                else_=1,
+                                (o.c.severity != ScannerSeverity.UNRATED.value, 1),
+                                else_=2,
                             ),
                             a.c.occurred_at.desc(),
                             o.c.created_at.desc(),

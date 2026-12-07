@@ -451,15 +451,13 @@ def audited(context: Context, ref: UUID) -> UUID:
     return found
 
 
-def challenging(label: str, finding_id: UUID) -> dict[str, Any]:
+def challenging(label: str, finding_id: UUID, *keep: str) -> dict[str, Any]:
     """A crasher confirming `finding_id`, its vector challenged on its own reproducer, stating
     no severity proposal and no CVSS of its own."""
     sha = CRASHER["reproducer"]["sha256"]
     return crasher(
         label,
-        "severity_proposal",
-        "cvss",
-        "location",
+        *(f for f in ("severity_proposal", "cvss", "location") if f not in keep),
         finding_id=str(finding_id),
         challenged_vector={
             "vector": RAISED,
@@ -501,8 +499,10 @@ def test_the_view_serves_no_severity_for_a_crash_that_proposed_none(
     finding_id = audited(context, ref)
     record(
         context,
+        # the unproposed crash comes first in the report and by id, so only the severity key
+        # can rank it last
         report(
-            challenging("C-9", finding_id),
+            challenging("C-1", finding_id),
             crasher("C-2", "cvss", severity_proposal="low"),
         ),
         ref,
@@ -511,10 +511,56 @@ def test_the_view_serves_no_severity_for_a_crash_that_proposed_none(
 
     model = view(context)
     rows = {c.crasher: c for c in model.crashers}
-    assert (rows["C-9"].severity, rows["C-9"].confirms_finding_id) == (None, finding_id)
+    assert (rows["C-1"].severity, rows["C-1"].confirms_finding_id) == (None, finding_id)
     # equal (no) CVSS: none proposed after any proposed severity
-    assert [c.crasher for c in model.crashers] == ["C-2", "C-9"]
+    assert [c.crasher for c in model.crashers] == ["C-2", "C-1"]
     md = MarkdownRenderer().render(
         context.services().insight.report(ViewName.VALIDATION_FUZZ, ViewFilter())
     )
-    assert f"| index_out_of_range | - | - | CWE-129 | {finding_id} |" in md.decode()
+    assert f"| index_out_of_range | — | - | CWE-129 | {finding_id} |" in md.decode()
+
+
+def census_row(context: Context, ref: UUID, finding_id: UUID) -> Any:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository_id = uow.repository_refs.get(ref).repository_id
+    rows: dict[UUID, Any] = {}
+    context.services().findings.census(
+        [repository_id], lambda batch: rows.update({r.finding_id: r for r in batch})
+    )
+    return rows[finding_id]
+
+
+def test_an_unproposed_crash_never_hides_an_earlier_stated_severity(
+    context: Context, ref: UUID
+) -> None:
+    """A finding rated `high` with no CVSS: a crash confirming it with no proposal leaves its
+    severity and deadline, and the challenge is declined (nothing to challenge)."""
+    first = record(context, report(crasher("C-1", "cvss", severity_proposal="high")), ref)
+    [finding_id] = occurrences(context, first)
+    before = context.services().findings.get(finding_id)
+    record(context, report(challenging("C-9", finding_id)), ref, WHEN + timedelta(1))
+
+    after = context.services().findings.get(finding_id)
+    assert after.cvss is None or after.cvss.challenge is None
+    assert (after.effective_severity, after.sla_due) == ("high", before.sla_due)
+    assert after.sla_due is not None
+    row = census_row(context, ref, finding_id)
+    assert (row.severity, row.sla_due) == ("high", before.sla_due)
+
+
+@pytest.mark.parametrize("unproposed_first", [True, False])
+def test_crashes_of_one_run_on_one_finding_keep_the_severity_one_states(
+    context: Context, ref: UUID, unproposed_first: bool
+) -> None:
+    """One occurrence per finding and run: it carries the severity a crasher states, whichever
+    order the report lists them in."""
+    finding_id = audited(context, ref)
+    stated = challenging("C-2", finding_id, "severity_proposal")
+    del stated["challenged_vector"]
+    pair = [challenging("C-1", finding_id), {**stated, "severity_proposal": "low"}]
+    listed = pair if unproposed_first else pair[::-1]
+    run = record(context, report(*listed), ref, WHEN + timedelta(1))
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        occurrence = uow.occurrences.find(finding_id, run.id)  # type: ignore[arg-type]
+    assert occurrence is not None and occurrence.severity == "low"

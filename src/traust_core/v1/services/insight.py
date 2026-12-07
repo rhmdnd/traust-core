@@ -3650,7 +3650,7 @@ class ValidationFuzzView:
                             c.harness,
                             f"{c.crasher}: {c.title}",
                             c.crash_class,
-                            c.severity or "-",
+                            c.severity or "—",  # none proposed: unknown, never a band
                             "-" if c.cvss is None else str(c.cvss),
                             ", ".join(c.cwes) or "-",
                             "-" if c.confirms_finding_id is None else str(c.confirms_finding_id),
