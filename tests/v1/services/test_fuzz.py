@@ -428,3 +428,93 @@ def test_a_campaign_outside_its_contract_is_refused_by_the_build(
     with pytest.raises(ViewContractError) as error:
         view(context)
     assert "validation/0/findings" in {issue.path for issue in error.value.issues}
+
+
+# --- a crash beside a challenged vector proposes no severity (contracts #209) -----------
+
+
+AUDITED = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"  # 8.1 high, the audit's finding
+RAISED = AUDITED.replace("PR:L", "PR:N")  # 9.1 critical: the crash needs no privilege
+
+
+def audited(context: Context, ref: UUID) -> UUID:
+    """The audit finding the crash confirms: the one reported at `AUDITED`."""
+    saved = recording.record(
+        context, recording.authored_report(), ref, AssessmentKind.SECURE_CODE_CANONICAL
+    )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [found] = [
+            o.finding_id
+            for o in uow.occurrences.list_for_assessment(saved.id)  # type: ignore[arg-type]
+            if o.cvss_vector == AUDITED
+        ]
+    return found
+
+
+def challenging(label: str, finding_id: UUID) -> dict[str, Any]:
+    """A crasher confirming `finding_id`, its vector challenged on its own reproducer, stating
+    no severity proposal and no CVSS of its own."""
+    sha = CRASHER["reproducer"]["sha256"]
+    return crasher(
+        label,
+        "severity_proposal",
+        "cvss",
+        "location",
+        finding_id=str(finding_id),
+        challenged_vector={
+            "vector": RAISED,
+            "metrics": [
+                {
+                    "metric": "PR",
+                    "value": "N",
+                    "rationale": "the reproducer reaches the parser with no credential",
+                    "evidence": [{"kind": "fuzz_reproducer", "crasher": label, "sha256": sha}],
+                }
+            ],
+        },
+    )
+
+
+def test_a_crash_challenging_its_finding_needs_no_severity_proposal(
+    context: Context, ref: UUID
+) -> None:
+    finding_id = audited(context, ref)
+    later = record(context, report(challenging("C-9", finding_id)), ref, WHEN + timedelta(1))
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        occurrence = uow.occurrences.find(finding_id, later.id)  # type: ignore[arg-type]
+    assert occurrence is not None and occurrence.severity == "unrated"
+    [confirmed] = decisions_on(context, finding_id)
+    assert (confirmed.validity, confirmed.challenged_cvss_vector) == (Validity.CONFIRMED, RAISED)
+    challenge = context.services().findings.get(finding_id).cvss.challenge  # type: ignore[union-attr]
+    assert challenge is not None
+    assert (challenge.vector, challenge.severity, challenge.status) == (
+        RAISED,
+        "critical",
+        "applied",
+    )
+
+
+def test_the_view_serves_no_severity_for_a_crash_that_proposed_none(
+    context: Context, ref: UUID
+) -> None:
+    finding_id = audited(context, ref)
+    record(
+        context,
+        report(
+            challenging("C-9", finding_id),
+            crasher("C-2", "cvss", severity_proposal="low"),
+        ),
+        ref,
+        WHEN + timedelta(1),
+    )
+
+    model = view(context)
+    rows = {c.crasher: c for c in model.crashers}
+    assert (rows["C-9"].severity, rows["C-9"].confirms_finding_id) == (None, finding_id)
+    # equal (no) CVSS: none proposed after any proposed severity
+    assert [c.crasher for c in model.crashers] == ["C-2", "C-9"]
+    md = MarkdownRenderer().render(
+        context.services().insight.report(ViewName.VALIDATION_FUZZ, ViewFilter())
+    )
+    assert f"| index_out_of_range | - | - | CWE-129 | {finding_id} |" in md.decode()
