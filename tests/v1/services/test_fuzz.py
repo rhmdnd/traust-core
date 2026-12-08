@@ -26,7 +26,7 @@ from traust_core.v1.errors import (
 from traust_core.v1.models.artifacts import FuzzReportArtifact, IsolationReviewArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentKind
 from traust_core.v1.models.common import Provenance
-from traust_core.v1.models.findings import AssessedJudgment, Decision
+from traust_core.v1.models.findings import AssessedJudgment, Decision, FindingCandidate
 from traust_core.v1.models.insight import ValidationFuzz, ViewFilter, ViewName
 from traust_core.v1.models.operations import RunOrder, WorkerId
 from traust_core.v1.models.validation import ValidationRollup
@@ -520,47 +520,64 @@ def test_the_view_serves_no_severity_for_a_crash_that_proposed_none(
     assert f"| index_out_of_range | — | - | CWE-129 | {finding_id} |" in md.decode()
 
 
-def census_row(context: Context, ref: UUID, finding_id: UUID) -> Any:
-    with SqlTraustUnitOfWork(context.database) as uow:
-        repository_id = uow.repository_refs.get(ref).repository_id
-    rows: dict[UUID, Any] = {}
-    context.services().findings.census(
-        [repository_id], lambda batch: rows.update({r.finding_id: r for r in batch})
-    )
-    return rows[finding_id]
-
-
-def test_an_unproposed_crash_never_hides_an_earlier_stated_severity(
+def test_a_crash_proposing_no_severity_needs_a_scored_finding_to_challenge(
     context: Context, ref: UUID
 ) -> None:
-    """A finding rated `high` with no CVSS: a crash confirming it with no proposal leaves its
-    severity and deadline, and the challenge is declined (nothing to challenge)."""
+    """A finding rated `high` by a severity word alone has no vector a challenge can be admitted
+    against: a crash that proposes no severity is refused there, before anything is written, so
+    no unrated report replaces the finding's severity or deadline."""
     first = record(context, report(crasher("C-1", "cvss", severity_proposal="high")), ref)
     [finding_id] = occurrences(context, first)
     before = context.services().findings.get(finding_id)
-    record(context, report(challenging("C-9", finding_id)), ref, WHEN + timedelta(1))
 
+    with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
+        record(context, report(challenging("C-9", finding_id)), ref, WHEN + timedelta(1))
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert [a.id for a in uow.assessments.list_for_ref(ref)] == [first.id]
     after = context.services().findings.get(finding_id)
-    assert after.cvss is None or after.cvss.challenge is None
     assert (after.effective_severity, after.sla_due) == ("high", before.sla_due)
-    assert after.sla_due is not None
-    row = census_row(context, ref, finding_id)
-    assert (row.severity, row.sla_due) == ("high", before.sla_due)
+    assert [d.assessment_id for d in decisions_on(context, finding_id)] == [first.id]
 
 
 @pytest.mark.parametrize("unproposed_first", [True, False])
+@pytest.mark.parametrize("spelling", [str, lambda u: str(u).upper()])
 def test_crashes_of_one_run_on_one_finding_keep_the_severity_one_states(
-    context: Context, ref: UUID, unproposed_first: bool
+    context: Context, ref: UUID, unproposed_first: bool, spelling: Any
 ) -> None:
     """One occurrence per finding and run: it carries the severity a crasher states, whichever
-    order the report lists them in."""
+    order the report lists them in and however the stating one names the finding."""
     finding_id = audited(context, ref)
-    stated = challenging("C-2", finding_id, "severity_proposal")
+    stated = {
+        **challenging("C-2", finding_id, "severity_proposal"),
+        "finding_id": spelling(finding_id),
+        "severity_proposal": "low",
+    }
     del stated["challenged_vector"]
-    pair = [challenging("C-1", finding_id), {**stated, "severity_proposal": "low"}]
+    pair = [challenging("C-1", finding_id), stated]
     listed = pair if unproposed_first else pair[::-1]
     run = record(context, report(*listed), ref, WHEN + timedelta(1))
 
     with SqlTraustUnitOfWork(context.database) as uow:
         occurrence = uow.occurrences.find(finding_id, run.id)  # type: ignore[arg-type]
     assert occurrence is not None and occurrence.severity == "low"
+
+
+def test_crashers_stating_a_severity_are_taken_in_first() -> None:
+    """However later crashers land on a finding (its id in any spelling, or a fingerprint
+    match), the one that writes the run's occurrence states a severity when any of them does:
+    the intake order puts stated proposals first, the report's order kept within each."""
+    finding_id = uuid4()
+    doc = report(
+        challenging("C-1", finding_id),
+        crasher("C-2", severity_proposal="low"),
+        challenging("C-3", finding_id),
+        crasher("C-4", severity_proposal="high"),
+    )
+    taken = FindingCandidate.of_fuzz(doc.crashers, uuid4())
+    assert [(str(c.label), c.reported_severity) for c in taken] == [
+        ("C-2", "low"),
+        ("C-4", "high"),
+        ("C-1", "unrated"),
+        ("C-3", "unrated"),
+    ]

@@ -804,6 +804,34 @@ class FindingDecisions:
         )
         return triage, artifact, True
 
+    def _challenged_base(self, uow: TraustUnitOfWork, finding: Finding) -> str | None:
+        """The vector a challenge to `finding` is judged against: the selected authority's for
+        an advisory-backed finding, else the finding's own reported vector (D13)."""
+        assert finding.id is not None
+        occurrence, chosen = state_history.published(
+            uow, finding.id, finding.advisory_id, self._cvss
+        )
+        authority = (
+            chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
+        )
+        current = authority.vector if authority is not None else None
+        if current is None and occurrence is not None:
+            current = occurrence.cvss_vector
+        return current
+
+    def require_challengeable(self, finding_ids: Collection[UUID]) -> None:
+        """`ValidationError` unless each finding has a CVSS vector a challenge can be admitted
+        against: a fuzz crash that proposes no severity stands only beside an admissible
+        challenge (contracts fuzz-report), so its unrated report never meets a finding rated by
+        a severity word alone. An unknown finding is the recording's own refusal, not this."""
+        with self._uow as uow:
+            for finding in uow.findings.list_by_ids(sorted(finding_ids, key=str)):
+                if challenged.Vector.parse(self._challenged_base(uow, finding)) is None:
+                    raise ValidationError(
+                        f"finding {finding.id} has no CVSS vector to challenge: a crash that "
+                        "proposes no severity must challenge a scored finding"
+                    )
+
     def _challenge(
         self,
         uow: TraustUnitOfWork,
@@ -839,15 +867,7 @@ class FindingDecisions:
                         )
                         return None
                     return held.challenged_cvss_vector
-        occurrence, chosen = state_history.published(
-            uow, finding.id, finding.advisory_id, self._cvss
-        )
-        authority = (
-            chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
-        )
-        current = authority.vector if authority is not None else None
-        if current is None and occurrence is not None:
-            current = occurrence.cvss_vector
+        current = self._challenged_base(uow, finding)
         try:
             vector = challenged.admit(
                 proposal,

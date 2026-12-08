@@ -768,8 +768,13 @@ class AssessmentService:
         artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
         candidates: Sequence[FindingCandidate],
     ) -> Assessment:
-        """`_record_findings`, and each crasher's reproducing input confirms its finding (E0)."""
+        """`_record_findings`, and each crasher's reproducing input confirms its finding (E0).
+        A crasher proposing no severity is refused, before anything is written, unless its
+        finding has a vector its challenge can be admitted against."""
         assert self._decisions is not None
+        self._decisions.require_challengeable(
+            {UUID(c.finding_id) for c in doc.crashers if not c.severity_proposal and c.finding_id}
+        )
         with self._uow.write() as uow:
             recorded, report, taken = self._record_findings(doc, assessment, artifact, candidates)
             assert report.id is not None
