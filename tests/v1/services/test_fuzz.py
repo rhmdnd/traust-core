@@ -863,3 +863,30 @@ def test_a_replay_keeps_every_statement_the_run_holds_however_they_are_read(
         )
         assert {d.id: d.challenged_cvss_vector for d in kept} == held
         assert {d.id for d in decisions_on(context, finding_id)} == set(held)  # none appended
+
+
+def test_a_first_recording_reads_each_finding_history_once(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recording a run's confirmations reads each finding's decision history once: the replay
+    check, the new statement's dedupe and its stamp share that read."""
+    finding_id = audited(context, ref)
+    reads: list[UUID] = []
+    listed = SqlDecisionRepository.list_for_finding
+
+    def counted(self: SqlDecisionRepository, f: UUID) -> list[Decision]:
+        reads.append(f)
+        return listed(self, f)
+
+    reproduced = FindingDecisions.record_reproduced
+
+    def watched(self: FindingDecisions, *args: Any, **kwargs: Any) -> list[Decision]:
+        monkeypatch.setattr(SqlDecisionRepository, "list_for_finding", counted)
+        try:
+            return reproduced(self, *args, **kwargs)
+        finally:
+            monkeypatch.setattr(SqlDecisionRepository, "list_for_finding", listed)
+
+    monkeypatch.setattr(FindingDecisions, "record_reproduced", watched)
+    record(context, report(stated_on("C-1", finding_id, "b" * 64)), ref, WHEN + timedelta(1))
+    assert reads.count(finding_id) == 1

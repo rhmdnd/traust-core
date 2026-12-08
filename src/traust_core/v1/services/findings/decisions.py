@@ -1520,16 +1520,22 @@ class FindingDecisions:
         return self._run_statement(uow, draft, finding.repository_id)
 
     def _run_statement(
-        self, uow: TraustUnitOfWork, draft: Decision, repository_id: UUID
+        self,
+        uow: TraustUnitOfWork,
+        draft: Decision,
+        repository_id: UUID,
+        history: Sequence[Decision] | None = None,
     ) -> tuple[Decision, bool]:
-        """An assessment-bound statement, appended unsigned; the same statement again is kept."""
+        """An assessment-bound statement, appended unsigned; the same statement again is kept.
+        `history`: the finding's decisions, when the caller has read them in this transaction;
+        the dedupe and the stamp share one read."""
         self._validate_classifiers(draft)
         draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
-        if (
-            same := self._same(draft, uow.decisions.list_for_finding(draft.finding_id))
-        ) is not None:
+        if history is None:
+            history = uow.decisions.list_for_finding(draft.finding_id)
+        if (same := self._same(draft, history)) is not None:
             return normalize_decision(same), False
-        draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
+        draft = state_history.stamp(draft, uow, self._rating, history=history, cvss=self._cvss)
         saved = uow.decisions.add_statement(draft)
         if self._ledger is not None:
             self._ledger.append_decision(saved, repository_id, sign=False)
@@ -1569,9 +1575,10 @@ class FindingDecisions:
                 # declined vector included, even if a Core since picks another digest or vector
                 # for it: never `_challenge`'s fresh judgement, nothing appended. A run's
                 # statements share its time and nothing stored orders them, so none is chosen.
+                history = uow.decisions.list_for_finding(finding_id)  # read once, shared
                 held = [
                     d
-                    for d in uow.decisions.list_for_finding(finding_id)
+                    for d in history
                     if (d.assessment_id, d.artifact_id) == (assessment.id, artifact_id)
                 ]
                 if held:
@@ -1604,6 +1611,7 @@ class FindingDecisions:
                         occurred_at=assessment.occurred_at,
                     ),
                     finding.repository_id,
+                    history,
                 )
                 recorded.append(decision)
                 if created:
