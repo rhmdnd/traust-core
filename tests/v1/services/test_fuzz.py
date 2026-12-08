@@ -652,12 +652,50 @@ def test_a_refused_run_leaves_no_stored_bytes(context: Context, ref: UUID) -> No
     assert stored_objects(context) == held
 
 
-def test_the_transaction_refuses_what_only_intake_can_bind(context: Context, ref: UUID) -> None:
-    """A stating crasher without a finding id might land on the finding by its fingerprint, so
-    the check before staging stands aside; the transaction's check, after intake bound every
-    crasher, refuses the run and rolls everything back."""
+OTHER = {"path": "cmd/other.go"}  # a crash elsewhere: another fingerprint than `unscored`'s
+
+
+@pytest.mark.parametrize("lands_on", ["a new finding", "another recorded finding"])
+def test_a_refused_mixed_run_leaves_no_stored_bytes(
+    context: Context, ref: UUID, lands_on: str
+) -> None:
+    """A stating crasher without a finding id is bound by intake's read-only match before the
+    run's bytes are staged: landing anywhere but the unscored finding, it leaves that finding
+    with no stated severity, so the run is refused there, with nothing stored."""
     finding_id = unscored(context, ref)
-    elsewhere = crasher("C-2", "cvss", location={"path": "cmd/other.go"}, severity_proposal="low")
+    if lands_on == "another recorded finding":
+        record(context, report(crasher("C-5", "cvss", location=OTHER)), ref, WHEN + timedelta(1))
+    held, findings = stored_objects(context), finding_count(context, ref)
+    elsewhere = crasher("C-2", "cvss", location=OTHER, severity_proposal="low")
+    with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
+        record(context, report(challenging("C-1", finding_id), elsewhere), ref, WHEN + timedelta(2))
+    assert stored_objects(context) == held
+    assert finding_count(context, ref) == findings
+
+
+def test_a_stating_crasher_matched_by_fingerprint_lets_an_unscored_finding_be_confirmed(
+    context: Context, ref: UUID
+) -> None:
+    """A stating crasher with no finding id whose fingerprint is the unscored finding's lands on
+    it, so the run's occurrence there states a severity: the check before staging matches it,
+    and the run records."""
+    finding_id = unscored(context, ref)
+    same = crasher("C-2", "cvss", severity_proposal="low")
+    run = record(context, report(challenging("C-1", finding_id), same), ref, WHEN + timedelta(1))
+    with SqlTraustUnitOfWork(context.database) as uow:
+        occurrence = uow.occurrences.find(finding_id, run.id)  # type: ignore[arg-type]
+    assert occurrence is not None and occurrence.severity == "low"
+
+
+def test_the_transaction_refuses_what_its_intake_bound(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transaction that admits the challenge checks again after intake bound every crasher,
+    on its own: with the check before staging gone, it still refuses the run and rolls back
+    everything the run wrote."""
+    monkeypatch.setattr(AssessmentService, "_refuse_unchallengeable", lambda *_: None)
+    finding_id = unscored(context, ref)
+    elsewhere = crasher("C-2", "cvss", location=OTHER, severity_proposal="low")
     with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
         record(context, report(challenging("C-1", finding_id), elsewhere), ref, WHEN + timedelta(1))
     with SqlTraustUnitOfWork(context.database) as uow:

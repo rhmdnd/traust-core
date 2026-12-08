@@ -834,17 +834,21 @@ class AssessmentService:
 
     def _refuse_unchallengeable(self, doc: AssessmentArtifact, assessment: Assessment) -> None:
         """`_record_fuzz`'s challengeability refusal, before a new run's bytes are staged, so a
-        refused run leaves nothing behind: decided by the crashers' own finding ids. A crasher
-        stating a severity with no finding id may yet land on one of those findings by its
-        fingerprint, which only intake knows, so then the transaction's check decides alone."""
-        assert self._decisions is not None
-        if any(c.severity_proposal and not c.finding_id for c in doc.crashers):
-            return
+        refused run leaves nothing behind. A crasher names its finding, or (stating a severity,
+        as every crasher without a challenged vector does) lands where intake's read-only match
+        binds its fingerprint; the transaction's check still decides against what it wrote."""
+        assert self._decisions is not None and self._intake is not None
+        repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
         named = {UUID(c.finding_id) for c in doc.crashers if c.finding_id}
         stated = {UUID(c.finding_id) for c in doc.crashers if c.finding_id and c.severity_proposal}
-        self._decisions.require_challengeable(
-            self._inventory.get_ref(assessment.repository_ref_id).repository_id, named - stated
-        )
+        unnamed = {Label(c.id) for c in doc.crashers if c.severity_proposal and not c.finding_id}
+        if named - stated and unnamed:
+            for candidate in FindingCandidate.of_fuzz(doc.crashers, repository_id):
+                if candidate.label in unnamed and (
+                    found := self._intake.match(repository_id, candidate)
+                ):
+                    stated.add(found)
+        self._decisions.require_challengeable(repository_id, named - stated)
 
     def _prepare_record(
         self,
