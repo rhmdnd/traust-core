@@ -769,25 +769,30 @@ class AssessmentService:
         candidates: Sequence[FindingCandidate],
     ) -> Assessment:
         """`_record_findings`, and each crasher's reproducing input confirms its finding (E0).
-        A crasher proposing no severity is refused, before anything is written, unless its
-        finding has a vector its challenge can be admitted against."""
+        A finding no crasher of the run states a severity for is refused, with everything the
+        run wrote, unless it has a vector its challenge can be admitted against; the check
+        runs in the transaction that admits the challenge, after intake has bound each crasher
+        to its finding in this repository."""
         assert self._decisions is not None
-        self._decisions.require_challengeable(
-            {UUID(c.finding_id) for c in doc.crashers if not c.severity_proposal and c.finding_id}
-        )
         with self._uow.write() as uow:
             recorded, report, taken = self._record_findings(doc, assessment, artifact, candidates)
-            assert report.id is not None
-            self._decisions.record_reproduced(
-                recorded,
-                report.id,
-                {taken.findings[Label(c.id)]: c.reproducer.sha256 for c in doc.crashers},
-                {
-                    taken.findings[Label(c.id)]: (c.id, c.challenged_vector)
-                    for c in doc.crashers
-                    if c.challenged_vector is not None
-                },
+            assert report.id is not None and recorded.id is not None
+            on = {c.id: taken.findings[Label(c.id)] for c in doc.crashers}
+            stated = {on[c.id] for c in doc.crashers if c.severity_proposal}
+            self._decisions.require_challengeable(
+                self._inventory.get_ref(recorded.repository_ref_id).repository_id,
+                set(on.values()) - stated,
+                replay=(recorded.id, report.id),
             )
+            # a finding's confirmation cites the reproducer its challenge rides on, so a
+            # sibling crasher's digest never refuses that challenge's evidence
+            reproducers = {on[c.id]: c.reproducer.sha256 for c in doc.crashers}
+            challenges = {}
+            for c in doc.crashers:
+                if c.challenged_vector is not None:
+                    reproducers[on[c.id]] = c.reproducer.sha256
+                    challenges[on[c.id]] = (c.id, c.challenged_vector)
+            self._decisions.record_reproduced(recorded, report.id, reproducers, challenges)
             uow.commit()
         return recorded
 
@@ -826,6 +831,20 @@ class AssessmentService:
             taken = self._intake.accept(recorded.id, candidates)
             uow.commit()
         return recorded, report, taken
+
+    def _refuse_unchallengeable(self, doc: AssessmentArtifact, assessment: Assessment) -> None:
+        """`_record_fuzz`'s challengeability refusal, before a new run's bytes are staged, so a
+        refused run leaves nothing behind: decided by the crashers' own finding ids. A crasher
+        stating a severity with no finding id may yet land on one of those findings by its
+        fingerprint, which only intake knows, so then the transaction's check decides alone."""
+        assert self._decisions is not None
+        if any(c.severity_proposal and not c.finding_id for c in doc.crashers):
+            return
+        named = {UUID(c.finding_id) for c in doc.crashers if c.finding_id}
+        stated = {UUID(c.finding_id) for c in doc.crashers if c.finding_id and c.severity_proposal}
+        self._decisions.require_challengeable(
+            self._inventory.get_ref(assessment.repository_ref_id).repository_id, named - stated
+        )
 
     def _prepare_record(
         self,
@@ -880,6 +899,8 @@ class AssessmentService:
             assert row.id is not None
             original = doc if row.digest == digest else written
             return original, ArtifactRef(id=row.id, name=doc.name, digest=row.digest)
+        if kind == AssessmentKind.FUZZ and doc.crashers:
+            self._refuse_unchallengeable(doc, assessment)
         if schema == ThreatModelArtifact.schema:
             contracts.validate_json("threat-model#/$defs/canonical_write", written.payload)
         elif schema == ReportArtifact.schema:

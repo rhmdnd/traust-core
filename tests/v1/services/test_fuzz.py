@@ -581,3 +581,120 @@ def test_crashers_stating_a_severity_are_taken_in_first() -> None:
         ("C-1", "unrated"),
         ("C-3", "unrated"),
     ]
+
+
+def unscored(context: Context, ref: UUID) -> UUID:
+    """A finding rated `high` by a crash's severity word alone: no vector to challenge."""
+    [finding_id] = occurrences(
+        context, record(context, report(crasher("C-0", "cvss", severity_proposal="high")), ref)
+    )
+    return finding_id
+
+
+def stated_on(label: str, finding_id: UUID, sha: str, severity: str = "low") -> dict[str, Any]:
+    """A crasher confirming `finding_id` that states a severity and challenges nothing."""
+    return crasher(
+        label,
+        "cvss",
+        "location",
+        finding_id=str(finding_id),
+        severity_proposal=severity,
+        reproducer={**CRASHER["reproducer"], "sha256": sha},
+    )
+
+
+def stored_objects(context: Context) -> set[Any]:
+    return {
+        p
+        for p in context.config.home.rglob("*")
+        if p.is_file() and not p.name.endswith((".db", ".db-wal", ".db-shm", ".sqlite"))
+    }
+
+
+def test_a_sibling_stating_a_severity_lets_an_unscored_finding_be_confirmed(
+    context: Context, ref: UUID
+) -> None:
+    """The run's occurrence on a finding carries the severity a sibling states, so a crash that
+    proposes none beside it is no unrated report: the run records."""
+    finding_id = unscored(context, ref)
+    run = record(
+        context,
+        report(challenging("C-1", finding_id), stated_on("C-2", finding_id, "b" * 64, "high")),
+        ref,
+        WHEN + timedelta(1),
+    )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        occurrence = uow.occurrences.find(finding_id, run.id)  # type: ignore[arg-type]
+    assert occurrence is not None and occurrence.severity == "high"
+    assert context.services().findings.get(finding_id).effective_severity == "high"
+
+
+def test_a_challenge_rides_its_own_reproducer_not_a_siblings(context: Context, ref: UUID) -> None:
+    """Two crashers on one finding with different reproducers: the confirmation cites the
+    challenging crasher's digest, so its challenge's evidence binds whichever is listed last."""
+    finding_id = audited(context, ref)
+    record(
+        context,
+        report(challenging("C-1", finding_id), stated_on("C-2", finding_id, "b" * 64)),
+        ref,
+        WHEN + timedelta(1),
+    )
+    [confirmed] = decisions_on(context, finding_id)
+    assert confirmed.challenged_cvss_vector == RAISED
+    assert CRASHER["reproducer"]["sha256"] in (confirmed.rationale or "")
+
+
+def test_a_refused_run_leaves_no_stored_bytes(context: Context, ref: UUID) -> None:
+    finding_id = unscored(context, ref)
+    held = stored_objects(context)
+    with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
+        record(context, report(challenging("C-9", finding_id)), ref, WHEN + timedelta(1))
+    assert stored_objects(context) == held
+
+
+def test_the_transaction_refuses_what_only_intake_can_bind(context: Context, ref: UUID) -> None:
+    """A stating crasher without a finding id might land on the finding by its fingerprint, so
+    the check before staging stands aside; the transaction's check, after intake bound every
+    crasher, refuses the run and rolls everything back."""
+    finding_id = unscored(context, ref)
+    elsewhere = crasher("C-2", "cvss", location={"path": "cmd/other.go"}, severity_proposal="low")
+    with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
+        record(context, report(challenging("C-1", finding_id), elsewhere), ref, WHEN + timedelta(1))
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert len(uow.assessments.list_for_ref(ref)) == 1
+    assert finding_count(context, ref) == 1
+
+
+@pytest.mark.parametrize("scored", [True, False])
+def test_another_repositorys_finding_is_refused_alike_scored_or_not(
+    context: Context, ref: UUID, scored: bool
+) -> None:
+    """Whether a finding outside the repository has a vector is never revealed: the refusal is
+    intake's, the same either way."""
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        other = seed.repository_ref(seed.repository(url="https://github.com/org/other"))
+        uow.commit()
+    assert other.id is not None
+    foreign = audited(context, other.id) if scored else unscored(context, other.id)
+    with pytest.raises(ValidationError, match=r"confirms finding .* of repository"):
+        record(context, report(challenging("C-1", foreign)), ref)
+
+
+def test_a_recorded_run_is_never_refused_again_on_replay(context: Context, ref: UUID) -> None:
+    """A finding holding this run's statement was judged when the run was recorded: the check
+    leaves it, even if the vector it was judged against has gone since."""
+    finding_id = unscored(context, ref)
+    run = record(
+        context,
+        report(challenging("C-1", finding_id), stated_on("C-2", finding_id, "b" * 64, "high")),
+        ref,
+        WHEN + timedelta(1),
+    )
+    decisions = context.services().findings.decisions
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [artifact] = uow.artifacts.list_for_assessment(run.id)  # type: ignore[arg-type]
+        repository_id = uow.repository_refs.get(ref).repository_id
+    decisions.require_challengeable(repository_id, {finding_id}, replay=(run.id, artifact.id))
+    with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
+        decisions.require_challengeable(repository_id, {finding_id})

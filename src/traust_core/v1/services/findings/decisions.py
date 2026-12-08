@@ -819,13 +819,29 @@ class FindingDecisions:
             current = occurrence.cvss_vector
         return current
 
-    def require_challengeable(self, finding_ids: Collection[UUID]) -> None:
-        """`ValidationError` unless each finding has a CVSS vector a challenge can be admitted
-        against: a fuzz crash that proposes no severity stands only beside an admissible
-        challenge (contracts fuzz-report), so its unrated report never meets a finding rated by
-        a severity word alone. An unknown finding is the recording's own refusal, not this."""
+    def require_challengeable(
+        self,
+        repository_id: UUID,
+        finding_ids: Collection[UUID],
+        replay: tuple[UUID | None, UUID | None] | None = None,
+    ) -> None:
+        """`ValidationError` unless each of the repository's findings has a CVSS vector a
+        challenge can be admitted against: a fuzz run whose crashes on a finding state no
+        severity stands only beside an admissible challenge (contracts fuzz-report), so its
+        unrated report never meets a finding rated by a severity word alone. Another
+        repository's or an unknown finding is the recording's own refusal, never this one (it
+        says nothing about a finding outside the scope); a finding already holding a statement
+        of this run (`replay`: assessment, artifact) was judged when it was recorded."""
         with self._uow as uow:
             for finding in uow.findings.list_by_ids(sorted(finding_ids, key=str)):
+                assert finding.id is not None
+                if finding.repository_id != repository_id:
+                    continue
+                if replay is not None and any(
+                    (d.assessment_id, d.artifact_id) == replay
+                    for d in uow.decisions.list_for_finding(finding.id)
+                ):
+                    continue
                 if challenged.Vector.parse(self._challenged_base(uow, finding)) is None:
                     raise ValidationError(
                         f"finding {finding.id} has no CVSS vector to challenge: a crash that "
