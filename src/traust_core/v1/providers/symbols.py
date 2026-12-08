@@ -194,6 +194,7 @@ class SymbolIndex:
         result = self._runner.run([*argv, "."], cwd=root, check=False)
         if result.returncode != 0:
             raise ServiceError(f"ctags exited {result.returncode} over {root}")
+        tags = []
         for raw in result.stdout.decode(errors="replace").splitlines():
             try:
                 tag = json.loads(raw)
@@ -201,9 +202,18 @@ class SymbolIndex:
                 continue
             name, path, line = tag.get("name"), tag.get("path"), tag.get("line")
             if tag.get("_type") == "tag" and name and path and line:
-                yield _fact(
-                    name, path.removeprefix("./"), int(line), tag.get("kind"), tag.get("language")
-                )
+                # A package clause names a namespace, not a symbol a caller can reach; the
+                # builtin extractors never yield one, and ctags (6.2+) emitting `kind:
+                # package` made the package name itself a searchable reference — every
+                # import line and qualified call in the estate read as a caller.
+                if tag.get("kind") == "package":
+                    continue
+                tags.append((path.removeprefix("./"), int(line), name, tag))
+        # ctags orders its output by tag name; the builtin extractors walk files in line
+        # order. Which engine is installed must not change which symbols survive a
+        # per-file cap, so both orders end as (path, line).
+        for path, line, name, tag in sorted(tags, key=lambda t: (t[0], t[1], t[2])):
+            yield _fact(name, path, line, tag.get("kind"), tag.get("language"))
 
     def references(self, root: Path, names: Collection[str]) -> list[SymbolReference]:
         """Word-boundary mentions of each name in the indexable files, comments and strings
