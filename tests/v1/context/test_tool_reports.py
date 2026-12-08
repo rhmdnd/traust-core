@@ -5,6 +5,7 @@ import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -14,7 +15,7 @@ from tests.v1.models.test_elf_formats import elf
 from tests.v1.providers.tools.opengrep_fixtures import write_rule
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context import tool_reports as reports
-from traust_core.v1.context.config import FeedsConfig, Locations
+from traust_core.v1.context.config import FeedsConfig, Locations, ProcessConfig
 from traust_core.v1.errors import ConfigError, ValidationError
 from traust_core.v1.models.rule_mining import RuleFile, SweepRepo
 from traust_core.v1.providers.clock import FixedClock
@@ -578,6 +579,62 @@ def test_osv_scanner_offline_reads_its_candidates_and_version(tmp_path: Path, bi
     assert cand["sources"] == ["go.mod"]
 
 
+def test_osv_scanner_offline_forwards_local_db_cache_env(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir = str(tmp_path / "osv-db")
+    cache_dir = str(tmp_path / "xdg-cache")
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", db_dir)
+    monkeypatch.setenv("XDG_CACHE_HOME", cache_dir)
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        f"if os.environ.get('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY') != {db_dir!r}:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        f"if os.environ.get('XDG_CACHE_HOME') != {cache_dir!r}:\n"
+        "    print('Error: missing XDG_CACHE_HOME', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    body = reports.osv_report(context(tmp_path), tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
+
+
+@pytest.mark.parametrize("stdout", ["", '{"results": []}'])
+def test_a_lockfile_less_checkout_with_no_package_source_is_not_covered_never_clean(
+    tmp_path: Path, bindir: Path, stdout: str
+) -> None:
+    checkout = tmp_path / "pkg"
+    checkout.mkdir()
+    (checkout / "pyproject.toml").write_text(
+        '[project]\nname = "pkg"\nversion = "0.1"\ndependencies = ["requests>=2"]\n'
+    )
+    fake(
+        bindir,
+        "osv-scanner",
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        "if args[:2] != ['scan', 'source']:\n"
+        "    print('unexpected v1 fallback', file=sys.stderr); sys.exit(2)\n"
+        f"print({stdout!r})\n"
+        "print('Scanning dir /private/checkout-path-marker', file=sys.stderr)\n"
+        "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
+        "sys.exit(128)\n",
+    )
+    body = reports.osv_report(context(tmp_path), checkout, scanner="osv-scanner", timeout=60)
+    prov = body["provenance"]
+    assert prov["status"] == "failed" and body["candidates"] == []
+    assert prov["failure"]["status"] == "coverage_unknown"
+    assert "no package source it can scan (exit 128)" in prov["failure"]["detail"]
+    assert "checkout-path-marker" not in json.dumps(body)
+    assert reports.OSV_AIR_GAPPED_HELP not in prov["failure"]["detail"]
+    assert prov["tool_version"] == "osv-scanner version: 2.7.0"
+    assert prov["invocation"].split()[:3] == ["osv-scanner", "scan", "source"]
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -657,6 +714,125 @@ def test_osv_sbom_offline_counts_the_sbom_and_marks_grype_duplicates(
     assert prov["grype_dedupe"] == {"also_in_grype": 1, "osv_only": 0}
     assert prov["grype_os_installed_matches"] == 0 and body["grype_os_installed"] == []
     assert [c["also_in_grype"] for c in body["candidates"]] == [True]
+
+
+def test_osv_sbom_offline_forwards_local_db_cache_env(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir = str(tmp_path / "osv-db")
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", db_dir)
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        f"if os.environ.get('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY') != {db_dir!r}:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    body = reports.osv_sbom_report(
+        context(tmp_path), syft(tmp_path), scanner="osv-scanner", timeout=60
+    )
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
+
+
+def test_an_explicit_keep_env_is_the_whole_policy_so_the_osv_cache_env_is_not_forwarded(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", str(tmp_path / "osv-db"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        "leaked = [k for k in ('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY', 'XDG_CACHE_HOME')"
+        " if k in os.environ]\n"
+        "if leaked:\n"
+        "    print('Error: forwarded ' + ','.join(leaked), file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    ctx = Context(
+        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=("PATH", "HOME"))),
+        clock=FixedClock(NOW),
+    )
+    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+    body = reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == "complete"
+    sbom = reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60)
+    assert sbom["provenance"]["status"] == "complete"
+
+
+@pytest.mark.parametrize("scanner", ["osv-scanner", None])
+def test_an_sbom_whose_language_packages_all_lack_a_version_is_not_covered(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch, scanner: str | None
+) -> None:
+    fake(
+        bindir,
+        "osv-scanner",
+        "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
+        "sys.exit(128)\n",
+    )
+    nothing_asked = SimpleNamespace(
+        base_url="https://osv.example.test",
+        affecting=lambda queries: SimpleNamespace(data=SimpleNamespace(ids=[], issues={})),
+    )
+    monkeypatch.setattr(reports, "osv_lookup", lambda c: nothing_asked)
+    unversioned = tmp_path / "unversioned.syft.json"
+    unversioned.write_text(
+        json.dumps(
+            {
+                "source": {"name": "img", "metadata": {"userInput": "registry.example.test/img"}},
+                "artifacts": [
+                    {
+                        "id": "a1",
+                        "type": "python",
+                        "name": "examplepkg",
+                        "purl": "pkg:pypi/examplepkg@UNKNOWN",
+                    }
+                ],
+                "artifactRelationships": [],
+            }
+        )
+    )
+    body = reports.osv_sbom_report(context(tmp_path), unversioned, scanner=scanner, timeout=60)
+    prov = body["provenance"]
+    assert prov["status"] == "failed" and body["candidates"] == []
+    assert prov["failure"]["status"] == "coverage_unknown"
+    assert prov["skipped_unversioned"] == 1
+
+
+def test_osv_sbom_exit_128_fails_when_packages_were_supplied_and_completes_when_empty(
+    tmp_path: Path, bindir: Path
+) -> None:
+    fake(
+        bindir,
+        "osv-scanner",
+        "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
+        "sys.exit(128)\n",
+    )
+    nonempty = reports.osv_sbom_report(
+        context(tmp_path), syft(tmp_path), scanner="osv-scanner", timeout=60
+    )
+    assert nonempty["provenance"]["status"] == "failed"
+    assert nonempty["candidates"] == []
+
+    empty_sbom = tmp_path / "empty.syft.json"
+    empty_sbom.write_text(
+        json.dumps(
+            {
+                "source": {"name": "img", "metadata": {"userInput": "registry.example.test/img"}},
+                "artifacts": [],
+                "artifactRelationships": [],
+            }
+        )
+    )
+    empty = reports.osv_sbom_report(
+        context(tmp_path), empty_sbom, scanner="osv-scanner", timeout=60
+    )
+    assert empty["provenance"]["status"] == "complete"
+    assert empty["candidates"] == []
 
 
 def test_a_failed_sbom_scan_keeps_its_counts_and_lists_grypes_matches_undeduped(

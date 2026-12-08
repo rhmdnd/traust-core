@@ -20,6 +20,7 @@ from traust_core.v1.context.tools import (
     yara_engine,
 )
 from traust_core.v1.errors import ConfigError, TraustError, ValidationError
+from traust_core.v1.models.dependencies import ImpactState
 from traust_core.v1.models.rule_mining import RuleQualityReport
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner, ProcessTimeout
@@ -47,9 +48,12 @@ if TYPE_CHECKING:
 
 Doc = dict[str, Any]
 HEAD_SECONDS = 15.0
-# osv-scanner exits 0 (no vulnerabilities), 1 (found) or 128 (no packages); anything else is an
-# error even with JSON: a missing offline database exits 127 with a clean-looking result.
-OSV_SCANNER_OK_EXITS = (0, 1, 128)
+# osv-scanner exits 0 (no vulnerabilities) or 1 (found); 128 (no package sources) scanned nothing
+# (`_not_scanned`); anything else is an error even with JSON: a missing offline database exits 127
+# with a clean-looking result.
+OSV_SCANNER_OK_EXITS = (0, 1)
+# Env vars osv-scanner reads to locate an adopter-provided offline OSV database.
+OSV_SCANNER_KEEP_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME")
 OSV_AIR_GAPPED_HELP = (
     "air-gapped OSV scanning needs osv-scanner and an offline OSV database, both "
     "provided by you (the harness installs neither) — see docs/setup.md "
@@ -266,10 +270,12 @@ def osv_report(
     when `scanner` names its binary (`freeze` adds `--offline`)."""
     if scanner is None:
         return osv.scan_api(repo, osv_lookup(ctx), ctx.clock, resolver=ctx.deps_dev)
-    process = _runner(ctx, (scanner,), timeout)
+    process = _runner(ctx, (scanner,), timeout, extra_keep_env=OSV_SCANNER_KEEP_ENV)
 
     def run() -> Doc:
         done, invocation = osv.run_scanner(process, scanner, repo, timeout, freeze=freeze)
+        if done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT:
+            return _not_scanned(done, invocation, osv.scanner_version(process, scanner) or "")
         scan = _scanner_json(done, json_first=True)
         return {
             "provenance": {
@@ -305,7 +311,10 @@ def osv_sbom_report(
 
         def run() -> Doc:
             done, invocation = osv_sbom.run_offline(
-                _runner(ctx, (scanner,), timeout), scanner, packages, timeout
+                _runner(ctx, (scanner,), timeout, extra_keep_env=OSV_SCANNER_KEEP_ENV),
+                scanner,
+                packages,
+                timeout,
             )
             return {
                 "provenance": {
@@ -313,11 +322,15 @@ def osv_sbom_report(
                     "invocation": invocation,
                     "status": "complete",
                 },
-                "candidates": osv_sbom.parse_offline(_scanner_json(done), packages),
+                # an SBOM with no language package to look up is covered by the SBOM itself
+                "candidates": []
+                if not packages and done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT
+                else osv_sbom.parse_offline(_scanner_json(done), packages),
             }
 
         body = _offline(scanner, run)
         osv_sbom.with_stats(body["provenance"], stats, doc)
+        osv_sbom.unversioned_gap(body["provenance"], packages, stats)
     if grype is not None:
         grype_doc = dict(grype)
         matches = osv_sbom.grype_os_installed_matches(grype_doc, doc)
@@ -378,15 +391,28 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
         return _failed_body(f"{e} — {OSV_AIR_GAPPED_HELP}")
 
 
-def _failed_body(detail: str) -> Doc:
+def _failed_body(detail: str, status: str = "error") -> Doc:
     return {
         "provenance": {
             "source": "osv-scanner",
             "status": "failed",
-            "failure": {"status": "error", "detail": detail},
+            "failure": {"status": status, "detail": detail},
         },
         "candidates": [],
     }
+
+
+def _not_scanned(done: ProcessResult, invocation: str, tool_version: str) -> Doc:
+    """osv-scanner found no package source (exit 128): nothing was scanned, so the checkout's
+    dependencies are a coverage gap, never zero advisories. Its stderr stays out of the report."""
+    body = _failed_body(
+        f"osv-scanner found no package source it can scan (exit {done.returncode}), so no "
+        "dependency was checked: a checkout without a lockfile needs one, an SBOM or a build to "
+        "establish its installed versions",
+        ImpactState.COVERAGE_UNKNOWN.value,
+    )
+    body["provenance"].update(tool_version=tool_version, invocation=invocation)
+    return body
 
 
 def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
@@ -410,10 +436,20 @@ def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
         raise RuntimeError(f"osv-scanner printed invalid JSON (exit {done.returncode}): {e}") from e
 
 
-def _runner(ctx: Context, binaries: Sequence[str], timeout: float) -> ProcessRunner:
+def _runner(
+    ctx: Context,
+    binaries: Sequence[str],
+    timeout: float,
+    *,
+    extra_keep_env: Sequence[str] = (),
+) -> ProcessRunner:
+    process = ctx.config.process
+    # an operator's explicit process.keep_env is the whole policy; extras only extend the default
+    explicit = "keep_env" in process.model_fields_set
+    keep = process.keep_env if explicit else (*process.keep_env, *extra_keep_env)
     return ProcessRunner(
         {Path(b).name for b in binaries},
-        keep_env=ctx.config.process.keep_env,
+        keep_env=tuple(dict.fromkeys(keep)),
         timeout_seconds=timeout,
     )
 

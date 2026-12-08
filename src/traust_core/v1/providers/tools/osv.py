@@ -8,7 +8,7 @@ import os
 import re
 import tomllib
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -160,11 +160,15 @@ def parse_output(doc: Doc, repo: Path) -> list[Doc]:
     return sorted(candidates.values(), key=lambda c: (c["ecosystem"], c["package"], c["osv_id"]))
 
 
+OSV_SCANNER_NO_PACKAGES_EXIT = 128
+
+
 def run_scanner(
     process: ProcessRunner, binary: str, repo: Path, timeout: float, *, freeze: bool = False
 ) -> tuple[ProcessResult, str]:
     """osv-scanner over `repo` in its v2 (`scan source`) then v1 shape: the first run that prints
-    JSON, else the last, with its command line. `freeze` adds `--offline`."""
+    JSON (or exits 128 for no packages), else the last, with its command line. `freeze` adds
+    `--offline`."""
     extra = freeze_flags("osv-scanner") if freeze else []
     shapes = [
         [binary, "scan", "source", "--recursive", "--format", "json", *extra, str(repo)],
@@ -172,7 +176,7 @@ def run_scanner(
     ]
     for cmd in shapes:
         done = process.run(cmd, check=False, timeout_seconds=timeout)
-        if done.stdout.strip().startswith(b"{"):
+        if done.stdout.strip().startswith(b"{") or done.returncode == OSV_SCANNER_NO_PACKAGES_EXIT:
             break
     return done, " ".join(cmd)
 
@@ -800,7 +804,9 @@ def scan(repo: Path, advisories: OsvAdvisoryLookup, clock: Clock) -> AdapterResu
 def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
     """The candidates this module writes (`scan_api`, `parse_output`, and `osv_sbom`'s alike)
     as scanner matches: a locked or SBOM-read version is a match; a declared floor, a deps.dev
-    resolution or an unreadable candidate is a `dependency_audit` lead, never dropped (D7)."""
+    resolution or an unreadable candidate is a `dependency_audit` lead, never dropped (D7). A
+    run that scanned nothing (`status: failed`) is refused: its empty list is a coverage gap."""
+    _refuse_unscanned(doc)
     return split_candidates(
         [
             scanner_candidate(
@@ -815,3 +821,23 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
             for c in listed(doc, "candidates", "OSV pre-scan")
         ]
     )
+
+
+# the failure reasons the OSV runs write; any other value is never echoed into an error
+_FAILURE_REASONS = frozenset({"error", "quota-deferred", "unreachable", "coverage_unknown"})
+
+
+def _refuse_unscanned(doc: ScanOutput) -> None:
+    """Core's body states its run in `provenance`; `traust adapters osv` writes it as `metadata`."""
+    if not isinstance(doc, Mapping):
+        return
+    for key in ("provenance", "metadata"):
+        run = doc.get(key)
+        if isinstance(run, Mapping) and run.get("status") == "failed":
+            failure = run.get("failure")
+            why = failure.get("status") if isinstance(failure, Mapping) else None
+            reason = why if isinstance(why, str) and why in _FAILURE_REASONS else "unknown"
+            raise ValidationError(
+                f"OSV pre-scan output: the run did not scan (failed: {reason}), so its "
+                "empty candidates are not a clean scan; record a coverage gap instead"
+            )
