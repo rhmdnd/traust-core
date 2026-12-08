@@ -36,6 +36,7 @@ from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpecs
 from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.findings.decisions import FindingDecisions
+from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.fuzz import FuzzHarnessReferences
 from traust_core.v1.services.lint import LintContext
 from traust_core.v1.services.validation import ValidationService
@@ -672,6 +673,31 @@ def test_a_refused_mixed_run_leaves_no_stored_bytes(
         record(context, report(challenging("C-1", finding_id), elsewhere), ref, WHEN + timedelta(2))
     assert stored_objects(context) == held
     assert finding_count(context, ref) == findings
+
+
+def test_a_mixed_run_reads_retained_claims_once(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Binding a run's stating crashers that name no finding, before its bytes are staged, reads
+    the repository's retained claim identities once for all of them, not once per crasher."""
+    finding_id = unscored(context, ref)
+    reads: list[UUID] = []
+    claimed = FindingIntake._claimed_identities
+
+    def counted(self: FindingIntake, uow: Any, repository_id: UUID) -> Any:
+        reads.append(repository_id)
+        return claimed(self, uow, repository_id)
+
+    monkeypatch.setattr(FindingIntake, "_claimed_identities", counted)
+    elsewhere = [
+        crasher(f"C-{n}", "cvss", location={"path": f"cmd/other{n}.go"}, severity_proposal="low")
+        for n in (2, 3, 4)
+    ]
+    with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
+        record(
+            context, report(challenging("C-1", finding_id), *elsewhere), ref, WHEN + timedelta(1)
+        )
+    assert len(reads) == 1
 
 
 def test_a_stating_crasher_matched_by_fingerprint_lets_an_unscored_finding_be_confirmed(

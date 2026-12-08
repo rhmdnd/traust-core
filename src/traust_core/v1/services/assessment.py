@@ -843,11 +843,11 @@ class AssessmentService:
         stated = {UUID(c.finding_id) for c in doc.crashers if c.finding_id and c.severity_proposal}
         unnamed = {Label(c.id) for c in doc.crashers if c.severity_proposal and not c.finding_id}
         if named - stated and unnamed:
-            for candidate in FindingCandidate.of_fuzz(doc.crashers, repository_id):
-                if candidate.label in unnamed and (
-                    found := self._intake.match(repository_id, candidate)
-                ):
-                    stated.add(found)
+            candidates = FindingCandidate.of_fuzz(doc.crashers, repository_id)
+            matched = self._intake.matches(
+                repository_id, [c for c in candidates if c.label in unnamed]
+            )
+            stated.update(f for f in matched if f is not None)
         self._decisions.require_challengeable(repository_id, named - stated)
 
     def _prepare_record(
