@@ -37,6 +37,10 @@ class _S3Read(TypedDict):
     Body: StreamingBody
 
 
+class _S3Versioning(TypedDict, total=False):
+    Status: Literal["Enabled", "Suspended"]
+
+
 class _S3Paginator(Protocol):
     def paginate(self, *, Bucket: str, Prefix: str) -> Iterable[_S3Page]: ...
 
@@ -47,6 +51,7 @@ class S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _S3Read: ...
     def head_object(self, *, Bucket: str, Key: str) -> object: ...
     def delete_object(self, *, Bucket: str, Key: str) -> object: ...
+    def get_bucket_versioning(self, *, Bucket: str) -> _S3Versioning: ...
     def get_paginator(self, operation_name: Literal["list_objects_v2"]) -> _S3Paginator: ...
 
 
@@ -161,7 +166,20 @@ class S3ObjectStore:
         except (BotoCoreError, ClientError) as e:
             raise RepositoryError(f"S3ObjectStore: delete {key} failed") from e
 
-    def ready(self) -> None:
+    def ready(self, *, for_deletion: bool = False) -> None:
+        if for_deletion:
+            try:
+                status = self._client.get_bucket_versioning(Bucket=self._bucket).get("Status")
+            except (BotoCoreError, ClientError) as e:
+                raise RepositoryError(
+                    f"S3ObjectStore: cannot check versioning of bucket {self._bucket!r}"
+                ) from e
+            if status is not None:
+                raise RepositoryError(
+                    f"S3ObjectStore: retention requires an unversioned bucket; "
+                    f"{self._bucket!r} has versioning {status}"
+                )
+            return
         try:
             self._probe_bucket()
         except (BotoCoreError, ClientError) as e:

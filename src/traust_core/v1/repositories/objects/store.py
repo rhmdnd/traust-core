@@ -3,10 +3,12 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 from traust_core.v1.errors import IntegrityError, NotFoundError, RepositoryError, ValidationError
@@ -49,9 +51,9 @@ class ObjectStore(Protocol):
         """Remove the bytes at `key`; a key that is already gone is not an error."""
         ...
 
-    def ready(self) -> None:
-        """Prove the store can serve; raise RepositoryError when it cannot (a lost volume, an
-        unreachable bucket). An empty store is ready — only an absent one is not."""
+    def ready(self, *, for_deletion: bool = False) -> None:
+        """Raise RepositoryError when the store is unavailable. With for_deletion, also
+        check that delete will reclaim bytes, not just hide a key."""
         ...
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]: ...
@@ -66,29 +68,50 @@ def _verified(ref: ObjectRef, data: bytes) -> bytes:
 class LocalObjectStore:
     def __init__(self, root: Path) -> None:
         self._root = root
+        self._root_identity: tuple[int, int] | None = None
+        self._root_lock = Lock()
 
-    def _rooted(self) -> Path:
-        """The root, resolved; a root that is not there is a lost volume, never an empty store."""
-        try:
-            return self._root.resolve(strict=True)
-        except OSError as e:
-            raise RepositoryError(f"LocalObjectStore: {self._root} is not available") from e
+    def _rooted(self, *, create: bool = False, missing_ok: bool = False) -> Path:
+        """Do not rebind an established store when its configured directory changes."""
+        with self._root_lock:
+            try:
+                root = self._root.resolve()
+                try:
+                    info = root.stat()
+                except FileNotFoundError:
+                    if self._root_identity is not None:
+                        raise
+                    if missing_ok:
+                        return root
+                    if not create:
+                        raise
+                    root.mkdir(parents=True, exist_ok=True)
+                    info = root.stat()
+            except (OSError, RuntimeError) as e:
+                raise RepositoryError(f"LocalObjectStore: {self._root} is not available") from e
+            if not stat.S_ISDIR(info.st_mode):
+                raise RepositoryError(f"LocalObjectStore: {self._root} is not a directory")
+            identity = (info.st_dev, info.st_ino)
+            if self._root_identity is None:
+                self._root_identity = identity
+            elif self._root_identity != identity:
+                raise RepositoryError(f"LocalObjectStore: {self._root} was replaced")
+            return root
 
-    def _path(self, key: ObjectKey) -> Path:
-        """`root/key`, refusing a key that resolves outside the store: a symlinked directory
-        inside the shared tree must never redirect a read, a write or a delete outside it."""
-        root = self._root.resolve()
+    @staticmethod
+    def _path(root: Path, key: ObjectKey) -> Path:
+        """Refuse paths that resolve outside the store."""
         path = root / key.value
         try:
             resolved = path.resolve()
-        except OSError as e:
+        except (OSError, RuntimeError) as e:
             raise RepositoryError(f"LocalObjectStore: resolve {key} failed") from e
         if resolved != root and root not in resolved.parents:
             raise ValidationError(f"object key {key} resolves outside the store")
         return path
 
     def put(self, key: ObjectKey, data: bytes) -> ObjectRef:
-        path = self._path(key)
+        path = self._path(self._rooted(create=True), key)
         tmp: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,9 +149,8 @@ class LocalObjectStore:
         return ObjectRef(key, sha256_hex(data), len(data))
 
     def _read(self, key: ObjectKey) -> bytes:
-        self._rooted()  # a missing volume reads as unreadable, never as a missing artifact
         try:
-            return self._path(key).read_bytes()
+            return self._path(self._rooted(), key).read_bytes()
         except FileNotFoundError:
             raise NotFoundError(f"artifact {key}") from None
         except OSError as e:
@@ -147,27 +169,34 @@ class LocalObjectStore:
         return ObjectRef(key, sha256_hex(data), len(data))
 
     def exists(self, key: ObjectKey) -> bool:
-        return self._path(key).is_file()
+        return self._path(self._rooted(missing_ok=True), key).is_file()
 
     def delete(self, key: ObjectKey) -> None:
         # Silent on a missing key, like every object store's delete: a pass that lost a race
         # reports nothing, and a re-run converges instead of failing. A missing root is not a
         # missing key: a delete that cannot run must not report success.
-        self._rooted()
         try:
-            self._path(key).unlink(missing_ok=True)
+            self._path(self._rooted(), key).unlink(missing_ok=True)
         except OSError as e:
             raise RepositoryError(f"LocalObjectStore: delete {key} failed") from e
 
-    def ready(self) -> None:
+    def ready(self, *, for_deletion: bool = False) -> None:
         self._rooted()
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:
-        start = self._root / prefix
+        if prefix:
+            try:
+                scope = ObjectKey.parse(prefix.rstrip("/"))
+            except ValidationError:
+                return  # no valid key can match an absolute, slash-only or invalid prefix
+        else:
+            scope = None
+        root = self._rooted(missing_ok=True)
+        start = root if scope is None else self._path(root, scope)
         for path in sorted(start.rglob("*")) if start.is_dir() else ():
             if path.is_file() and not path.is_symlink():
                 try:
-                    yield ObjectKey.parse(path.relative_to(self._root).as_posix())
+                    yield ObjectKey.parse(path.relative_to(root).as_posix())
                 except ValidationError:
                     continue
 
@@ -204,7 +233,7 @@ class InMemoryObjectStore:
     def delete(self, key: ObjectKey) -> None:
         self._blobs.pop(key, None)
 
-    def ready(self) -> None:
+    def ready(self, *, for_deletion: bool = False) -> None:
         return None
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:

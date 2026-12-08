@@ -94,11 +94,10 @@ class ArtifactRetention:
         first = True
         while rows := self._expired(kind, cutoff, cursor):
             if first:
-                # A row to walk means the store has to be there: an absent volume is a failure,
-                # never an empty store whose objects have all "already gone".
+                # Check that the store is there and that pruning actually reclaims its bytes.
                 first = False
                 try:
-                    self._objects.ready()
+                    self._objects.ready(for_deletion=True)
                 except RepositoryError as e:
                     return self._failed(kind, window, e, deleted, retained, unreadable)
             kept: set[str] | None = None
