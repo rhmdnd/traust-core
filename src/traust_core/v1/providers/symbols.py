@@ -202,11 +202,12 @@ class SymbolIndex:
                 continue
             name, path, line = tag.get("name"), tag.get("path"), tag.get("line")
             if tag.get("_type") == "tag" and name and path and line:
-                # A package clause names a namespace, not a symbol a caller can reach; the
+                # A Go package clause names a namespace, not a symbol a caller can reach; the
                 # builtin extractors never yield one, and ctags (6.2+) emitting `kind:
                 # package` made the package name itself a searchable reference — every
-                # import line and qualified call in the estate read as a caller.
-                if tag.get("kind") == "package":
+                # import line and qualified call in the estate read as a caller. A Perl
+                # `package` clause is the module definition itself, so only Go is skipped.
+                if tag.get("kind") == "package" and tag.get("language") == "Go":
                     continue
                 tags.append((path.removeprefix("./"), int(line), name, tag))
         # ctags orders its output by tag name; the builtin extractors walk files in line
