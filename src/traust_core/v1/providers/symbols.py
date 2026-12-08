@@ -194,7 +194,6 @@ class SymbolIndex:
         result = self._runner.run([*argv, "."], cwd=root, check=False)
         if result.returncode != 0:
             raise ServiceError(f"ctags exited {result.returncode} over {root}")
-        tags = []
         for raw in result.stdout.decode(errors="replace").splitlines():
             try:
                 tag = json.loads(raw)
@@ -209,12 +208,12 @@ class SymbolIndex:
                 # `package` clause is the module definition itself, so only Go is skipped.
                 if tag.get("kind") == "package" and tag.get("language") == "Go":
                     continue
-                tags.append((path.removeprefix("./"), int(line), name, tag))
-        # ctags emits in tag-name order, the builtin extractors in line order; this order is
-        # the provider's own and flows through untouched. Consumers that need line order
-        # (assessment caller selection) sort it themselves.
-        for path, line, name, tag in tags:
-            yield _fact(name, path, line, tag.get("kind"), tag.get("language"))
+                # ctags emits in tag-name order, the builtin extractors in line order; this
+                # order is the provider's own and flows through untouched. Consumers that
+                # need line order (assessment caller selection) sort it themselves.
+                yield _fact(
+                    name, path.removeprefix("./"), int(line), tag.get("kind"), tag.get("language")
+                )
 
     def references(self, root: Path, names: Collection[str]) -> list[SymbolReference]:
         """Word-boundary mentions of each name in the indexable files, comments and strings

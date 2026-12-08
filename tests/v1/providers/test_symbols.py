@@ -193,6 +193,26 @@ def test_universal_ctags_is_preferred_when_installed(
     ]
 
 
+def test_ctags_facts_keep_the_engines_emission_order(
+    monkeypatch: pytest.MonkeyPatch, clone: Path
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/opt/{name}")
+    tags = [
+        {"_type": "tag", "name": "Beta", "path": "./b.go", "line": 1, "kind": "func"},
+        {"_type": "tag", "name": "Alpha", "path": "./a.go", "line": 9, "kind": "func"},
+        {"_type": "tag", "name": "Gamma", "path": "./a.go", "line": 2, "kind": "func"},
+    ]
+    index = SymbolIndex(_Ctags(tags), CLOCK)  # type: ignore[arg-type]
+    facts = index.enumerate(ToolRequest(workspace=clone)).data
+    assert [
+        (f.name, f.location.path, f.location.line) for f in facts if isinstance(f, SymbolFact)
+    ] == [
+        ("Beta", "b.go", 1),
+        ("Alpha", "a.go", 9),
+        ("Gamma", "a.go", 2),
+    ]
+
+
 def test_a_go_package_clause_is_dropped_but_a_perl_package_survives(
     monkeypatch: pytest.MonkeyPatch, clone: Path
 ) -> None:
