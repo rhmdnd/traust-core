@@ -675,7 +675,11 @@ class FindingCandidate(Model):
     @classmethod
     def of_fuzz(cls, crashers: Iterable[Any], repository_id: UUID) -> list[FindingCandidate]:
         """The crashers a fuzz report states, rated as the producer proposes; a crasher naming a
-        finding confirms it."""
+        finding confirms it. A crasher carrying a challenged vector may propose no severity
+        (contracts fuzz-report): it is reported unrated, and its vector is the challenge. The
+        crashers stating a severity come first, so when several of a run land on one finding
+        (one occurrence per finding and run, however they matched it), that occurrence carries
+        a stated severity whenever one of them states it."""
         return [
             cls(
                 label=Label(c.id),
@@ -687,10 +691,10 @@ class FindingCandidate(Model):
                     if c.location
                     else ()
                 ),
-                reported_severity=ScannerSeverity(c.severity_proposal),
+                reported_severity=ScannerSeverity(c.severity_proposal or ScannerSeverity.UNRATED),
                 finding_id=UUID(c.finding_id) if c.finding_id else None,
             )
-            for c in crashers
+            for c in sorted(crashers, key=lambda c: not c.severity_proposal)  # stable
         ]
 
 
