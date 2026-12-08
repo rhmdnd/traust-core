@@ -472,6 +472,9 @@ class AssessmentService:
             log.warning("symbol index failed error_type=%s", type(e).__name__)
             return [], "skipped: symbol index build failed — enumerate callers manually", []
         symbols = [f for f in facts if isinstance(f, SymbolFact)]
+        # Line order decides which symbols survive dedup and the per-file cap, whatever
+        # order the engine emitted them in.
+        symbols.sort(key=lambda s: (s.location.path, s.location.line, s.name))
         defined = {(s.name, s.location.path, s.location.line) for s in symbols}
         names: dict[str, list[str]] = {}
         unlisted = []

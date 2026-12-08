@@ -210,10 +210,10 @@ class SymbolIndex:
                 if tag.get("kind") == "package" and tag.get("language") == "Go":
                     continue
                 tags.append((path.removeprefix("./"), int(line), name, tag))
-        # ctags orders its output by tag name; the builtin extractors walk files in line
-        # order. Which engine is installed must not change which symbols survive a
-        # per-file cap, so both orders end as (path, line).
-        for path, line, name, tag in sorted(tags, key=lambda t: (t[0], t[1], t[2])):
+        # ctags emits in tag-name order, the builtin extractors in line order; this order is
+        # the provider's own and flows through untouched. Consumers that need line order
+        # (assessment caller selection) sort it themselves.
+        for path, line, name, tag in tags:
             yield _fact(name, path, line, tag.get("kind"), tag.get("language"))
 
     def references(self, root: Path, names: Collection[str]) -> list[SymbolReference]:
