@@ -4,17 +4,20 @@ import contextlib
 import os
 import re
 import stat
+import tempfile
 import uuid
+import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from traust_core.v1.errors import IntegrityError, NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.integrity import sha256_hex
 
 _SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
+_DIR_ACCESS = getattr(os, "O_PATH", None) or getattr(os, "O_SEARCH", None) or os.O_RDONLY
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,12 +54,18 @@ class ObjectStore(Protocol):
         """Remove the bytes at `key`; a key that is already gone is not an error."""
         ...
 
-    def ready(self, *, for_deletion: bool = False) -> None:
-        """Raise RepositoryError when the store is unavailable. With for_deletion, also
-        check that delete will reclaim bytes, not just hide a key."""
+    def ready(self) -> None:
+        """Raise RepositoryError when the store is unavailable."""
         ...
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]: ...
+
+
+@runtime_checkable
+class ReclamationCheck(Protocol):
+    """Optional preflight for stores whose delete may hide bytes without reclaiming them."""
+
+    def check_reclamation(self) -> None: ...
 
 
 def _verified(ref: ObjectRef, data: bytes) -> bytes:
@@ -77,7 +86,7 @@ class LocalObjectStore:
             try:
                 root = self._root.resolve()
                 try:
-                    info = root.stat()
+                    info = root.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     if self._root_identity is not None:
                         raise
@@ -86,17 +95,33 @@ class LocalObjectStore:
                     if not create:
                         raise
                     root.mkdir(parents=True, exist_ok=True)
-                    info = root.stat()
+                    info = root.stat(follow_symlinks=False)
             except (OSError, RuntimeError) as e:
                 raise RepositoryError(f"LocalObjectStore: {self._root} is not available") from e
             if not stat.S_ISDIR(info.st_mode):
                 raise RepositoryError(f"LocalObjectStore: {self._root} is not a directory")
             identity = (info.st_dev, info.st_ino)
             if self._root_identity is None:
+                self._pin_root(root, identity)
                 self._root_identity = identity
             elif self._root_identity != identity:
                 raise RepositoryError(f"LocalObjectStore: {self._root} was replaced")
             return root
+
+    def _pin_root(self, root: Path, identity: tuple[int, int]) -> None:
+        # Keeping the original directory open prevents its inode from being recycled.
+        try:
+            fd = os.open(root, _DIR_ACCESS | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) != identity:
+                    raise RepositoryError(f"LocalObjectStore: {self._root} was replaced")
+                weakref.finalize(self, os.close, fd)
+            except BaseException:
+                os.close(fd)
+                raise
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: {self._root} is not available") from e
 
     @staticmethod
     def _path(root: Path, key: ObjectKey) -> Path:
@@ -180,8 +205,17 @@ class LocalObjectStore:
         except OSError as e:
             raise RepositoryError(f"LocalObjectStore: delete {key} failed") from e
 
-    def ready(self, *, for_deletion: bool = False) -> None:
+    def ready(self) -> None:
         self._rooted()
+
+    def probe_writable(self) -> None:
+        """Check the bound volume is writable, creating it only on first use."""
+        root = self._rooted(create=True)
+        fd, tmp = tempfile.mkstemp(dir=root, prefix=".healthz-probe-")
+        try:
+            os.close(fd)
+        finally:
+            Path(tmp).unlink()
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:
         if prefix:
@@ -233,7 +267,7 @@ class InMemoryObjectStore:
     def delete(self, key: ObjectKey) -> None:
         self._blobs.pop(key, None)
 
-    def ready(self, *, for_deletion: bool = False) -> None:
+    def ready(self) -> None:
         return None
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]:

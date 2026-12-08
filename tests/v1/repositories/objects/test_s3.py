@@ -108,7 +108,7 @@ def test_retention_fails_closed_when_bucket_versioning_cannot_be_read(client: Ba
             expected_params={"Bucket": "traust"},
         )
         with pytest.raises(RepositoryError, match="cannot check versioning"):
-            store.ready(for_deletion=True)
+            store.check_reclamation()
 
 
 def test_scoped_list_distinguishes_missing_key_403_from_denied_existing_key(

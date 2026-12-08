@@ -1,3 +1,4 @@
+import gc
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -235,3 +236,35 @@ def test_a_replaced_root_is_not_used(tmp_path: Path, symlink: bool) -> None:
         store.ready()
     assert (root / KEY.value).read_bytes() == b"unrelated"
     assert (original / KEY.value).read_bytes() == b"original"
+
+
+def test_local_store_pins_a_removed_directory_until_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve() / "root"
+    root.mkdir()
+    original = root.stat()
+    opened: list[int] = []
+    open_fd = os.open
+
+    def track_open(path: Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = open_fd(path, flags, mode, dir_fd=dir_fd)
+        if path == root:
+            opened.append(fd)
+        return fd
+
+    store = LocalObjectStore(root)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", track_open)
+        store.ready()
+    (pinned,) = opened
+    root.rmdir()
+    assert os.path.samestat(os.fstat(pinned), original)
+    root.mkdir()
+    with pytest.raises(RepositoryError, match="was replaced"):
+        store.ready()
+
+    del store
+    gc.collect()
+    with pytest.raises(OSError):
+        os.fstat(pinned)
