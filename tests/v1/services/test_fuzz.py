@@ -5,6 +5,7 @@ over each target's latest run."""
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -33,6 +34,7 @@ from traust_core.v1.models.validation import ValidationRollup
 from traust_core.v1.models.vocabulary import DispositionAssurance, SourceType, Validity
 from traust_core.v1.rendering.markdown import MarkdownRenderer
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.repositories.traust.findings.decision import SqlDecisionRepository
 from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpecs
 from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.findings.decisions import FindingDecisions
@@ -779,8 +781,13 @@ def test_a_replay_keeps_what_an_older_core_decided(
     with monkeypatch.context() as older:
         reproduced = FindingDecisions.record_reproduced
 
-        def last_listed(self: FindingDecisions, *args: Any) -> list[Decision]:
-            assessment, artifact_id, reproducers, challenges = args
+        def last_listed(
+            self: FindingDecisions,
+            assessment: Assessment,
+            artifact_id: UUID,
+            reproducers: Mapping[UUID, str | None],
+            challenges: Mapping[UUID, tuple[str, Any]] | None = None,
+        ) -> list[Decision]:
             return reproduced(
                 self, assessment, artifact_id, dict.fromkeys(reproducers, "b" * 64), challenges
             )
@@ -797,3 +804,52 @@ def test_a_replay_keeps_what_an_older_core_decided(
     view = context.services().findings.get(finding_id)
     assert view.cvss is not None and view.cvss.challenge is None
     assert view.effective_severity == "high"
+
+
+def test_a_replay_keeps_the_runs_first_statement_however_a_tie_is_read(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two statements of one run on a finding (an older Core declined the challenge, and a retry
+    under #567's rule admitted it) share the run's time. The replay keeps the first recorded,
+    whatever order the store returns that tie in, and appends nothing."""
+    finding_id = audited(context, ref)
+    sha = CRASHER["reproducer"]["sha256"]
+    challenger = challenging("C-1", finding_id, "severity_proposal")
+    with monkeypatch.context() as older:
+        reproduced = FindingDecisions.record_reproduced
+        older.setattr(
+            FindingDecisions,
+            "record_reproduced",
+            lambda self, a, art, reproducers, challenges=None: reproduced(
+                self, a, art, dict.fromkeys(reproducers, "b" * 64), challenges
+            ),
+        )
+        run = record(context, report(challenger), ref, WHEN + timedelta(1))
+    decisions = context.services().findings.decisions
+    [declined] = decisions_on(context, finding_id)
+    retried = declined.model_copy(
+        update={
+            "id": None,
+            "created_at": None,
+            "challenged_cvss_vector": RAISED,
+            "rationale": f"reproduced by a kept input (sha256 {sha})",
+        }
+    )
+    retried = retried.model_copy(update={"statement_key": decisions.statement_key(retried)})
+    with SqlTraustUnitOfWork(context.database) as uow:
+        uow.decisions.add_statement(retried)
+        [artifact] = uow.artifacts.list_for_assessment(run.id)  # type: ignore[arg-type]
+        uow.commit()
+    held = {d.id for d in decisions_on(context, finding_id)}
+    assert len(held) == 2
+
+    listed = SqlDecisionRepository.list_for_finding
+    monkeypatch.setattr(  # the tie read latest first, as a store may return it
+        SqlDecisionRepository, "list_for_finding", lambda self, f: listed(self, f)[::-1]
+    )
+    assert artifact.id is not None
+    [kept] = decisions.record_reproduced(
+        run, artifact.id, {finding_id: sha}, {finding_id: ("C-1", challenger["challenged_vector"])}
+    )
+    assert (kept.id, kept.challenged_cvss_vector) == (declined.id, None)
+    assert {d.id for d in decisions_on(context, finding_id)} == held

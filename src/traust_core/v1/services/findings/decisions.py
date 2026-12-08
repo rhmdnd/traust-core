@@ -1566,14 +1566,16 @@ class FindingDecisions:
             for finding_id, finding in findings.items():
                 # one statement per finding and run: recorded again, the run keeps what its
                 # first recording decided, a declined vector included, even if a Core since
-                # picks another digest or vector for it (never `_challenge`'s fresh judgement)
-                held = next(
+                # picks another digest or vector for it (never `_challenge`'s fresh judgement).
+                # A run's statements share its time, so the first is the first stored.
+                held = min(
                     (
                         d
                         for d in uow.decisions.list_for_finding(finding_id)
                         if (d.assessment_id, d.artifact_id) == (assessment.id, artifact_id)
                     ),
-                    None,
+                    key=lambda d: (d.created_at or d.occurred_at, str(d.id)),
+                    default=None,
                 )
                 if held is not None:
                     recorded.append(normalize_decision(held))
