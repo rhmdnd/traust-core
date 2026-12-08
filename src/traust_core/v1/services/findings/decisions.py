@@ -1543,7 +1543,8 @@ class FindingDecisions:
         challenges: Mapping[UUID, tuple[str, Any]] | None = None,
     ) -> list[Decision]:
         """An execution run's confirmations (finding id -> the kept reproducing input's digest):
-        validity confirmed at E0 on each finding with a reproducer, none without one.
+        validity confirmed at E0 on each finding with a reproducer, none without one. Recorded
+        again, a finding the run already stated on returns those statements, unchanged.
         `challenges` (finding id -> the crasher's id and its challenged vector): admitted when
         each changed metric cites that crasher's own reproducer (D13)."""
         assert assessment.id is not None
@@ -1564,21 +1565,17 @@ class FindingDecisions:
                 for repository_id in sorted({f.repository_id for f in findings.values()}, key=str):
                     self._ledger.require_intact(repository_id)
             for finding_id, finding in findings.items():
-                # one statement per finding and run: recorded again, the run keeps what its
-                # first recording decided, a declined vector included, even if a Core since
-                # picks another digest or vector for it (never `_challenge`'s fresh judgement).
-                # A run's statements share its time, so the first is the first stored.
-                held = min(
-                    (
-                        d
-                        for d in uow.decisions.list_for_finding(finding_id)
-                        if (d.assessment_id, d.artifact_id) == (assessment.id, artifact_id)
-                    ),
-                    key=lambda d: (d.created_at or d.occurred_at, str(d.id)),
-                    default=None,
-                )
-                if held is not None:
-                    recorded.append(normalize_decision(held))
+                # recorded again, the run keeps what it already stated on the finding, a
+                # declined vector included, even if a Core since picks another digest or vector
+                # for it: never `_challenge`'s fresh judgement, nothing appended. A run's
+                # statements share its time and nothing stored orders them, so none is chosen.
+                held = [
+                    d
+                    for d in uow.decisions.list_for_finding(finding_id)
+                    if (d.assessment_id, d.artifact_id) == (assessment.id, artifact_id)
+                ]
+                if held:
+                    recorded.extend(normalize_decision(d) for d in held)
                     continue
                 digest = kept[finding_id]
                 crasher, proposal = (challenges or {}).get(finding_id, (None, None))

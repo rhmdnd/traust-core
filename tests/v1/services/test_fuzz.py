@@ -806,12 +806,13 @@ def test_a_replay_keeps_what_an_older_core_decided(
     assert view.effective_severity == "high"
 
 
-def test_a_replay_keeps_the_runs_first_statement_however_a_tie_is_read(
+def test_a_replay_keeps_every_statement_the_run_holds_however_they_are_read(
     context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two statements of one run on a finding (an older Core declined the challenge, and a retry
-    under #567's rule admitted it) share the run's time. The replay keeps the first recorded,
-    whatever order the store returns that tie in, and appends nothing."""
+    under #567's rule admitted it) share the run's time, and nothing stored orders them. The
+    replay picks neither: it returns both as recorded, whichever the store reads first, and
+    appends nothing."""
     finding_id = audited(context, ref)
     sha = CRASHER["reproducer"]["sha256"]
     challenger = challenging("C-1", finding_id, "severity_proposal")
@@ -840,16 +841,25 @@ def test_a_replay_keeps_the_runs_first_statement_however_a_tie_is_read(
         uow.decisions.add_statement(retried)
         [artifact] = uow.artifacts.list_for_assessment(run.id)  # type: ignore[arg-type]
         uow.commit()
-    held = {d.id for d in decisions_on(context, finding_id)}
-    assert len(held) == 2
-
+    held = {d.id: d.challenged_cvss_vector for d in decisions_on(context, finding_id)}
+    assert sorted(held.values(), key=str) == sorted([None, RAISED], key=str)
     listed = SqlDecisionRepository.list_for_finding
-    monkeypatch.setattr(  # the tie read latest first, as a store may return it
-        SqlDecisionRepository, "list_for_finding", lambda self, f: listed(self, f)[::-1]
-    )
-    assert artifact.id is not None
-    [kept] = decisions.record_reproduced(
-        run, artifact.id, {finding_id: sha}, {finding_id: ("C-1", challenger["challenged_vector"])}
-    )
-    assert (kept.id, kept.challenged_cvss_vector) == (declined.id, None)
-    assert {d.id for d in decisions_on(context, finding_id)} == held
+
+    for first in (None, RAISED):  # each statement read first in turn, by what it decided
+
+        def ordered(
+            self: SqlDecisionRepository, f: UUID, first: str | None = first
+        ) -> list[Decision]:
+            rows = listed(self, f)
+            return sorted(rows, key=lambda row: row.challenged_cvss_vector != first)
+
+        monkeypatch.setattr(SqlDecisionRepository, "list_for_finding", ordered)
+        assert artifact.id is not None
+        kept = decisions.record_reproduced(
+            run,
+            artifact.id,
+            {finding_id: sha},
+            {finding_id: ("C-1", challenger["challenged_vector"])},
+        )
+        assert {d.id: d.challenged_cvss_vector for d in kept} == held
+        assert {d.id for d in decisions_on(context, finding_id)} == set(held)  # none appended
