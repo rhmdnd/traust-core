@@ -1564,6 +1564,20 @@ class FindingDecisions:
                 for repository_id in sorted({f.repository_id for f in findings.values()}, key=str):
                     self._ledger.require_intact(repository_id)
             for finding_id, finding in findings.items():
+                # one statement per finding and run: recorded again, the run keeps what its
+                # first recording decided, a declined vector included, even if a Core since
+                # picks another digest or vector for it (never `_challenge`'s fresh judgement)
+                held = next(
+                    (
+                        d
+                        for d in uow.decisions.list_for_finding(finding_id)
+                        if (d.assessment_id, d.artifact_id) == (assessment.id, artifact_id)
+                    ),
+                    None,
+                )
+                if held is not None:
+                    recorded.append(normalize_decision(held))
+                    continue
                 digest = kept[finding_id]
                 crasher, proposal = (challenges or {}).get(finding_id, (None, None))
                 vector = self._challenge(

@@ -35,6 +35,7 @@ from traust_core.v1.rendering.markdown import MarkdownRenderer
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpecs
 from traust_core.v1.services.assessment import AssessmentService
+from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.fuzz import FuzzHarnessReferences
 from traust_core.v1.services.lint import LintContext
 from traust_core.v1.services.validation import ValidationService
@@ -736,3 +737,37 @@ def test_a_recorded_run_is_never_refused_again_on_replay(context: Context, ref: 
     decisions.require_challengeable(repository_id, {finding_id}, replay=(run.id, artifact.id))
     with pytest.raises(ValidationError, match="no CVSS vector to challenge"):
         decisions.require_challengeable(repository_id, {finding_id})
+
+
+def test_a_replay_keeps_what_an_older_core_decided(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run an older Core recorded with the last-listed crasher's digest declined its challenge
+    (the evidence cited another reproducer). Recording the same run again keeps that decision:
+    no vector it declined is admitted, and no new statement is appended."""
+    finding_id = audited(context, ref)
+    doc = report(
+        challenging("C-1", finding_id, "severity_proposal"),
+        stated_on("C-2", finding_id, "b" * 64),
+    )
+    with monkeypatch.context() as older:
+        reproduced = FindingDecisions.record_reproduced
+
+        def last_listed(self: FindingDecisions, *args: Any) -> list[Decision]:
+            assessment, artifact_id, reproducers, challenges = args
+            return reproduced(
+                self, assessment, artifact_id, dict.fromkeys(reproducers, "b" * 64), challenges
+            )
+
+        older.setattr(FindingDecisions, "record_reproduced", last_listed)
+        first = record(context, doc, ref, WHEN + timedelta(1))
+    before = decisions_on(context, finding_id)
+    assert [d.challenged_cvss_vector for d in before] == [None]  # declined
+
+    again = record(context, doc, ref, WHEN + timedelta(1))
+
+    assert again.id == first.id
+    assert decisions_on(context, finding_id) == before
+    view = context.services().findings.get(finding_id)
+    assert view.cvss is not None and view.cvss.challenge is None
+    assert view.effective_severity == "high"
